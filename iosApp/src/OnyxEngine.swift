@@ -74,8 +74,9 @@ enum BundledVault {
 /// One query's answer: the value, or the engine's own message explaining why there is none.
 ///
 /// The engine reports a rejected query as `ok: false` with an `error` line, and Kotlin's client
-/// turns that into an exception. `VaultSession` catches it in Kotlin — Swift cannot — and hands it
-/// back as `.failure`, so a failed query is text on the screen instead of a dead process.
+/// turns that into a thrown `EngineException`. Every query is annotated `@Throws`, so that
+/// exception arrives here as a catchable Swift error and becomes `.failure`, which is text on the
+/// screen instead of a dead process.
 enum EngineAnswer<Value> {
     case value(Value)
     case failure(String)
@@ -148,11 +149,11 @@ struct BacklinkSummary: Identifiable, Hashable, Sendable {
 
 // MARK: - The engine
 
-/// The engine behind the screen: one session, and the serial queue every query runs on.
+/// The engine behind the screen: one client, and the serial queue every query runs on.
 ///
 /// Nothing here blocks the caller. Each method awaits an answer that `queue` produces, so the view
-/// layer never waits on the engine: the session is opened, used and closed on that queue, and the
-/// calls themselves come from Kotlin's client, which serializes them a second time.
+/// layer never waits on the engine: the client is opened, used and closed on that queue, and it
+/// serializes the calls itself.
 final class VaultEngine: @unchecked Sendable {
     private let queue = DispatchQueue(label: "com.dallay.onyx.engine")
     private let core = EngineCore()
@@ -199,61 +200,86 @@ final class VaultEngine: @unchecked Sendable {
     }
 }
 
-/// The queue-owned part of [`VaultEngine`]: the Kotlin session and the mapping to Swift values.
+/// The queue-owned part of [`VaultEngine`]: the Kotlin client and the mapping to Swift values.
 ///
 /// It is never touched from another thread, which is why it is unchecked-Sendable rather than
 /// isolated: the serial queue *is* its isolation.
+///
+/// The client is called directly, with ordinary `do`/`catch`: every query is `@Throws` in Kotlin, so
+/// a refused or broken request arrives as a Swift error instead of terminating the process.
 private final class EngineCore: @unchecked Sendable {
-    /// The open session, or `nil` before the first `open`.
-    private var session: VaultSession?
+    /// The open client, or `nil` before the first `open`.
+    private var client: OnyxClient?
 
-    /// Replaces the session, closing the previous one first so at most one engine session exists.
+    /// Replaces the client, closing the previous one first so at most one engine session exists.
     func open(workspace: String, notesRoot: String) {
-        session?.close()
-        session = nil
+        close()
         // The transport is created here, on the queue, so it is only ever used from one thread.
         let transport = OnyxEngineTransport(workspace: workspace, notesRoot: notesRoot)
-        session = VaultSession(transport: transport)
+        client = OnyxClient(transport: transport)
     }
 
+    /// The notes of the open vault, sorted the way the desktop pane sorts them.
     func notes() -> EngineAnswer<[NoteSummary]> {
-        guard let session else { return .failure("No vault is open yet.") }
-        let answer = session.notes()
-        if let message = answer.error { return .failure(message) }
-        return .value(answer.notes.map(NoteSummary.init))
+        answer { client in
+            try client.list(type: nil).notes
+                .sorted(by: Self.inPaneOrder)
+                .map { NoteSummary($0) }
+        }
     }
 
     func show(_ target: String) -> EngineAnswer<NoteDocument> {
-        guard let session else { return .failure("No vault is open yet.") }
-        let answer = session.show(target: target)
-        if let message = answer.error { return .failure(message) }
-        guard let shown = answer.note else {
-            return .failure("The engine showed no note for \(target).")
-        }
-        return .value(NoteDocument(shown))
+        answer { client in NoteDocument(try client.show(note: target)) }
     }
 
     func backlinks(_ target: String) -> EngineAnswer<[BacklinkSummary]> {
-        guard let session else { return .failure("No vault is open yet.") }
-        let answer = session.backlinks(target: target)
-        if let message = answer.error { return .failure(message) }
-        return .value(
-            answer.backlinks.map { BacklinkSummary(source: NoteSummary($0.source), predicate: $0.predicate) })
+        answer { client in
+            try client.backlinks(note: target).backlinks.map {
+                BacklinkSummary(source: NoteSummary($0.source), predicate: $0.predicate)
+            }
+        }
     }
 
     func saveBody(_ target: String, body: String) -> EngineAnswer<NoteDocument> {
-        guard let session else { return .failure("No vault is open yet.") }
-        let answer = session.save(target: target, body: body)
-        if let message = answer.error { return .failure(message) }
-        guard let saved = answer.note else {
-            return .failure("The engine answered the save of \(target) without the note.")
-        }
-        return .value(NoteDocument(saved))
+        answer { client in NoteDocument(try client.setBody(note: target, body: body)) }
     }
 
     func close() {
-        session?.close()
-        session = nil
+        client?.close()
+        client = nil
+    }
+
+    /// Runs one query on the open client and answers its value, or the message the failure carries.
+    private func answer<Value>(_ query: (OnyxClient) throws -> Value) -> EngineAnswer<Value> {
+        guard let client else { return .failure("No vault is open yet.") }
+        do {
+            return .value(try query(client))
+        } catch {
+            return .failure(Self.describe(error))
+        }
+    }
+
+    /// The message a failure carries, worded the way the screen has always shown it: the engine's
+    /// own text for everything Kotlin reported, `unexpected failure: …` for anything else.
+    ///
+    /// A Kotlin exception crosses into Swift as an `NSError` that still holds the `EngineException`
+    /// the client threw, so its message is read from there rather than from the error's own wording.
+    static func describe(_ error: Error) -> String {
+        let kotlin = (error as NSError).kotlinException
+        if let refused = kotlin as? EngineException {
+            return refused.message ?? "the engine reported a failure without a message"
+        }
+        if let throwable = kotlin as? KotlinThrowable {
+            return "unexpected failure: \(throwable.message ?? "the engine failed without a message")"
+        }
+        return "unexpected failure: \((error as NSError).localizedDescription)"
+    }
+
+    /// The desktop pane's order: title without its case first, then the path.
+    private static func inPaneOrder(_ left: NoteRef, _ right: NoteRef) -> Bool {
+        let leftTitle = left.title.lowercased()
+        let rightTitle = right.title.lowercased()
+        return leftTitle == rightTitle ? left.path < right.path : leftTitle < rightTitle
     }
 }
 

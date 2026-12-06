@@ -6,6 +6,11 @@ package com.dallay.onyx.engine
  * The protocol is JSON by lines: one request line in, exactly one response line out, in order. A
  * transport owns the connection to the engine, so it also owns closing it; implementations must be
  * safe to close more than once.
+ *
+ * **`@Throws` is part of the contract.** A host written in Swift implements this interface, and
+ * Kotlin/Native terminates the process for an exception that crosses into Objective-C from a
+ * function that does not declare it. Annotating [exchange] is what turns a failed request into a
+ * Swift error the host can catch, instead of a dead app.
  */
 interface EngineTransport : AutoCloseable {
     /**
@@ -13,7 +18,10 @@ interface EngineTransport : AutoCloseable {
      *
      * [requestLine] must be a single-line JSON object. Implementations must not return `null` or a
      * partial line: when no answer can be read, they throw [EngineTransportException].
+     *
+     * @throws EngineTransportException when no answer can be read.
      */
+    @Throws(EngineTransportException::class)
     fun exchange(requestLine: String): String
 
     /** Releases whatever backs this transport. Calling it twice must be harmless. */

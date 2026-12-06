@@ -16,7 +16,6 @@
 			isa = PBXFileSystemSynchronizedBuildFileExceptionSet;
 			membershipExceptions = (
 				Info.plist,
-				VaultSession.kt,
 			);
 			target = EBADC742E15BFA0F64A10094 /* app */;
 		};

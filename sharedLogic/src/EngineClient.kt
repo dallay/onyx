@@ -26,6 +26,12 @@ import kotlinx.serialization.json.put
  * payload. The client never reconnects; after a [EngineTransportException] the caller creates a new
  * client.
  *
+ * **Failures are declared.** Every command reports a refused or broken request by throwing
+ * [EngineException], and each one declares that with `@Throws` so a Swift host receives it as a
+ * catchable error: Kotlin/Native ends the process for an exception that crosses into Objective-C
+ * from a function that does not declare it. Kotlin callers see no difference — the annotation is
+ * documentation on the JVM.
+ *
  * ```kotlin
  * val client = OnyxClient(ProcessEngineTransport.launch(binary, vault))
  * try {
@@ -50,11 +56,13 @@ class OnyxClient(private val transport: EngineTransport) : AutoCloseable {
     private val engineLock = SynchronizedObject()
 
     /** Note and relationship counts of the whole vault. Warnings never make this fail. */
+    @Throws(EngineException::class)
     fun check(): CheckResult = call("check", buildJsonObject {}) { result ->
         json.decodeFromJsonElement(CheckResult.serializer(), result)
     }
 
     /** The notes of the vault, optionally narrowed to one [type]. */
+    @Throws(EngineException::class)
     fun list(type: String? = null): NotesResult = call("list", buildJsonObject {
         type?.let { put("type", it) }
     }) { result ->
@@ -62,6 +70,7 @@ class OnyxClient(private val transport: EngineTransport) : AutoCloseable {
     }
 
     /** A literal, case-insensitive search over titles, paths and text. */
+    @Throws(EngineException::class)
     fun search(query: String, type: String? = null): NotesResult = call("search", buildJsonObject {
         put("query", query)
         type?.let { put("type", it) }
@@ -70,6 +79,7 @@ class OnyxClient(private val transport: EngineTransport) : AutoCloseable {
     }
 
     /** The note with its original Markdown and the `[[...]]` destinations of its body. */
+    @Throws(EngineException::class)
     fun show(note: String): ShowResult = call("show", buildJsonObject {
         put("note", note)
     }) { result ->
@@ -87,6 +97,7 @@ class OnyxClient(private val transport: EngineTransport) : AutoCloseable {
      * @throws EngineRequestException when the note does not exist or the body is rejected; the file
      *   is untouched in that case.
      */
+    @Throws(EngineException::class)
     fun setBody(note: String, body: String): ShowResult = call("set-body", buildJsonObject {
         put("note", note)
         put("body", body)
@@ -101,6 +112,7 @@ class OnyxClient(private val transport: EngineTransport) : AutoCloseable {
      * whole graph: over a large vault that is tens of megabytes and hundreds of milliseconds.
      * A UI should always pass a note and a filter.
      */
+    @Throws(EngineException::class)
     fun graph(
         note: String? = null,
         direction: EdgeDirection? = null,
@@ -116,6 +128,7 @@ class OnyxClient(private val transport: EngineTransport) : AutoCloseable {
     }
 
     /** The notes whose relationships point at [note]. */
+    @Throws(EngineException::class)
     fun backlinks(note: String): BacklinksResult = call("backlinks", buildJsonObject {
         put("note", note)
     }) { result ->
@@ -123,6 +136,7 @@ class OnyxClient(private val transport: EngineTransport) : AutoCloseable {
     }
 
     /** The outgoing targets [left] and [right] have in common. */
+    @Throws(EngineException::class)
     fun shared(
         left: String,
         right: String,

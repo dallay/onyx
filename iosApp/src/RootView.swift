@@ -2,7 +2,7 @@ import SwiftUI
 
 /// The window the app opens: the vault bar, the notes of the vault, and the note that is selected.
 ///
-/// The whole view layer is SwiftUI. Kotlin owns the queries (`VaultSession`), the document model
+/// The whole view layer is SwiftUI. Kotlin owns the queries (`OnyxClient`), the document model
 /// (`parseMarkdown`) and the body trimming (`noteBody`); this file only presents what they answer.
 struct RootView: View {
     @ObservedObject var model: OnyxModel
