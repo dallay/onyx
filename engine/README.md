@@ -1,18 +1,22 @@
 # Onyx · MVP local
 
-La CLI de Onyx convierte un directorio de notas Markdown en un grafo semántico consultable. Los archivos son los datos persistentes. Cada consulta vuelve a leer `notes/` y reconstruye el grafo en memoria para reflejar los cambios hechos desde cualquier editor.
+La CLI de Onyx convierte un directorio de notas Markdown en un grafo semántico consultable. Los archivos son los datos persistentes. Cada consulta vuelve a leer la raíz de notas y reconstruye el grafo en memoria para reflejar los cambios hechos desde cualquier editor.
+
+La raíz de notas es el propio directorio del espacio, así que un vault de Obsidian funciona apuntando `-w` a él: se leen todos los `.md` de forma recursiva y no hace falta ninguna carpeta `notes/`. `--notes-root <DIR>` limita el indexado a un subdirectorio, siempre relativo al espacio. Las rutas que se muestran son relativas a la raíz de notas, así que un archivo en `<vault>/cortex/foo.md` se anuncia como `cortex/foo.md`. Las entradas ocultas se ignoran: `.obsidian`, `.git` y `.DS_Store` nunca se convierten en notas.
+
+La raíz de notas tiene que existir y ser un directorio. Si no existe, o si existe pero es un archivo, cualquier comando de lectura y también `serve` fallan antes de leer nada, con la ruta resuelta en el mensaje y un código de salida distinto de cero: `Error: Notes root does not exist: /tmp/onyx-demo` o `Error: Notes root is not a directory: /tmp/onyx-demo/notes.md`. Así un directorio equivocado no se confunde con un vault vacío. Un directorio que existe, se puede leer y no contiene ningún Markdown sí es un vault válido: informa de `0 notes, 0 relationships.` y termina con código 0. La única excepción es `new`, que crea la raíz cuando falta porque escribir la primera nota es una escritura explícita.
 
 ## Probar la demo
 
-Desde la raíz del repositorio, con Cargo instalado:
+Desde la raíz del repositorio, con Cargo instalado. La demo guarda sus notas en `notes/`, así que indica `--notes-root notes` para indexar solo ese directorio:
 
 ```sh
 cd engine
 cargo build --locked
-./target/debug/onyx -w examples/profile-tailors check
-./target/debug/onyx -w examples/profile-tailors graph Kotlin --direction incoming --predicate USES --type Project
-./target/debug/onyx -w examples/profile-tailors shared "Profile Tailors" Cortex --predicate USES --type Technology
-./target/debug/onyx -w examples/profile-tailors graph PostgreSQL --direction incoming --type Decision
+./target/debug/onyx -w examples/profile-tailors --notes-root notes check
+./target/debug/onyx -w examples/profile-tailors --notes-root notes graph Kotlin --direction incoming --predicate USES --type Project
+./target/debug/onyx -w examples/profile-tailors --notes-root notes shared "Profile Tailors" Cortex --predicate USES --type Technology
+./target/debug/onyx -w examples/profile-tailors --notes-root notes graph PostgreSQL --direction incoming --type Decision
 ```
 
 La demo incluye seis notas y seis relaciones. Profile Tailors y Cortex usan Kotlin y PostgreSQL. Profile Tailors también usa Spring Boot. La decisión «Persistencia de perfiles» está vinculada a PostgreSQL.
@@ -29,7 +33,7 @@ La demo incluye seis notas y seis relaciones. Profile Tailors y Cortex usan Kotl
 ./target/debug/onyx -w /tmp/onyx-demo graph "Mi proyecto"
 ```
 
-`new` crea el directorio `notes/` si hace falta y asigna un ID persistente a cada archivo. `edit` abre el Markdown en el ejecutable indicado por `--editor`, `VISUAL` o `EDITOR`, con `vi` como valor por defecto. Si el editor necesita argumentos, puedes pasar la ruta de un script que lo invoque. También puedes editar los archivos directamente. Para crear una relación en una nota existente, añádela al campo `relations` y guarda el archivo.
+`new` crea la nota en la raíz de notas y asigna un ID persistente a cada archivo; si el directorio no existe, lo crea, y es el único comando que lo hace. Con `--notes-root <DIR>` la nota nace dentro de ese subdirectorio, que también se crea si falta. `edit` abre el Markdown desde esa misma raíz en el ejecutable indicado por `--editor`, `VISUAL` o `EDITOR`, con `vi` como valor por defecto. Si el editor necesita argumentos, puedes pasar la ruta de un script que lo invoque. También puedes editar los archivos directamente. Para crear una relación en una nota existente, añádela al campo `relations` y guarda el archivo.
 
 ```markdown
 ---
@@ -45,17 +49,17 @@ relations:
 Prototipo local.
 ```
 
-Un destino puede ser un ID, un nombre de nota o una ruta relativa a `notes/`. Usa el ID para conservar la referencia al cambiar el título o mover el archivo. Las notas sin frontmatter usan el nombre del archivo como título y el tipo `Note`. Los tipos y predicados son abiertos. La búsqueda literal y los filtros ignoran mayúsculas y minúsculas.
+Un destino puede ser un ID, un nombre de nota o una ruta relativa a la raíz de notas. Usa el ID para conservar la referencia al cambiar el título o mover el archivo. Las notas sin frontmatter usan el nombre del archivo como título y el tipo `Note`. Los tipos y predicados son abiertos. La búsqueda literal y los filtros ignoran mayúsculas y minúsculas.
 
 `check` comprueba el frontmatter, los IDs duplicados y los destinos que falten o tengan varias coincidencias. Devuelve un código de error si hay incidencias. Las demás consultas muestran los avisos y operan sobre los datos que pudieron leer y resolver. El cuerpo de una nota también crea relaciones: cada `[[Destino]]` escrito en el texto añade una relación `LINKS`, de modo que `graph <nota> --direction incoming --predicate links` lista las notas que la enlazan. Los destinos entre acentos graves o dentro de un bloque de código no cuentan, y los enlaces del cuerpo y los del frontmatter conviven en el mismo grafo.
 
-`graph` consulta relaciones directas y `shared` encuentra destinos comunes. El recorrido completo de `notes/` es adecuado para validar el flujo con un espacio pequeño. El puente a Compose, el indexado incremental y las consultas vectoriales quedan fuera de esta prueba.
+`graph` consulta relaciones directas y `shared` encuentra destinos comunes. `backlinks <nota>` lista las notas cuyas relaciones apuntan a la nota indicada, una línea por arista y con el mismo formato que `graph <nota> --direction incoming`. El recorrido completo de la raíz de notas es adecuado para validar el flujo con un espacio pequeño. Para un espacio grande, el servidor local mantiene el grafo en memoria; el puente a Compose y las consultas vectoriales quedan fuera de esta prueba.
 
 ## Salida JSON
 
-La bandera global `--json` sustituye el texto por un objeto JSON de una sola línea, pensado para un cliente de escritorio que consume el motor por un subproceso. Funciona con `check`, `list`, `search`, `graph`, `shared` y `show`; `new` y `edit` no la usan. Sin la bandera, cada comando imprime exactamente lo mismo que antes, incluidos los avisos `Warning:` en la salida de error.
+La bandera global `--json` sustituye el texto por un objeto JSON de una sola línea, pensado para un cliente de escritorio que consume el motor por un subproceso. Funciona con `check`, `list`, `search`, `graph`, `shared`, `backlinks` y `show`; `new` y `edit` no la usan, y `serve` la acepta pero la ignora porque su salida ya es JSON. Sin la bandera, cada comando imprime exactamente lo mismo que antes, incluidos los avisos `Warning:` en la salida de error.
 
-Una nota se serializa como `{id, title, kind, path, tags}`: `id` vale `null` si el frontmatter no declara ninguno y `path` es la ruta relativa a `notes/`, con `/` como separador. Todas las respuestas llevan `warnings` en el nivel superior, así que un cliente ve los destinos que faltan o son ambiguos en un solo sitio. Con `--json` no se escribe ninguna línea `Warning:`; los errores de resolución siguen saliendo en la salida de error con el mismo código de salida que el modo de texto.
+Una nota se serializa como `{id, title, kind, path, tags}`: `id` vale `null` si el frontmatter no declara ninguno y `path` es la ruta relativa a la raíz de notas, con `/` como separador. Todas las respuestas llevan `warnings` en el nivel superior, así que un cliente ve los destinos que faltan o son ambiguos en un solo sitio. Con `--json` no se escribe ninguna línea `Warning:`; los errores de resolución siguen saliendo en la salida de error con el mismo código de salida que el modo de texto. Una raíz de notas ausente o que no es un directorio también es un fallo en este modo: no se imprime ningún objeto en la salida estándar, el mensaje sale en la salida de error y el código de salida no es cero.
 
 | Comando | Respuesta |
 | --- | --- |
@@ -63,15 +67,62 @@ Una nota se serializa como `{id, title, kind, path, tags}`: `id` vale `null` si 
 | `list`, `search`, `shared` | `{notes, warnings}` |
 | `show` | los campos de la nota, `source` con el Markdown original y `links` con los destinos `[[...]]` del cuerpo |
 | `graph` | `{edges, warnings}`, y cada arista es `{source, predicate, target}` con notas en los dos extremos |
+| `backlinks` | `{backlinks, warnings}`, y cada entrada es `{source, predicate}`: la nota que apunta y la relación con la que lo hace |
 
 ```sh
-./target/debug/onyx -w examples/profile-tailors --json check
-./target/debug/onyx -w examples/profile-tailors --json graph --predicate USES | python3 -m json.tool
-./target/debug/onyx -w examples/profile-tailors --json shared "Profile Tailors" Cortex --predicate USES --type Technology
-./target/debug/onyx -w examples/profile-tailors --json show "Profile Tailors"
+./target/debug/onyx -w examples/profile-tailors --notes-root notes --json check
+./target/debug/onyx -w examples/profile-tailors --notes-root notes --json graph --predicate USES | python3 -m json.tool
+./target/debug/onyx -w examples/profile-tailors --notes-root notes --json shared "Profile Tailors" Cortex --predicate USES --type Technology
+./target/debug/onyx -w examples/profile-tailors --notes-root notes --json show "Profile Tailors"
 ```
 
 `check` sigue devolviendo un código de error cuando hay avisos, aunque los publique dentro del JSON.
+
+## Editar el cuerpo de una nota
+
+La única escritura de este MVP es el cuerpo de una nota ya existente. El frontmatter se conserva byte a byte, incluidas las claves que el motor no modela:
+
+```sh
+printf 'Cuerpo nuevo.\n' | ./target/debug/onyx -w /tmp/onyx-demo set-body "Mi proyecto"
+```
+
+`set-body` lee el cuerpo nuevo de la entrada estándar e imprime la ruta relativa de la nota escrita. Es la ruta que evita perder `status`, `aliases` o cualquier otra clave que el motor no interprete: nunca se reconstruye el archivo a partir del modelo, solo se sustituye lo que sigue al bloque de frontmatter.
+
+## Servidor local
+
+El comando `set-body` también existe en el protocolo. Escribe el cuerpo y responde con la nota tal como queda, con la misma forma que `show`, de modo que un cliente no necesita una segunda petición después de guardar:
+
+```json
+{"id": 7, "cmd": "set-body", "note": "Mi proyecto", "body": "Cuerpo nuevo.\n"}
+```
+
+Tras guardar, la caché de esa nota se invalida antes de reindexar, así que una reescritura del mismo tamaño jamás devuelve el contenido que se acaba de sustituir. Si la nota no existe o falta `body`, la respuesta es `ok: false` con el motivo y el archivo no se toca.
+
+
+`onyx serve` atiende un cliente de escritorio sin volver a leer el espacio en cada consulta. El proceso vive hasta que se cierra su entrada estándar y entonces termina con código 0. El protocolo es JSON por líneas: cada línea de la entrada es una petición y genera exactamente una línea de respuesta, en el mismo orden. Por la salida estándar solo salen respuestas; los diagnósticos van a la salida de error.
+
+La raíz de notas se valida al arrancar, antes de leer la primera petición. Si no existe o no es un directorio, el proceso termina con un código de salida distinto de cero y el mensaje en la salida de error, sin responder nada por la salida estándar: es un fallo de configuración, no un vault vacío.
+
+```sh
+./target/debug/onyx -w examples/profile-tailors --notes-root notes serve
+```
+
+Una petición es un objeto con `id`, `cmd` y los parámetros del comando: `query`, para `search`; `note`, para `show`, `graph` y `backlinks`; `left` y `right`, para `shared`; y `type`, `predicate` y `direction`, como filtros opcionales. Los nombres repiten los de la CLI. El campo `id` admite cualquier valor JSON y se devuelve sin cambios, para que el cliente pueda emparejar cada respuesta con su petición:
+
+```json
+{"id": 7, "cmd": "graph", "note": "Kotlin", "direction": "incoming"}
+{"id": "siguiente", "cmd": "search", "query": "prototipo", "type": "Project"}
+```
+
+Una respuesta correcta lleva `ok` en `true` y el mismo `id`: `{"id": 7, "ok": true, "result": {"edges": [...], "warnings": []}}`. El contenido de `result` es el mismo objeto que publica `--json` para ese comando, y `backlinks` devuelve `{backlinks, warnings}`. Un fallo devuelve `ok` en `false` con el mensaje en `error`, por ejemplo `{"id": 7, "ok": false, "error": "Note not found: \"Missing\""}`, y el proceso sigue atendiendo peticiones. Una línea que no es JSON válido se informa con `id` en `null`. A diferencia de la CLI, `check` no falla por avisos: los publica en `result.warnings` dentro de una respuesta correcta.
+
+El proceso guarda cada nota analizada con su ruta, su fecha de modificación y su tamaño. En cada petición recorre la raíz de notas, vuelve a leer solo los archivos nuevos o cambiados, olvida los borrados y reconstruye los índices únicamente si ese conjunto cambió. Cuando nada cambió, la petición no analiza ningún archivo: solo comprueba los metadatos. El límite conocido es que una edición que conserve la fecha de modificación y el tamaño exactos no se ve hasta que el archivo vuelva a cambiar; un borrado o un renombrado sí se reflejan siempre, porque cambian el conjunto de rutas. No hay hilos, temporizadores ni vigilantes de archivos: la actualización ocurre al atender la petición.
+
+```sh
+printf '%s\n' '{"id":1,"cmd":"check"}' '{"id":2,"cmd":"backlinks","note":"Kotlin"}' | ./target/debug/onyx -w examples/profile-tailors --notes-root notes serve
+```
+
+La primera línea informa de los recuentos y la segunda de las notas que apuntan a Kotlin, las mismas que imprime `onyx -w examples/profile-tailors --notes-root notes backlinks Kotlin`.
 
 ```sh
 cargo test --locked

@@ -99,9 +99,15 @@ pub struct Graph {
 }
 
 impl Graph {
-    /// Read every note under `workspace/notes` and build the graph from scratch.
+    /// Read every note under `workspace` and build the graph from scratch.
     pub fn load(workspace: &Path) -> Result<Self> {
-        let mut vault = Vault::new(workspace);
+        Self::load_at(workspace, Path::new("."))
+    }
+
+    /// Read every note under the `notes_root` subdirectory of `workspace`. Pass `.`
+    /// for the default, where the workspace root is the notes root.
+    pub fn load_at(workspace: &Path, notes_root: &Path) -> Result<Self> {
+        let mut vault = Vault::at(workspace, notes_root);
         vault.refresh()?;
         Ok(vault.graph)
     }
@@ -264,7 +270,7 @@ struct CachedNote {
     parsed: std::result::Result<Note, String>,
 }
 
-/// A warm graph that revalidates `notes/` by stat instead of re-parsing it.
+/// A warm graph that revalidates the notes root by stat instead of re-parsing it.
 ///
 /// `refresh` re-reads only new or changed files and rebuilds the derived indices
 /// only when the set of notes actually changed. A file whose modification time and
@@ -281,8 +287,12 @@ pub struct Vault {
 
 impl Vault {
     pub fn new(workspace: &Path) -> Self {
+        Self::at(workspace, Path::new("."))
+    }
+
+    pub fn at(workspace: &Path, notes_root: &Path) -> Self {
         Self {
-            root: workspace.join("notes"),
+            root: notes_path(workspace, notes_root),
             cache: BTreeMap::new(),
             graph: Graph::default(),
             warnings: Vec::new(),
@@ -294,14 +304,33 @@ impl Vault {
         &self.graph
     }
 
-    /// Stat `notes/`, re-read what changed, and rebuild the graph only if anything did.
+    /// The resolved notes root this vault reads from.
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    /// Drop one note from the cache so the next `refresh` re-reads it even when its
+    /// modification time and length look unchanged. Used after a write, so a save can
+    /// never answer a later request with the content it just replaced.
+    pub fn invalidate(&mut self, relative_path: &str) {
+        self.cache.remove(relative_path);
+    }
+
+    /// Stat the notes root, re-read what changed, and rebuild the graph only if anything did.
+    ///
+    /// The notes root must exist and be a directory: a missing or non-directory root is an
+    /// error that names its resolved path, never an empty vault. An existing directory that
+    /// holds no Markdown is a valid, empty vault.
     pub fn refresh(&mut self) -> Result<()> {
         let root = self.root.clone();
         let mut order: Vec<String> = Vec::new();
         let mut warnings: Vec<String> = Vec::new();
         let mut changed = !self.initialized;
         match root.symlink_metadata() {
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Err(format!("Notes root does not exist: {}", root.display()).into());
+            }
+            Err(error) => return Err(error.into()),
             Ok(metadata) if metadata.is_dir() => {
                 let entries = WalkDir::new(&root)
                     .sort_by_file_name()
@@ -363,8 +392,9 @@ impl Vault {
                     order.push(relative);
                 }
             }
-            Ok(_) => return Err(format!("{} must be a directory", root.display()).into()),
-            Err(error) => return Err(error.into()),
+            Ok(_) => {
+                return Err(format!("Notes root is not a directory: {}", root.display()).into());
+            }
         }
 
         // Every path in `order` is a cache key, so equal lengths mean equal key sets.
@@ -390,7 +420,27 @@ impl Vault {
     }
 }
 
-pub fn create_note(workspace: &Path, mut metadata: Frontmatter, body: &str) -> Result<PathBuf> {
+/// The directory that holds the notes: `workspace` itself for `.`, otherwise the
+/// subdirectory `notes_root` names inside it. Normalizing `.` here keeps a lone `./`
+/// out of every reported path.
+pub fn notes_path(workspace: &Path, notes_root: &Path) -> PathBuf {
+    if notes_root == Path::new(".") {
+        workspace.to_path_buf()
+    } else {
+        workspace.join(notes_root)
+    }
+}
+
+pub fn create_note(workspace: &Path, metadata: Frontmatter, body: &str) -> Result<PathBuf> {
+    create_note_at(workspace, Path::new("."), metadata, body)
+}
+
+pub fn create_note_at(
+    workspace: &Path,
+    notes_root: &Path,
+    mut metadata: Frontmatter,
+    body: &str,
+) -> Result<PathBuf> {
     if nonempty(metadata.title.as_deref()).is_none() {
         return Err("A note needs a title".into());
     }
@@ -400,7 +450,7 @@ pub fn create_note(workspace: &Path, mut metadata: Frontmatter, body: &str) -> R
 
     let id = Uuid::new_v4().to_string();
     metadata.id = Some(id.clone());
-    let root = workspace.join("notes");
+    let root = notes_path(workspace, notes_root);
     fs::create_dir_all(&root)?;
     if !root.symlink_metadata()?.is_dir() {
         return Err(format!("{} must be a directory", root.display()).into());
@@ -537,9 +587,8 @@ mod tests {
     use tempfile::tempdir;
 
     fn note(dir: &Path, name: &str, contents: &str) -> PathBuf {
-        let notes = dir.join("notes");
-        fs::create_dir_all(&notes).unwrap();
-        let path = notes.join(name);
+        let path = dir.join(name);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
         fs::write(&path, contents).unwrap();
         path
     }
@@ -596,6 +645,43 @@ Proyecto SaaS renovado.
         let path = note(dir.path(), "loose.md", "# Suelto\n");
         set_body(&path, "Sin frontmatter.\n").unwrap();
         assert_eq!(fs::read_to_string(&path).unwrap(), "Sin frontmatter.\n");
+    }
+
+    #[test]
+    fn refresh_reports_a_notes_root_that_is_missing_or_not_a_directory() {
+        let dir = tempdir().unwrap();
+        let missing = dir.path().join("absent");
+        assert_eq!(
+            Graph::load(&missing).err().unwrap().to_string(),
+            format!("Notes root does not exist: {}", missing.display())
+        );
+        assert_eq!(
+            Graph::load_at(dir.path(), Path::new("absent"))
+                .err()
+                .unwrap()
+                .to_string(),
+            format!("Notes root does not exist: {}", missing.display())
+        );
+
+        let file = note(dir.path(), "loose.md", "# No es un vault\n");
+        assert_eq!(
+            Graph::load_at(dir.path(), Path::new("loose.md"))
+                .err()
+                .unwrap()
+                .to_string(),
+            format!("Notes root is not a directory: {}", file.display())
+        );
+        assert_eq!(
+            Graph::load(&file).err().unwrap().to_string(),
+            format!("Notes root is not a directory: {}", file.display())
+        );
+
+        // An existing empty directory is a valid, empty vault.
+        let empty = dir.path().join("empty");
+        fs::create_dir_all(&empty).unwrap();
+        let graph = Graph::load(&empty).unwrap();
+        assert!(graph.notes.is_empty());
+        assert!(graph.warnings.is_empty());
     }
 
     #[test]

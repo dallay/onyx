@@ -1,10 +1,11 @@
 use clap::{Parser, Subcommand, ValueEnum};
 use onyx_cli::{
-    Edge, Frontmatter, Graph, Note, Relation, Result, Vault, create_note, matches_filter, normalize,
+    Edge, Frontmatter, Graph, Note, Relation, Result, Vault, create_note_at, matches_filter,
+    normalize, notes_path, set_body,
 };
 use serde::Serialize;
 use serde_json::Value;
-use std::io::{BufRead, Write};
+use std::io::{BufRead, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
@@ -13,6 +14,11 @@ use std::process::{Command, ExitCode};
 struct Cli {
     #[arg(short, long, global = true, default_value = ".")]
     workspace: PathBuf,
+    /// Directory holding the Markdown notes, relative to the workspace. The workspace
+    /// root is the notes root by default; name a subdirectory to narrow indexing to it.
+    /// It must already exist and be a directory; only `new` creates it.
+    #[arg(long = "notes-root", global = true, default_value = ".", value_name = "DIR")]
+    notes_root: PathBuf,
     /// Print machine-readable JSON instead of text and keep warnings inside it.
     #[arg(long, global = true)]
     json: bool,
@@ -42,6 +48,8 @@ enum Action {
         #[arg(long, value_name = "EXECUTABLE")]
         editor: Option<PathBuf>,
     },
+    /// Replace a note body read from stdin, preserving its frontmatter byte for byte.
+    SetBody { note: String },
     /// List notes, optionally filtering by type.
     List {
         #[arg(long = "type")]
@@ -143,6 +151,7 @@ fn parse_relation(value: &str) -> std::result::Result<Relation, String> {
 fn run(cli: Cli) -> Result<()> {
     let Cli {
         workspace,
+        notes_root,
         json,
         command,
     } = cli;
@@ -162,14 +171,17 @@ fn run(cli: Cli) -> Result<()> {
             relations,
             ..Default::default()
         };
-        println!("{}", create_note(&workspace, metadata, &body)?.display());
+        println!(
+            "{}",
+            create_note_at(&workspace, &notes_root, metadata, &body)?.display()
+        );
         return Ok(());
     }
     if let Action::Serve = command {
-        return serve(&workspace);
+        return serve(&workspace, &notes_root);
     }
 
-    let graph = Graph::load(&workspace)?;
+    let graph = Graph::load_at(&workspace, &notes_root)?;
     if !json {
         for warning in &graph.warnings {
             eprintln!("Warning: {warning}");
@@ -177,7 +189,18 @@ fn run(cli: Cli) -> Result<()> {
     }
 
     match command {
-        Action::Edit { note, editor } => return edit(&workspace, &graph, &note, editor),
+        Action::SetBody { note } => {
+            let index = graph.resolve(&note)?;
+            let relative = graph.notes[index].relative_path.clone();
+            let mut body = String::new();
+            std::io::stdin().read_to_string(&mut body)?;
+            set_body(&notes_path(&workspace, &notes_root).join(&relative), &body)?;
+            println!("{relative}");
+            return Ok(());
+        }
+        Action::Edit { note, editor } => {
+            return edit(&workspace, &notes_root, &graph, &note, editor);
+        }
         Action::New { .. } | Action::Serve => unreachable!(),
         Action::Show { note } => run_query(&graph, Query::Show { note }, json),
         Action::List { kind } => run_query(&graph, Query::List { kind }, json),
@@ -233,6 +256,7 @@ fn run_query(graph: &Graph, query: Query, json: bool) -> Result<()> {
 
 fn edit(
     workspace: &Path,
+    notes_root: &Path,
     graph: &Graph,
     note: &str,
     editor: Option<PathBuf>,
@@ -243,7 +267,7 @@ fn edit(
         .or_else(|| std::env::var_os("EDITOR").map(PathBuf::from))
         .unwrap_or_else(|| PathBuf::from("vi"));
     let status = Command::new(&editor)
-        .arg(workspace.join("notes").join(&note.relative_path))
+        .arg(notes_path(workspace, notes_root).join(&note.relative_path))
         .status()
         .map_err(|error| format!("Could not start {}: {error}", editor.display()))?;
     if !status.success() {
@@ -510,8 +534,12 @@ fn print_notes<'a>(notes: impl IntoIterator<Item = &'a Note>) {
 }
 
 /// One response line for one request line. Diagnostics never reach stdout.
-fn serve(workspace: &Path) -> Result<()> {
-    let mut vault = Vault::new(workspace);
+///
+/// The notes root is validated before the first request, so a wrong root fails the
+/// process instead of answering every request with an empty vault.
+fn serve(workspace: &Path, notes_root: &Path) -> Result<()> {
+    let mut vault = Vault::at(workspace, notes_root);
+    vault.refresh()?;
     let stdin = std::io::stdin();
     let mut input = stdin.lock();
     let stdout = std::io::stdout();
@@ -545,9 +573,35 @@ fn respond(vault: &mut Vault, line: &str) -> String {
 }
 
 fn answer(vault: &mut Vault, request: &Value, id: &Value) -> Result<String> {
+    if request.get("cmd").and_then(Value::as_str) == Some("set-body") {
+        return write_body(vault, request, id);
+    }
     let query = query_of(request)?;
     vault.refresh()?;
     let selection = select(vault.graph(), &query)?;
+    let response = ServeResponse {
+        id,
+        ok: true,
+        result: Some(payload(vault.graph(), selection)),
+        error: None,
+    };
+    Ok(serde_json::to_string(&response)?)
+}
+
+/// Replace one note body and answer with the note as it now reads, in the same shape
+/// `show` produces, so a client needs no follow-up request after a save.
+fn write_body(vault: &mut Vault, request: &Value, id: &Value) -> Result<String> {
+    let note = required(request, "set-body", "note")?;
+    let body = required(request, "set-body", "body")?;
+    let relative = {
+        let graph = vault.graph();
+        let index = graph.resolve(&note)?;
+        graph.notes[index].relative_path.clone()
+    };
+    set_body(&vault.root().join(&relative), &body)?;
+    vault.invalidate(&relative);
+    vault.refresh()?;
+    let selection = select(vault.graph(), &Query::Show { note })?;
     let response = ServeResponse {
         id,
         ok: true,

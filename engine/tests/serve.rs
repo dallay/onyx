@@ -120,7 +120,7 @@ impl Server {
 }
 
 fn note_file(root: &Path, name: &str, contents: &str) {
-    let path = root.join("notes").join(name);
+    let path = root.join(name);
     fs::create_dir_all(path.parent().unwrap()).unwrap();
     fs::write(path, contents).unwrap();
 }
@@ -398,7 +398,7 @@ fn a_deleted_note_disappears_and_takes_its_warnings_with_it() {
     assert_eq!(before["result"]["notes"], 3);
     assert_eq!(before["result"]["warnings"].as_array().unwrap().len(), 2);
 
-    fs::remove_file(root.join("notes/projects/profile-tailors.md")).unwrap();
+    fs::remove_file(root.join("projects/profile-tailors.md")).unwrap();
 
     let after = server.request(json!({"id": 2, "cmd": "check"}));
     assert_eq!(after["result"]["notes"], 2);
@@ -435,11 +435,7 @@ fn a_renamed_note_is_served_under_its_new_path() {
     let before = server.request(json!({"id": 1, "cmd": "list"}));
     assert_eq!(before["result"]["notes"][1]["path"], "kotlin.md");
 
-    fs::rename(
-        root.join("notes/kotlin.md"),
-        root.join("notes/kotlin-language.md"),
-    )
-    .unwrap();
+    fs::rename(root.join("kotlin.md"), root.join("kotlin-language.md")).unwrap();
 
     let after = server.request(json!({"id": 2, "cmd": "list"}));
     assert_eq!(after["result"]["notes"][1]["path"], "kotlin-language.md");
@@ -519,7 +515,7 @@ fn an_unchanged_stat_stamp_serves_the_cached_source() {
     // Documented staleness window: an edit that keeps both mtime and length is not seen.
     let dir = healthy_vault();
     let root = dir.path();
-    let path = root.join("notes/kotlin.md");
+    let path = root.join("kotlin.md");
     let mut server = Server::open(root);
     assert_eq!(
         server.request(json!({"id": 1, "cmd": "show", "note": "Kotlin"}))["result"]["source"],
@@ -560,9 +556,148 @@ fn an_unchanged_stat_stamp_serves_the_cached_source() {
     assert!(status.success());
 }
 
+#[test]
+fn serve_refuses_to_start_when_the_notes_root_is_missing() {
+    let parent = tempdir().unwrap();
+    let workspace = parent.path().join("not-a-vault");
+    let output = Command::new(env!("CARGO_BIN_EXE_onyx"))
+        .arg("--workspace")
+        .arg(&workspace)
+        .arg("serve")
+        .output()
+        .expect("serve must run");
+    assert!(
+        !output.status.success(),
+        "serve must not start against a missing notes root"
+    );
+    assert!(
+        output.stdout.is_empty(),
+        "serve must not answer a request with an empty vault: {:?}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    assert_eq!(
+        String::from_utf8(output.stderr).unwrap(),
+        format!(
+            "Error: Notes root does not exist: {}\n",
+            std::path::absolute(&workspace).unwrap().display()
+        )
+    );
+}
+
+#[test]
+fn serve_refuses_to_start_when_the_notes_root_is_a_file() {
+    let dir = healthy_vault();
+    let root = dir.path();
+    fs::write(root.join("notes.md"), "No es un directorio.\n").unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_onyx"))
+        .arg("--workspace")
+        .arg(root)
+        .arg("--notes-root")
+        .arg("notes.md")
+        .arg("serve")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("serve must run");
+    // A request already piped in must not be answered from an empty vault.
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"{\"id\":1,\"cmd\":\"check\"}\n")
+        .unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert!(
+        !output.status.success(),
+        "serve must not start when the notes root is a file"
+    );
+    assert!(
+        output.stdout.is_empty(),
+        "serve must not answer a request with an empty vault: {:?}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    assert_eq!(
+        String::from_utf8(output.stderr).unwrap(),
+        format!(
+            "Error: Notes root is not a directory: {}\n",
+            root.join("notes.md").display()
+        )
+    );
+}
+
 impl Server {
     fn send_raw_then_read(&mut self, line: &str) -> Value {
         self.send_raw(line);
         self.read_line()
     }
+}
+
+#[test]
+fn set_body_preserves_the_frontmatter_and_answers_with_the_new_note() {
+    let workspace = tempdir().unwrap();
+    fs::write(
+        workspace.path().join("note.md"),
+        "---\nid: n\ntitle: Alpine\nstatus: active\n---\n\nViejo cuerpo.\n",
+    )
+    .unwrap();
+    let mut server = Server::open(workspace.path());
+    let response = server.request(json!({
+        "id": 1, "cmd": "set-body", "note": "Alpine", "body": "Cuerpo nuevo.\n"
+    }));
+    assert_eq!(response["ok"], json!(true), "{response}");
+    let source = response["result"]["source"].as_str().unwrap().to_owned();
+    assert!(source.contains("status: active"), "frontmatter lost: {source}");
+    assert!(source.contains("Cuerpo nuevo."), "{source}");
+    assert!(!source.contains("Viejo cuerpo."), "{source}");
+
+    let shown = server.request(json!({"id": 2, "cmd": "show", "note": "Alpine"}));
+    assert_eq!(shown["result"]["source"].as_str().unwrap(), source);
+}
+
+#[test]
+fn a_rewrite_of_the_same_length_is_visible_on_the_next_request() {
+    let workspace = tempdir().unwrap();
+    fs::write(
+        workspace.path().join("note.md"),
+        "---\ntitle: Alpine\n---\n\nAAAA\n",
+    )
+    .unwrap();
+    let mut server = Server::open(workspace.path());
+    let before = server.request(json!({"id": 1, "cmd": "show", "note": "Alpine"}));
+    assert!(before["result"]["source"].as_str().unwrap().contains("AAAA"));
+
+    let saved = server.request(json!({
+        "id": 2, "cmd": "set-body", "note": "Alpine", "body": "BBBB\n"
+    }));
+    assert_eq!(saved["ok"], json!(true), "{saved}");
+
+    let after = server.request(json!({"id": 3, "cmd": "show", "note": "Alpine"}));
+    let source = after["result"]["source"].as_str().unwrap();
+    assert!(source.contains("BBBB"), "a save must never answer with the replaced body: {source}");
+    assert!(!source.contains("AAAA"), "{source}");
+}
+
+#[test]
+fn set_body_rejects_an_unknown_note_and_a_missing_body() {
+    let workspace = tempdir().unwrap();
+    fs::write(
+        workspace.path().join("note.md"),
+        "---\ntitle: Alpine\n---\n\nBody.\n",
+    )
+    .unwrap();
+    let mut server = Server::open(workspace.path());
+
+    let unknown = server.request(json!({
+        "id": 1, "cmd": "set-body", "note": "Missing", "body": "x"
+    }));
+    assert_eq!(unknown["ok"], json!(false));
+    assert!(unknown["error"].as_str().unwrap().contains("not found"), "{unknown}");
+
+    let missing = server.request(json!({"id": 2, "cmd": "set-body", "note": "Alpine"}));
+    assert_eq!(missing["ok"], json!(false));
+    assert!(missing["error"].as_str().unwrap().contains("body"), "{missing}");
+
+    let shown = server.request(json!({"id": 3, "cmd": "show", "note": "Alpine"}));
+    assert!(shown["result"]["source"].as_str().unwrap().contains("Body."));
 }

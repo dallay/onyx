@@ -48,7 +48,7 @@ fn run(workspace: &Path, args: &[&str]) -> Output {
 }
 
 fn note_file(root: &Path, name: &str, contents: &str) {
-    let path = root.join("notes").join(name);
+    let path = root.join(name);
     fs::create_dir_all(path.parent().unwrap()).unwrap();
     fs::write(path, contents).unwrap();
 }
@@ -322,6 +322,40 @@ fn every_json_response_carries_top_level_warnings() {
             stderr(&output)
         );
     }
+}
+
+#[test]
+fn json_mode_reports_a_missing_notes_root_without_a_success_object() {
+    let parent = tempdir().unwrap();
+    let workspace = parent.path().join("not-a-vault");
+    let expected = format!(
+        "Error: Notes root does not exist: {}\n",
+        std::path::absolute(&workspace).unwrap().display()
+    );
+    for args in [
+        vec!["check", "--json"],
+        vec!["list", "--json"],
+        vec!["graph", "--json"],
+    ] {
+        let output = run(&workspace, &args);
+        assert!(!output.status.success(), "{args:?} must exit non-zero");
+        assert!(
+            output.stdout.is_empty(),
+            "{args:?} must not print a success object for a missing root: {:?}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+        assert_eq!(stderr(&output), expected, "{args:?} must name the root");
+    }
+
+    // An existing empty directory stays a valid vault, in JSON mode too.
+    let empty = tempdir().unwrap();
+    let output = run(empty.path(), &["check", "--json"]);
+    assert!(output.status.success());
+    let value = parse(&output);
+    assert_eq!(value["notes"], 0);
+    assert_eq!(value["relationships"], 0);
+    assert_eq!(value["warnings"], serde_json::json!([]));
+    assert_eq!(stderr(&output), "");
 }
 
 #[test]

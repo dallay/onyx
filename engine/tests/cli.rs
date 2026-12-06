@@ -21,6 +21,22 @@ fn successful(output: Output) -> String {
     String::from_utf8(output.stdout).unwrap()
 }
 
+/// The notes root as the engine resolves it: absolute workspace, flag joined.
+fn resolved_root(workspace: &Path, notes_root: Option<&str>) -> std::path::PathBuf {
+    let workspace = std::path::absolute(workspace).unwrap();
+    match notes_root {
+        Some(root) => workspace.join(root),
+        None => workspace,
+    }
+}
+
+fn root_error(message: &str, workspace: &Path, notes_root: Option<&str>) -> String {
+    format!(
+        "Error: {message}: {}\n",
+        resolved_root(workspace, notes_root).display()
+    )
+}
+
 #[test]
 fn restores_graph_from_markdown_after_an_external_edit() {
     let workspace = tempdir().unwrap();
@@ -42,6 +58,11 @@ fn restores_graph_from_markdown_after_an_external_edit() {
     let project_path = Path::new(created.trim());
     let original = fs::read_to_string(project_path).unwrap();
     assert!(original.contains("id:"));
+    assert_eq!(
+        fs::canonicalize(project_path.parent().unwrap()).unwrap(),
+        fs::canonicalize(root).unwrap(),
+        "new must create the note in the vault root"
+    );
     assert_eq!(
         successful(run(root, &["show", "Profile Tailors"])),
         original
@@ -89,12 +110,14 @@ fn restores_graph_from_markdown_after_an_external_edit() {
 fn queries_the_sample_graph_and_intersects_typed_targets() {
     let example = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/profile-tailors");
     assert_eq!(
-        successful(run(&example, &["check"])).trim(),
+        successful(run(&example, &["--notes-root", "notes", "check"])).trim(),
         "6 notes, 6 relationships."
     );
     let shared = successful(run(
         &example,
         &[
+            "--notes-root",
+            "notes",
             "shared",
             "cortex",
             "profile-tailors",
@@ -113,7 +136,7 @@ fn queries_the_sample_graph_and_intersects_typed_targets() {
 fn diagnoses_ambiguous_and_missing_targets_without_hiding_healthy_notes() {
     let workspace = tempdir().unwrap();
     let root = workspace.path();
-    let notes = root.join("notes");
+    let notes = root;
     fs::create_dir_all(notes.join("languages")).unwrap();
     fs::write(notes.join("kotlin.md"), "# Kotlin\n").unwrap();
     fs::write(
@@ -153,7 +176,7 @@ relations:
 fn body_wikilinks_create_links_and_backlinks() {
     let workspace = tempdir().unwrap();
     let root = workspace.path();
-    let notes = root.join("notes");
+    let notes = root;
     fs::create_dir_all(&notes).unwrap();
     fs::write(
         notes.join("kotlin.md"),
@@ -226,4 +249,313 @@ Usa [[Kotlin]], [[Spring Boot]] y [[Kotlin]] otra vez.
             .unwrap()
             .contains("project.md: Note not found: \"Spring Boot\"")
     );
+}
+
+#[test]
+fn a_vault_with_notes_at_the_root_is_read_without_the_flag() {
+    let workspace = tempdir().unwrap();
+    let root = workspace.path();
+    fs::write(
+        root.join("a.md"),
+        "---
+id: a
+title: A
+---
+
+Enlaza [[b]].
+",
+    )
+    .unwrap();
+    fs::create_dir_all(root.join("sub")).unwrap();
+    fs::write(
+        root.join("sub/b.md"),
+        "---
+id: b
+title: B
+---
+
+Enlaza [[a]].
+",
+    )
+    .unwrap();
+
+    // Hidden entries are not notes, wherever they sit in the vault.
+    for hidden in [".obsidian/app.md", ".git/objects.md"] {
+        let path = root.join(hidden);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, "No es una nota.\n").unwrap();
+    }
+    fs::write(root.join(".DS_Store"), "No es una nota.\n").unwrap();
+
+    let check = run(root, &["check"]);
+    assert_eq!(
+        String::from_utf8(check.stdout).unwrap().trim(),
+        "2 notes, 2 relationships."
+    );
+    assert!(
+        check.status.success(),
+        "hidden entries must not become notes or warnings: {}",
+        String::from_utf8_lossy(&check.stderr)
+    );
+
+    assert_eq!(
+        successful(run(root, &["backlinks", "a"])).trim(),
+        "B [Note] -LINKS-> A [Note]"
+    );
+    assert_eq!(
+        successful(run(root, &["backlinks", "b"])).trim(),
+        "A [Note] -LINKS-> B [Note]"
+    );
+    // Paths stay relative to the vault root, subdirectories included.
+    assert_eq!(
+        successful(run(root, &["list"])).trim(),
+        "A [Note]  a.md\nB [Note]  sub/b.md"
+    );
+}
+
+#[test]
+fn notes_root_flag_narrows_indexing_to_a_subdirectory() {
+    let workspace = tempdir().unwrap();
+    let root = workspace.path();
+    fs::create_dir_all(root.join("projects")).unwrap();
+    fs::create_dir_all(root.join("notes")).unwrap();
+    fs::write(
+        root.join("kotlin.md"),
+        "---
+id: kotlin
+title: Kotlin
+---
+
+Lenguaje.
+",
+    )
+    .unwrap();
+    fs::write(
+        root.join("projects/pt.md"),
+        "---
+id: pt
+title: Profile Tailors
+---
+
+Usa [[Kotlin]].
+",
+    )
+    .unwrap();
+    fs::write(
+        root.join("notes/archive.md"),
+        "---
+id: archive
+title: Archive
+---
+
+Nota archivada.
+",
+    )
+    .unwrap();
+
+    assert_eq!(
+        successful(run(root, &["check"])).trim(),
+        "3 notes, 1 relationships."
+    );
+
+    // The narrowing root is still relative to the workspace, and the reported path
+    // is relative to that root, not to the workspace.
+    assert_eq!(
+        successful(run(root, &["--notes-root", "notes", "check"])).trim(),
+        "1 notes, 0 relationships."
+    );
+    assert_eq!(
+        successful(run(root, &["--notes-root", "notes", "list"])).trim(),
+        "Archive [Note]  archive.md"
+    );
+    assert_eq!(
+        successful(run(root, &["--notes-root", "projects", "list"])).trim(),
+        "Profile Tailors [Note]  pt.md"
+    );
+
+    let outside = run(root, &["--notes-root", "notes", "backlinks", "Kotlin"]);
+    assert!(
+        !outside.status.success(),
+        "a narrowed root must not reach notes above it"
+    );
+    assert!(
+        String::from_utf8(outside.stderr)
+            .unwrap()
+            .contains("Note not found: \"Kotlin\"")
+    );
+}
+
+#[test]
+fn a_missing_workspace_fails_instead_of_reporting_an_empty_vault() {
+    let parent = tempdir().unwrap();
+    let workspace = parent.path().join("not-a-vault");
+    let commands: [&[&str]; 6] = [
+        &["check"],
+        &["list"],
+        &["search", "kotlin"],
+        &["graph"],
+        &["backlinks", "Kotlin"],
+        &["show", "Kotlin"],
+    ];
+    for args in commands {
+        let output = run(&workspace, args);
+        assert!(
+            !output.status.success(),
+            "{args:?} must not turn a wrong directory into an empty vault"
+        );
+        assert!(
+            output.stdout.is_empty(),
+            "{args:?} must not print a success payload: {:?}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+        assert_eq!(
+            String::from_utf8(output.stderr).unwrap(),
+            root_error("Notes root does not exist", &workspace, None),
+            "{args:?} must name the resolved notes root"
+        );
+    }
+}
+
+#[test]
+fn a_missing_explicit_notes_root_fails_instead_of_reporting_an_empty_vault() {
+    let workspace = tempdir().unwrap();
+    let root = workspace.path();
+    fs::write(root.join("a.md"), "---\ntitle: A\n---\n").unwrap();
+
+    for args in [
+        vec!["--notes-root", "does-not-exist", "check"],
+        vec!["--notes-root", "does-not-exist", "list"],
+    ] {
+        let output = run(root, &args);
+        assert!(!output.status.success(), "{args:?} must fail");
+        assert!(
+            output.stdout.is_empty(),
+            "{args:?} must not print a success payload: {:?}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+        assert_eq!(
+            String::from_utf8(output.stderr).unwrap(),
+            root_error("Notes root does not exist", root, Some("does-not-exist")),
+            "{args:?} must name the resolved notes root"
+        );
+    }
+
+    // The workspace itself is still a valid vault, so the defect is only the flag.
+    assert_eq!(
+        successful(run(root, &["check"])).trim(),
+        "1 notes, 0 relationships."
+    );
+}
+
+#[test]
+fn a_notes_root_that_is_a_file_fails_instead_of_reporting_an_empty_vault() {
+    let workspace = tempdir().unwrap();
+    let root = workspace.path();
+    fs::write(root.join("not-a-directory.md"), "No es un directorio.\n").unwrap();
+
+    let output = run(root, &["--notes-root", "not-a-directory.md", "check"]);
+    assert!(!output.status.success(), "a file is not a notes root");
+    assert!(
+        output.stdout.is_empty(),
+        "a file root must not print a success payload: {:?}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    assert_eq!(
+        String::from_utf8(output.stderr).unwrap(),
+        root_error(
+            "Notes root is not a directory",
+            root,
+            Some("not-a-directory.md")
+        )
+    );
+
+    // The same check applies to the default root when the workspace is a file.
+    let file_workspace = root.join("not-a-directory.md");
+    let output = run(&file_workspace, &["check"]);
+    assert!(!output.status.success());
+    assert!(output.stdout.is_empty());
+    assert_eq!(
+        String::from_utf8(output.stderr).unwrap(),
+        root_error("Notes root is not a directory", &file_workspace, None)
+    );
+}
+
+#[test]
+fn an_existing_empty_directory_is_a_valid_empty_vault() {
+    let workspace = tempdir().unwrap();
+    let root = workspace.path();
+    fs::create_dir_all(root.join("notes")).unwrap();
+
+    let check = run(root, &["--notes-root", "notes", "check"]);
+    assert!(
+        check.status.success(),
+        "an empty vault is valid: {}",
+        String::from_utf8_lossy(&check.stderr)
+    );
+    assert_eq!(
+        String::from_utf8(check.stdout).unwrap(),
+        "0 notes, 0 relationships.\n"
+    );
+    assert!(
+        check.stderr.is_empty(),
+        "an empty vault is not a problem: {:?}",
+        String::from_utf8_lossy(&check.stderr)
+    );
+    assert_eq!(
+        successful(run(root, &["--notes-root", "notes", "list"])),
+        "No matching notes.\n"
+    );
+
+    // Files that are not Markdown do not make the directory invalid either.
+    fs::write(root.join("notes/readme.txt"), "No es una nota.\n").unwrap();
+    fs::write(root.join("notes/.DS_Store"), "No es una nota.\n").unwrap();
+    assert_eq!(
+        successful(run(root, &["--notes-root", "notes", "check"])).trim(),
+        "0 notes, 0 relationships."
+    );
+
+    // The default root follows the same rule.
+    let default = tempdir().unwrap();
+    assert_eq!(
+        successful(run(default.path(), &["check"])).trim(),
+        "0 notes, 0 relationships."
+    );
+}
+
+#[test]
+fn set_body_reads_the_new_body_from_stdin() {
+    use std::io::Write as _;
+    let workspace = tempdir().unwrap();
+    let root = workspace.path();
+    fs::write(
+        root.join("note.md"),
+        "---\nid: n\ntitle: Alpine\nstatus: active\n---\n\nViejo.\n",
+    )
+    .unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_onyx"))
+        .arg("--workspace")
+        .arg(root)
+        .args(["set-body", "Alpine"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"Desde stdin.\n")
+        .unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(String::from_utf8(output.stdout).unwrap().trim(), "note.md");
+    let on_disk = fs::read_to_string(root.join("note.md")).unwrap();
+    assert!(on_disk.contains("status: active"), "{on_disk}");
+    assert!(on_disk.contains("Desde stdin."), "{on_disk}");
+    assert!(!on_disk.contains("Viejo."), "{on_disk}");
 }
