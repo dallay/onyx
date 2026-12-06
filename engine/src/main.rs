@@ -1,10 +1,9 @@
 use clap::{Parser, Subcommand, ValueEnum};
 use onyx_cli::{
-    Edge, Frontmatter, Graph, Note, Relation, Result, Vault, create_note_at, matches_filter,
-    normalize, notes_path, set_body,
+    Direction as FilterDirection, Edge, Frontmatter, Graph, Note, Query, Relation, Result,
+    Selection, Session, create_note_at, notes_path, payload, select, set_body,
 };
 use serde::Serialize;
-use serde_json::Value;
 use std::io::{BufRead, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
@@ -88,6 +87,7 @@ enum Action {
     Serve,
 }
 
+/// The `--direction` filter as the command line spells it.
 #[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
 enum Direction {
     Incoming,
@@ -95,43 +95,14 @@ enum Direction {
     Both,
 }
 
-/// A query whose answer does not depend on how it was asked for.
-enum Query {
-    Check,
-    List {
-        kind: Option<String>,
-    },
-    Search {
-        query: String,
-        kind: Option<String>,
-    },
-    Show {
-        note: String,
-    },
-    Graph {
-        note: Option<String>,
-        direction: Option<Direction>,
-        predicate: Option<String>,
-        kind: Option<String>,
-    },
-    Shared {
-        left: String,
-        right: String,
-        predicate: Option<String>,
-        kind: Option<String>,
-    },
-    Backlinks {
-        note: String,
-    },
-}
-
-/// What a query selects from the graph, before it is turned into text or JSON.
-enum Selection<'a> {
-    Check,
-    Notes(Vec<&'a Note>),
-    Show(&'a Note),
-    Edges(Vec<&'a Edge>),
-    Backlinks(Vec<&'a Edge>),
+impl From<Direction> for FilterDirection {
+    fn from(direction: Direction) -> Self {
+        match direction {
+            Direction::Incoming => FilterDirection::Incoming,
+            Direction::Outgoing => FilterDirection::Outgoing,
+            Direction::Both => FilterDirection::Both,
+        }
+    }
 }
 
 fn parse_relation(value: &str) -> std::result::Result<Relation, String> {
@@ -214,7 +185,7 @@ fn run(cli: Cli) -> Result<()> {
             &graph,
             Query::Graph {
                 note,
-                direction,
+                direction: direction.map(FilterDirection::from),
                 predicate,
                 kind,
             },
@@ -276,221 +247,6 @@ fn edit(
     Ok(())
 }
 
-/// The single place that decides which part of the graph a query selects.
-fn select<'a>(graph: &'a Graph, query: &Query) -> Result<Selection<'a>> {
-    Ok(match query {
-        Query::Check => Selection::Check,
-        Query::List { kind } => Selection::Notes(
-            graph
-                .notes
-                .iter()
-                .filter(|note| note.matches("", kind.as_deref()))
-                .collect(),
-        ),
-        Query::Search { query, kind } => {
-            let query = normalize(query);
-            if query.is_empty() {
-                return Err("Enter a nonempty search query".into());
-            }
-            Selection::Notes(
-                graph
-                    .notes
-                    .iter()
-                    .filter(|note| note.matches(&query, kind.as_deref()))
-                    .collect(),
-            )
-        }
-        Query::Show { note } => Selection::Show(&graph.notes[graph.resolve(note)?]),
-        Query::Graph {
-            note,
-            direction,
-            predicate,
-            kind,
-        } => {
-            let focus = note
-                .as_deref()
-                .map(|note| graph.resolve(note))
-                .transpose()?;
-            Selection::Edges(
-                graph
-                    .edges
-                    .iter()
-                    .filter(|edge| {
-                        matches_filter(&edge.predicate, predicate.as_deref())
-                            && in_neighborhood(graph, edge, focus, *direction, kind.as_deref())
-                    })
-                    .collect(),
-            )
-        }
-        Query::Shared {
-            left,
-            right,
-            predicate,
-            kind,
-        } => {
-            let left = graph.resolve(left)?;
-            let right = graph.resolve(right)?;
-            Selection::Notes(
-                graph
-                    .shared_targets(left, right, predicate.as_deref())
-                    .into_iter()
-                    .map(|target| &graph.notes[target])
-                    .filter(|note| matches_filter(&note.kind, kind.as_deref()))
-                    .collect(),
-            )
-        }
-        Query::Backlinks { note } => {
-            let focus = graph.resolve(note)?;
-            Selection::Backlinks(graph.incoming(focus))
-        }
-    })
-}
-
-fn in_neighborhood(
-    graph: &Graph,
-    edge: &Edge,
-    focus: Option<usize>,
-    direction: Option<Direction>,
-    kind: Option<&str>,
-) -> bool {
-    let Some(focus) = focus else { return true };
-    let incoming = !matches!(direction, Some(Direction::Outgoing))
-        && edge.target == focus
-        && matches_filter(&graph.notes[edge.source].kind, kind);
-    let outgoing = !matches!(direction, Some(Direction::Incoming))
-        && edge.source == focus
-        && matches_filter(&graph.notes[edge.target].kind, kind);
-    incoming || outgoing
-}
-
-/// A note as the JSON protocol exposes it. `id` is null when the frontmatter has none.
-#[derive(Serialize)]
-struct NoteJson<'a> {
-    id: Option<&'a str>,
-    title: &'a str,
-    kind: &'a str,
-    path: &'a str,
-    tags: &'a [String],
-}
-
-impl<'a> NoteJson<'a> {
-    fn of(note: &'a Note) -> Self {
-        Self {
-            id: note
-                .metadata
-                .id
-                .as_deref()
-                .map(str::trim)
-                .filter(|id| !id.is_empty()),
-            title: &note.title,
-            kind: &note.kind,
-            path: &note.relative_path,
-            tags: &note.metadata.tags,
-        }
-    }
-}
-
-#[derive(Serialize)]
-struct NotesResponse<'a> {
-    notes: Vec<NoteJson<'a>>,
-    warnings: &'a [String],
-}
-
-#[derive(Serialize)]
-struct CheckResponse<'a> {
-    notes: usize,
-    relationships: usize,
-    warnings: &'a [String],
-}
-
-#[derive(Serialize)]
-struct ShowResponse<'a> {
-    #[serde(flatten)]
-    note: NoteJson<'a>,
-    source: &'a str,
-    links: &'a [String],
-    warnings: &'a [String],
-}
-
-#[derive(Serialize)]
-struct EdgeJson<'a> {
-    source: NoteJson<'a>,
-    predicate: &'a str,
-    target: NoteJson<'a>,
-}
-
-#[derive(Serialize)]
-struct GraphResponse<'a> {
-    edges: Vec<EdgeJson<'a>>,
-    warnings: &'a [String],
-}
-
-#[derive(Serialize)]
-struct BacklinkJson<'a> {
-    source: NoteJson<'a>,
-    predicate: &'a str,
-}
-
-#[derive(Serialize)]
-struct BacklinksResponse<'a> {
-    backlinks: Vec<BacklinkJson<'a>>,
-    warnings: &'a [String],
-}
-
-/// Every JSON payload the CLI and the serve protocol can publish.
-#[derive(Serialize)]
-#[serde(untagged)]
-enum Payload<'a> {
-    Check(CheckResponse<'a>),
-    Notes(NotesResponse<'a>),
-    Show(ShowResponse<'a>),
-    Graph(GraphResponse<'a>),
-    Backlinks(BacklinksResponse<'a>),
-}
-
-/// Turn a selection into its JSON payload, so both surfaces cannot drift apart.
-fn payload<'a>(graph: &'a Graph, selection: Selection<'a>) -> Payload<'a> {
-    match selection {
-        Selection::Check => Payload::Check(CheckResponse {
-            notes: graph.notes.len(),
-            relationships: graph.edges.len(),
-            warnings: &graph.warnings,
-        }),
-        Selection::Notes(notes) => Payload::Notes(NotesResponse {
-            notes: notes.into_iter().map(NoteJson::of).collect(),
-            warnings: &graph.warnings,
-        }),
-        Selection::Show(note) => Payload::Show(ShowResponse {
-            note: NoteJson::of(note),
-            source: &note.source,
-            links: &note.links,
-            warnings: &graph.warnings,
-        }),
-        Selection::Edges(edges) => Payload::Graph(GraphResponse {
-            edges: edges.into_iter().map(|edge| edge_json(graph, edge)).collect(),
-            warnings: &graph.warnings,
-        }),
-        Selection::Backlinks(edges) => Payload::Backlinks(BacklinksResponse {
-            backlinks: edges
-                .into_iter()
-                .map(|edge| BacklinkJson {
-                    source: NoteJson::of(&graph.notes[edge.source]),
-                    predicate: &edge.predicate,
-                })
-                .collect(),
-            warnings: &graph.warnings,
-        }),
-    }
-}
-
-fn edge_json<'a>(graph: &'a Graph, edge: &'a Edge) -> EdgeJson<'a> {
-    EdgeJson {
-        source: NoteJson::of(&graph.notes[edge.source]),
-        predicate: &edge.predicate,
-        target: NoteJson::of(&graph.notes[edge.target]),
-    }
-}
-
 fn emit<T: Serialize>(value: &T) -> Result<()> {
     println!("{}", serde_json::to_string(value)?);
     Ok(())
@@ -535,11 +291,10 @@ fn print_notes<'a>(notes: impl IntoIterator<Item = &'a Note>) {
 
 /// One response line for one request line. Diagnostics never reach stdout.
 ///
-/// The notes root is validated before the first request, so a wrong root fails the
-/// process instead of answering every request with an empty vault.
+/// The session validates the notes root before the first request, so a wrong root fails
+/// the process instead of answering every request with an empty vault.
 fn serve(workspace: &Path, notes_root: &Path) -> Result<()> {
-    let mut vault = Vault::at(workspace, notes_root);
-    vault.refresh()?;
+    let mut session = Session::open(workspace, notes_root)?;
     let stdin = std::io::stdin();
     let mut input = stdin.lock();
     let stdout = std::io::stdout();
@@ -550,149 +305,13 @@ fn serve(workspace: &Path, notes_root: &Path) -> Result<()> {
         if input.read_line(&mut line)? == 0 {
             return Ok(());
         }
-        let request = line.trim();
-        if request.is_empty() {
+        if line.trim().is_empty() {
             continue;
         }
-        let response = respond(&mut vault, request);
+        let response = session.exchange(&line);
         writeln!(output, "{response}")?;
         output.flush()?;
     }
-}
-
-fn respond(vault: &mut Vault, line: &str) -> String {
-    let request: Value = match serde_json::from_str(line) {
-        Ok(request) => request,
-        Err(error) => return failure(&Value::Null, &format!("invalid JSON request: {error}")),
-    };
-    let id = request.get("id").cloned().unwrap_or(Value::Null);
-    match answer(vault, &request, &id) {
-        Ok(response) => response,
-        Err(error) => failure(&id, &error.to_string()),
-    }
-}
-
-fn answer(vault: &mut Vault, request: &Value, id: &Value) -> Result<String> {
-    if request.get("cmd").and_then(Value::as_str) == Some("set-body") {
-        return write_body(vault, request, id);
-    }
-    let query = query_of(request)?;
-    vault.refresh()?;
-    let selection = select(vault.graph(), &query)?;
-    let response = ServeResponse {
-        id,
-        ok: true,
-        result: Some(payload(vault.graph(), selection)),
-        error: None,
-    };
-    Ok(serde_json::to_string(&response)?)
-}
-
-/// Replace one note body and answer with the note as it now reads, in the same shape
-/// `show` produces, so a client needs no follow-up request after a save.
-fn write_body(vault: &mut Vault, request: &Value, id: &Value) -> Result<String> {
-    let note = required(request, "set-body", "note")?;
-    let body = required(request, "set-body", "body")?;
-    let relative = {
-        let graph = vault.graph();
-        let index = graph.resolve(&note)?;
-        graph.notes[index].relative_path.clone()
-    };
-    set_body(&vault.root().join(&relative), &body)?;
-    vault.invalidate(&relative);
-    vault.refresh()?;
-    let selection = select(vault.graph(), &Query::Show { note })?;
-    let response = ServeResponse {
-        id,
-        ok: true,
-        result: Some(payload(vault.graph(), selection)),
-        error: None,
-    };
-    Ok(serde_json::to_string(&response)?)
-}
-
-fn failure(id: &Value, message: &str) -> String {
-    let response: ServeResponse<'_> = ServeResponse {
-        id,
-        ok: false,
-        result: None,
-        error: Some(message),
-    };
-    serde_json::to_string(&response).unwrap_or_else(|_| {
-        r#"{"id":null,"ok":false,"error":"response serialization failed"}"#.to_owned()
-    })
-}
-
-#[derive(Serialize)]
-struct ServeResponse<'a> {
-    id: &'a Value,
-    ok: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    result: Option<Payload<'a>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    error: Option<&'a str>,
-}
-
-/// Read one request object into the same `Query` the CLI builds.
-fn query_of(request: &Value) -> Result<Query> {
-    if !request.is_object() {
-        return Err("a request must be a JSON object".into());
-    }
-    let command = text(request, "cmd")?.ok_or("a request needs a string \"cmd\"")?;
-    Ok(match command.as_str() {
-        "check" => Query::Check,
-        "list" => Query::List {
-            kind: text(request, "type")?,
-        },
-        "search" => Query::Search {
-            query: required(request, "search", "query")?,
-            kind: text(request, "type")?,
-        },
-        "show" => Query::Show {
-            note: required(request, "show", "note")?,
-        },
-        "graph" => Query::Graph {
-            note: text(request, "note")?,
-            direction: direction_of(request)?,
-            predicate: text(request, "predicate")?,
-            kind: text(request, "type")?,
-        },
-        "shared" => Query::Shared {
-            left: required(request, "shared", "left")?,
-            right: required(request, "shared", "right")?,
-            predicate: text(request, "predicate")?,
-            kind: text(request, "type")?,
-        },
-        "backlinks" => Query::Backlinks {
-            note: required(request, "backlinks", "note")?,
-        },
-        other => return Err(format!("unknown command {other:?}").into()),
-    })
-}
-
-fn direction_of(request: &Value) -> Result<Option<Direction>> {
-    let Some(direction) = text(request, "direction")? else {
-        return Ok(None);
-    };
-    match direction.to_lowercase().as_str() {
-        "incoming" => Ok(Some(Direction::Incoming)),
-        "outgoing" => Ok(Some(Direction::Outgoing)),
-        "both" => Ok(Some(Direction::Both)),
-        other => Err(format!("unknown direction {other:?}").into()),
-    }
-}
-
-/// A missing or `null` parameter is absent; a present non-string is an error.
-fn text(request: &Value, name: &str) -> Result<Option<String>> {
-    match request.get(name) {
-        None | Some(Value::Null) => Ok(None),
-        Some(Value::String(text)) => Ok(Some(text.clone())),
-        Some(_) => Err(format!("\"{name}\" must be a string").into()),
-    }
-}
-
-fn required(request: &Value, command: &str, name: &str) -> Result<String> {
-    text(request, name)?.ok_or_else(|| format!("a {command} request needs a string \"{name}\"").into())
 }
 
 fn main() -> ExitCode {

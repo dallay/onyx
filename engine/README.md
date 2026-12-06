@@ -124,6 +124,66 @@ printf '%s\n' '{"id":1,"cmd":"check"}' '{"id":2,"cmd":"backlinks","note":"Kotlin
 
 La primera línea informa de los recuentos y la segunda de las notas que apuntan a Kotlin, las mismas que imprime `onyx -w examples/profile-tailors --notes-root notes backlinks Kotlin`.
 
+## Sesión en proceso
+
+El despachador de `serve` vive en la biblioteca, no en el binario: `onyx_cli::Session` lo
+expone para un host que no puede abrir un proceso, como una app móvil. `Session::open`
+valida la raíz de notas igual que `serve` al arrancar, y `Session::exchange` recibe una línea
+de petición y devuelve la misma línea de respuesta que el proceso escribiría en su salida
+estándar. `onyx serve` es ahora un bucle sobre la sesión, así que las dos superficies no
+pueden divergir; `tests/session.rs` compara byte a byte la respuesta de la sesión con la del
+proceso para el mismo vault.
+
+```rust
+use onyx_cli::Session;
+
+let mut session = Session::open(workspace, notes_root)?;
+let response = session.exchange(r#"{"id":1,"cmd":"check"}"#);
+```
+
+Una petición que no se puede responder devuelve una línea con `ok` en `false` y la sesión
+sigue atendiendo la siguiente. El espacio en blanco alrededor de la línea, incluido el salto
+de línea final, se ignora.
+
+## ABI de C con sesión
+
+`onyx_session_open(workspace, notes_root)` devuelve un puntero opaco a `OnyxSession` y
+`onyx_session_exchange(session, line)` devuelve una línea de respuesta propia, que se libera
+con `onyx_string_free`. `onyx_session_close(session)` libera el handle.
+
+- `onyx_session_open` nunca devuelve nulo: si una ruta no se puede leer, o la raíz de notas
+  falta o es un archivo, el handle informa el motivo como una línea `ok:false` en sus
+  respuestas, así que el host nunca tiene que distinguir un puntero nulo antes de poder
+  decir qué falló.
+- `onyx_session_exchange` nunca devuelve nulo y nunca libera el handle. Un handle nulo, un
+  handle ya cerrado y una línea de petición ilegible se informan también como una línea de
+  error del protocolo.
+- `onyx_session_close` acepta nulo y tolera una segunda llamada con el mismo handle: el
+  handle es una clave de una tabla que posee el motor, no memoria que el host pueda tocar,
+  así que solo la primera llamada libera la sesión y un handle ya cerrado solo produce una
+  línea de error. Las claves no se reutilizan, así que un handle viejo nunca alcanza una
+  sesión abierta después.
+- Los intercambios de un mismo handle se serializan y cerrar mientras otro hilo intercambia
+  es seguro: el intercambio en curso mantiene la sesión viva hasta responder.
+- Ningún panic cruza la frontera: cada punto de entrada lo convierte en una línea de error.
+
+`onyx_summarize` y `onyx_string_free` conservan el contrato que ya tenían.
+
+## JNI para Android
+
+Los puntos de entrada de JNI se compilan solo para Android, con `#[cfg(target_os = "android")]`
+y una dependencia de `jni` limitada a ese destino, así que el staticlib de iOS no lleva
+ningún símbolo `Java_`. La clase es `com.dallay.onyx.engine.NativeBridge`:
+
+| Método | Símbolo exportado |
+| --- | --- |
+| `open(workspace: String, notesRoot: String): Long` | `Java_com_dallay_onyx_engine_NativeBridge_open` |
+| `exchange(handle: Long, line: String): String` | `Java_com_dallay_onyx_engine_NativeBridge_exchange` |
+| `close(handle: Long)` | `Java_com_dallay_onyx_engine_NativeBridge_close` |
+
+El handle es el mismo puntero del ABI de C guardado en un `jlong`, y `open` nunca devuelve
+cero: un open fallido se lee, igual que en C, en la primera respuesta. `close` acepta cero.
+
 ```sh
 cargo test --locked
 ```
