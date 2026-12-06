@@ -11,10 +11,13 @@ import com.dallay.onyx.engine.OnyxClient
 import com.dallay.onyx.engine.ProcessEngineTransport
 import com.dallay.onyx.engine.ShowResult
 import com.dallay.onyx.engine.locateOnyxBinary
+import com.dallay.onyx.engine.notesInPaneOrder
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.io.IOException
 import java.nio.file.Files
@@ -286,7 +289,7 @@ class OnyxDesktopState(
     var openedVault by mutableStateOf<Path?>(null)
         private set
 
-    /** The notes of the open vault, sorted by title and then by path. */
+    /** The notes of the open vault, in the one shared order: title without case, then path. */
     var notes by mutableStateOf<List<NoteRef>>(emptyList())
         private set
 
@@ -550,7 +553,7 @@ class OnyxDesktopState(
                 }
                 client = created
                 openedVault = vault
-                notes = sorted(listed.notes)
+                notes = notesInPaneOrder(listed.notes)
                 selected = null
                 note = null
                 backlinks = emptyList()
@@ -580,22 +583,32 @@ class OnyxDesktopState(
      * the window shows without the file behind it, or with stale availability, would be a bug the
      * next reader would have to find in two places.
      */
+    /** Serializes recent-vault writes so a slower older snapshot cannot overwrite a newer one. */
+    private val persistLock = Mutex()
+
     private fun setRecents(entries: List<RecentVault>) {
         recentVaults = entries
         recentsGeneration += 1
-        scope.launch { persistRecent(entries) }
+        scope.launch { persistRecent() }
         refreshRecentAvailability()
     }
 
     /**
-     * Writes [entries] to the recent-vaults file off the UI thread.
+     * Writes the current recent-vaults list to its file off the UI thread.
      *
-     * A failure is swallowed on purpose: a read-only application-data directory must not stop a
-     * vault from opening, and the list still works for this session.
+     * Writes are serialized and the list is read inside the lock on purpose. Two quick actions such
+     * as opening one vault and removing another launch two writes; without ordering they raced on
+     * the same file and the older snapshot could win, silently dropping the newer one.
+     *
+     * A failure is swallowed for the same reason as before: a read-only application-data directory
+     * must not stop a vault from opening, and the list still works for this session.
      */
-    private suspend fun persistRecent(entries: List<RecentVault>) {
+    private suspend fun persistRecent() {
         try {
-            withContext(Dispatchers.IO) { recent.saveEntries(entries) }
+            persistLock.withLock {
+                val snapshot = recentVaults
+                withContext(Dispatchers.IO) { recent.saveEntries(snapshot) }
+            }
         } catch (failure: CancellationException) {
             throw failure
         } catch (_: Exception) {
@@ -698,7 +711,7 @@ class OnyxDesktopState(
         launchQuery { active, mine ->
             val listed = withContext(Dispatchers.IO) { active.list() }
             if (!isCurrent(mine)) return@launchQuery
-            notes = sorted(listed.notes)
+            notes = notesInPaneOrder(listed.notes)
             val target = current ?: return@launchQuery
             // The file may have been retitled on disk; the fresh list is the source of truth.
             val fresh = notes.firstOrNull { it.path == target.path }
@@ -833,9 +846,6 @@ class OnyxDesktopState(
         draft = ""
         seededDraft = ""
     }
-
-    private fun sorted(notes: List<NoteRef>): List<NoteRef> =
-        notes.sortedWith(compareBy({ it.title.lowercase() }, { it.path }))
 
     private fun begin(): Int {
         generation += 1

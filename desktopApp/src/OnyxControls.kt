@@ -30,6 +30,7 @@ import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.semantics.Role
@@ -300,6 +301,40 @@ internal fun VaultGlyph(size: Dp, color: Color, modifier: Modifier = Modifier) {
             size = Size(this.size.width * 0.96f, this.size.height * 0.52f),
             cornerRadius = CornerRadius(this.size.width * 0.10f),
         )
+    }
+}
+
+/**
+ * A chevron: the disclosure control of a folder in the notes tree, pointing right while the folder
+ * is closed and down while it is open.
+ *
+ * Drawn from the same shapes as the other glyphs rather than loaded, so it reads at 10 dp and needs
+ * no asset at any density.
+ */
+@Composable
+internal fun DisclosureGlyph(
+    size: Dp,
+    expanded: Boolean,
+    color: Color,
+    modifier: Modifier = Modifier,
+) {
+    Canvas(modifier.size(size)) {
+        val stroke = this.size.width * 0.14f
+        val points = if (expanded) {
+            listOf(
+                Offset(this.size.width * 0.26f, this.size.height * 0.38f),
+                Offset(this.size.width * 0.50f, this.size.height * 0.62f),
+                Offset(this.size.width * 0.74f, this.size.height * 0.38f),
+            )
+        } else {
+            listOf(
+                Offset(this.size.width * 0.38f, this.size.height * 0.26f),
+                Offset(this.size.width * 0.62f, this.size.height * 0.50f),
+                Offset(this.size.width * 0.38f, this.size.height * 0.74f),
+            )
+        }
+        drawLine(color, points[0], points[1], strokeWidth = stroke, cap = StrokeCap.Round)
+        drawLine(color, points[1], points[2], strokeWidth = stroke, cap = StrokeCap.Round)
     }
 }
 

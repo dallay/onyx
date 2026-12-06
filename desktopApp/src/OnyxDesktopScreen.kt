@@ -1,7 +1,11 @@
 package com.dallay.onyx
 
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.focusable
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsHoveredAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -12,10 +16,13 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
@@ -28,24 +35,45 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.VerticalDivider
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.key
+import androidx.compose.ui.input.key.onKeyEvent
+import androidx.compose.ui.input.key.onPreviewKeyEvent
+import androidx.compose.ui.input.key.type
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.dallay.onyx.engine.Backlink
-import com.dallay.onyx.engine.NoteRef
 import com.dallay.onyx.engine.ShowResult
+import kotlinx.coroutines.launch
 import java.awt.Frame
 
 private val NOTES_PANE_WIDTH = 340.dp
 private val BACKLINKS_PANE_WIDTH = 300.dp
 private val PROGRESS_HEIGHT = 4.dp
+
+/** How far one tree level indents its rows. */
+private val TREE_INDENT = 14.dp
 
 /**
  * The whole window, in one of its two states.
@@ -153,46 +181,312 @@ private fun NotesPane(state: OnyxDesktopState, modifier: Modifier) {
         when {
             !state.isOpen -> PaneMessage("Open a vault to list its notes.")
             state.notes.isEmpty() -> PaneMessage("This vault has no notes.")
-            else -> LazyColumn(Modifier.fillMaxSize()) {
-                items(state.notes, key = { it.path }) { note ->
-                    NoteRow(
-                        note = note,
-                        selected = state.selected?.path == note.path,
-                        // The editor keeps the pane until it is saved or cancelled, so a click that
-                        // would leave it cannot discard the draft. Disabling it says so up front.
-                        enabled = !state.editing,
-                        onClick = { state.select(note) },
-                    )
+            else -> NoteTree(state)
+        }
+    }
+}
+
+/**
+ * The notes of the open vault as a tree of folders built from their paths.
+ *
+ * A note's path is vault-relative, so its segments are the folders it sits under: a vault whose
+ * paths hold no separator has no folders and draws the flat list it always drew. Only folders are
+ * recorded as open here — the root level is always visible — and the folders that hold the selected
+ * note start open, so a nested vault still opens compactly.
+ *
+ * Every row is a real focus target, so arrow keys move through the rows on screen, Left and Right
+ * close and open a folder, and Enter opens the focused note (a focused folder opens and closes). The
+ * ring follows the keyboard only: a pointer click clears the flag, exactly like the vault sidebar.
+ */
+@Composable
+private fun NoteTree(state: OnyxDesktopState) {
+    val scope = rememberCoroutineScope()
+    val listState = rememberLazyListState()
+    var expanded by remember(state.openedVault) {
+        mutableStateOf(folderAncestorsOf(state.selected?.path))
+    }
+    val rows = remember(state.notes, expanded) { noteTreeRows(state.notes, expanded) }
+    // A note chosen outside the tree — a wikilink, a backlink — opens the folders that hold it, so
+    // the selection is never hidden. Keyed on the path, a plain re-selection changes nothing.
+    LaunchedEffect(state.selected?.path) {
+        state.selected?.path?.let { path -> expanded = expanded + folderAncestorsOf(path) }
+    }
+
+    var focusedKey by remember { mutableStateOf<String?>(null) }
+    var keyboardDriven by remember { mutableStateOf(false) }
+    // The row that should take the focus once it is composed: a row out of view is scrolled into
+    // the list first, and asks for the focus itself when it composes.
+    var pendingFocusKey by remember { mutableStateOf<String?>(null) }
+    val requesters = remember { mutableMapOf<String, FocusRequester>() }
+    fun requesterFor(key: String): FocusRequester = requesters.getOrPut(key) { FocusRequester() }
+
+    fun focus(key: String) {
+        val index = rows.indexOfFirst { it.key == key }
+        if (index < 0) return
+        focusedKey = key
+        pendingFocusKey = key
+        scope.launch { listState.scrollToItem(index) }
+    }
+
+    fun toggle(folder: NoteTreeRow.Folder) {
+        expanded = if (folder.expanded) expanded - folder.path else expanded + folder.path
+    }
+
+    fun move(from: String, delta: Int) {
+        val index = rows.indexOfFirst { it.key == from }.takeIf { it >= 0 } ?: 0
+        rows.getOrNull((index + delta).coerceIn(0, rows.lastIndex))?.let { focus(it.key) }
+    }
+
+    fun collapse(folder: NoteTreeRow.Folder) {
+        // Left closes an open folder; on a closed one it steps out to the folder above, which is
+        // where that row came from.
+        if (folder.expanded) {
+            expanded = expanded - folder.path
+            return
+        }
+        val parent = rows.takeWhile { it.key != folder.key }.lastOrNull {
+            it is NoteTreeRow.Folder && it.depth == folder.depth - 1
+        }
+        if (parent != null) focus(parent.key)
+    }
+
+    fun expand(folder: NoteTreeRow.Folder) {
+        // Right opens a closed folder; on an open one it steps into it, to the first row inside.
+        if (!folder.expanded) {
+            expanded = expanded + folder.path
+            return
+        }
+        val index = rows.indexOfFirst { it.key == folder.key }
+        rows.getOrNull(index + 1)?.takeIf { it.depth > folder.depth }?.let { focus(it.key) }
+    }
+
+    fun activate(row: NoteTreeRow) {
+        when (row) {
+            is NoteTreeRow.Folder -> toggle(row)
+            is NoteTreeRow.Note -> state.select(row.note)
+        }
+    }
+
+    LaunchedEffect(Unit) {
+        // The tree starts focused, so the first key press is navigation rather than a no-op in a
+        // window with no focus owner. A pointer click takes the focus as well.
+        rows.firstOrNull()?.let { focus(it.key) }
+    }
+
+    LazyColumn(
+        state = listState,
+        modifier = Modifier
+            .fillMaxSize()
+            .onPreviewKeyEvent { event ->
+                if (event.type == KeyEventType.KeyDown) keyboardDriven = true
+                false
+            },
+    ) {
+        items(rows, key = { it.key }) { row ->
+            NoteTreeRowView(
+                row = row,
+                selected = row is NoteTreeRow.Note && row.note.path == state.selected?.path,
+                showFocusRing = keyboardDriven,
+                selectionEnabled = !state.editing,
+                focusRequester = requesterFor(row.key),
+                pendingFocus = pendingFocusKey == row.key,
+                onFocused = {
+                    focusedKey = row.key
+                    if (pendingFocusKey == row.key) pendingFocusKey = null
+                },
+                onPointerInteraction = { keyboardDriven = false },
+                onClick = {
+                    keyboardDriven = false
+                    focus(row.key)
+                    activate(row)
+                },
+                onToggle = { if (row is NoteTreeRow.Folder) toggle(row) },
+                onMove = { delta -> move(row.key, delta) },
+                onActivate = { activate(row) },
+                onCollapse = {
+                    if (row is NoteTreeRow.Folder) {
+                        collapse(row)
+                        true
+                    } else {
+                        false
+                    }
+                },
+                onExpand = {
+                    if (row is NoteTreeRow.Folder) {
+                        expand(row)
+                        true
+                    } else {
+                        false
+                    }
+                },
+            )
+        }
+    }
+}
+
+/**
+ * One row of the tree: a folder with its disclosure control and count, or a note in the row
+ * presentation the flat list always used.
+ *
+ * The row is the focus target (not the chevron inside it), so the keyboard moves one row at a time
+ * and the ring is drawn inside the row. Selection and hover are unchanged for notes; a folder uses
+ * the same hover and ring and is never a selection of its own.
+ */
+@Composable
+private fun NoteTreeRowView(
+    row: NoteTreeRow,
+    selected: Boolean,
+    showFocusRing: Boolean,
+    selectionEnabled: Boolean,
+    focusRequester: FocusRequester,
+    pendingFocus: Boolean,
+    onFocused: () -> Unit,
+    onPointerInteraction: () -> Unit,
+    onClick: () -> Unit,
+    onToggle: () -> Unit,
+    onMove: (delta: Int) -> Unit,
+    onActivate: () -> Unit,
+    onCollapse: () -> Boolean,
+    onExpand: () -> Boolean,
+) {
+    val colors = Onyx.colors
+    val shape = RoundedCornerShape(Onyx.radius.control)
+    val interaction = remember(row.key) { MutableInteractionSource() }
+    val hovered by interaction.collectIsHoveredAsState()
+    var hasFocus by remember(row.key) { mutableStateOf(false) }
+    // A folder can always be opened and closed; a note row is the selection the editor pins, so it
+    // is the one that is disabled while a draft is open.
+    val enabled = row !is NoteTreeRow.Note || selectionEnabled
+
+    LaunchedEffect(pendingFocus) {
+        if (pendingFocus) {
+            focusRequester.requestFocus()
+            onFocused()
+        }
+    }
+
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .background(
+                when {
+                    selected -> MaterialTheme.colorScheme.secondaryContainer
+                    hovered -> colors.hover
+                    else -> Color.Transparent
+                },
+            )
+            .then(
+                if (hasFocus && showFocusRing) Modifier.border(1.dp, colors.focusRing, shape) else Modifier,
+            )
+            .clickable(
+                interactionSource = interaction,
+                enabled = enabled,
+                onClick = {
+                    onPointerInteraction()
+                    onClick()
+                },
+            )
+            // The requester comes before the focus target it drives: the row is the focusable node,
+            // not the chevron inside it, so arrow keys land on the row.
+            .focusRequester(focusRequester)
+            .onFocusChanged { focusState ->
+                hasFocus = focusState.isFocused
+                if (focusState.isFocused) onFocused()
+            }
+            .focusable(interactionSource = interaction)
+            .onKeyEvent { event ->
+                if (event.type != KeyEventType.KeyDown) return@onKeyEvent false
+                when (event.key) {
+                    Key.DirectionDown -> {
+                        onMove(1)
+                        true
+                    }
+
+                    Key.DirectionUp -> {
+                        onMove(-1)
+                        true
+                    }
+
+                    Key.DirectionLeft -> onCollapse()
+
+                    Key.DirectionRight -> onExpand()
+
+                    Key.Enter, Key.NumPadEnter -> {
+                        onActivate()
+                        true
+                    }
+
+                    else -> false
                 }
+            }
+            .padding(
+                start = (if (row is NoteTreeRow.Folder) 12.dp else 20.dp) + TREE_INDENT * row.depth,
+                end = 20.dp,
+                top = if (row is NoteTreeRow.Folder) Onyx.space.sm else 10.dp,
+                bottom = if (row is NoteTreeRow.Folder) Onyx.space.sm else 10.dp,
+            ),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(Onyx.space.sm),
+    ) {
+        when (row) {
+            is NoteTreeRow.Folder -> {
+                DisclosureControl(expanded = row.expanded, label = row.name, onClick = onToggle)
+                VaultGlyph(size = 15.dp, color = colors.textSecondary)
+                Text(
+                    text = row.name,
+                    style = Onyx.type.title,
+                    color = colors.textPrimary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f),
+                )
+                Text(
+                    text = row.noteCount.toString(),
+                    style = Onyx.type.badge,
+                    color = colors.textTertiary,
+                )
+            }
+
+            is NoteTreeRow.Note -> Column(Modifier.weight(1f)) {
+                Text(
+                    text = row.note.title,
+                    style = MaterialTheme.typography.bodyLarge,
+                    fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Text(
+                    text = "${row.note.kind} · ${row.note.path}",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
             }
         }
     }
 }
 
+/** A folder's disclosure: the chevron that opens and closes it, with its own click target. */
 @Composable
-private fun NoteRow(note: NoteRef, selected: Boolean, enabled: Boolean, onClick: () -> Unit) {
-    val background = if (selected) MaterialTheme.colorScheme.secondaryContainer else Color.Transparent
-    Column(
+private fun DisclosureControl(expanded: Boolean, label: String, onClick: () -> Unit) {
+    val colors = Onyx.colors
+    val interaction = remember { MutableInteractionSource() }
+    Box(
         modifier = Modifier
-            .fillMaxWidth()
-            .background(background)
-            .clickable(enabled = enabled, onClick = onClick)
-            .padding(horizontal = 20.dp, vertical = 10.dp),
+            .size(16.dp)
+            .semantics {
+                contentDescription = if (expanded) "Collapse $label" else "Expand $label"
+            }
+            .clickable(
+                interactionSource = interaction,
+                indication = null,
+                role = Role.Button,
+                onClick = onClick,
+            ),
+        contentAlignment = Alignment.Center,
     ) {
-        Text(
-            text = note.title,
-            style = MaterialTheme.typography.bodyLarge,
-            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-        )
-        Text(
-            text = "${note.kind} · ${note.path}",
-            style = MaterialTheme.typography.labelMedium,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-        )
+        DisclosureGlyph(size = 10.dp, expanded = expanded, color = colors.textSecondary)
     }
 }
 

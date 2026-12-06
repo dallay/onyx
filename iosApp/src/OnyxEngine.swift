@@ -219,11 +219,12 @@ private final class EngineCore: @unchecked Sendable {
         client = OnyxClient(transport: transport)
     }
 
-    /// The notes of the open vault, sorted the way the desktop pane sorts them.
+    /// The notes of the open vault, in the one shared order: title without case, then path.
     func notes() -> EngineAnswer<[NoteSummary]> {
         answer { client in
-            try client.list(type: nil).notes
-                .sorted(by: Self.inPaneOrder)
+            // The order is Kotlin's, not this file's: `notesInPaneOrder` is the same function the
+            // desktop pane uses, so the two clients cannot drift apart.
+            NoteOrderKt.notesInPaneOrder(notes: try client.list(type: nil).notes)
                 .map { NoteSummary($0) }
         }
     }
@@ -273,13 +274,6 @@ private final class EngineCore: @unchecked Sendable {
             return "unexpected failure: \(throwable.message ?? "the engine failed without a message")"
         }
         return "unexpected failure: \((error as NSError).localizedDescription)"
-    }
-
-    /// The desktop pane's order: title without its case first, then the path.
-    private static func inPaneOrder(_ left: NoteRef, _ right: NoteRef) -> Bool {
-        let leftTitle = left.title.lowercased()
-        let rightTitle = right.title.lowercased()
-        return leftTitle == rightTitle ? left.path < right.path : leftTitle < rightTitle
     }
 }
 
