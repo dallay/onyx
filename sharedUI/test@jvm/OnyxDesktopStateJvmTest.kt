@@ -5,6 +5,7 @@ import com.dallay.onyx.engine.EngineException
 import com.dallay.onyx.engine.EngineTransport
 import com.dallay.onyx.engine.EngineTransportException
 import com.dallay.onyx.engine.NoteRef
+import com.dallay.onyx.engine.NotePropertyValue
 import com.dallay.onyx.engine.OnyxClient
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -19,6 +20,7 @@ import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
 import kotlinx.serialization.json.putJsonArray
+import kotlinx.serialization.json.putJsonObject
 import java.io.File
 import java.nio.file.Files
 import java.nio.file.Path
@@ -653,6 +655,7 @@ class OnyxDesktopStateJvmTest {
         assertEquals("Renamed", state.recentVaults.single().name)
 
         state.renameRecent(vault, "   ")
+        awaitIdle(state)
         assertEquals(vault.fileName.toString(), state.recentVaults.single().name)
         assertFalse(state.recentVaults.single().hasCustomName)
         assertNull(store.loadEntries().single().displayName)
@@ -765,6 +768,321 @@ class OnyxDesktopStateJvmTest {
         assertTrue(Files.isDirectory(revealed))
     }
 
+    @Test
+    fun `opening a note already open focuses its tab instead of adding a second one`() {
+        val transport = editingTransport()
+        val state = state(transport, newVaultDir())
+        state.openVault()
+        awaitIdle(state)
+
+        state.select(ALPINE)
+        awaitIdle(state)
+        state.select(BOREAL)
+        awaitIdle(state)
+        assertEquals(listOf(ALPINE, BOREAL), state.tabs)
+        assertEquals(1, state.activeTabIndex)
+
+        // The note is already open, so the click focuses its tab and asks the engine again for the
+        // current file, exactly as re-selecting the note did before there were tabs.
+        state.select(ALPINE)
+        awaitIdle(state)
+
+        assertEquals(listOf(ALPINE, BOREAL), state.tabs)
+        assertEquals(ALPINE, state.selected)
+        assertEquals(0, state.activeTabIndex)
+        assertEquals(listOf("list", "show", "backlinks", "show", "backlinks", "show", "backlinks"), transport.commands)
+    }
+
+    @Test
+    fun `closing the active tab activates its right neighbour then its left one`() {
+        val transport = editingTransport()
+        transport.results["list"] = notesPayload(ALPINE, BOREAL, CYAN)
+        val state = state(transport, newVaultDir())
+        state.openVault()
+        awaitIdle(state)
+        listOf(ALPINE, BOREAL, CYAN).forEach { note ->
+            state.select(note)
+            awaitIdle(state)
+        }
+        assertEquals(listOf(ALPINE, BOREAL, CYAN), state.tabs)
+
+        // The middle tab is active, so the one on its right takes over.
+        state.select(BOREAL)
+        awaitIdle(state)
+        transport.results["show"] = shownPayload(note = CYAN, source = FRONTMATTER + "\nCyan body.\n")
+        state.closeTab(BOREAL)
+        awaitIdle(state)
+
+        assertEquals(listOf(ALPINE, CYAN), state.tabs)
+        assertEquals(CYAN, state.selected)
+        assertEquals(1, state.activeTabIndex)
+        assertEquals("Cyan", state.note?.title)
+
+        // With no tab to the right, the one on the left takes over.
+        transport.results["show"] = shownPayload(note = ALPINE, source = FRONTMATTER + "\nAlpine body.\n")
+        state.closeTab(CYAN)
+        awaitIdle(state)
+
+        assertEquals(listOf(ALPINE), state.tabs)
+        assertEquals(ALPINE, state.selected)
+        assertEquals(0, state.activeTabIndex)
+        assertEquals("Alpine", state.note?.title)
+        assertNull(state.error)
+    }
+
+    @Test
+    fun `closing the last tab returns the pane to its empty state`() {
+        val transport = editingTransport()
+        val state = state(transport, newVaultDir())
+        state.openVault()
+        awaitIdle(state)
+        state.select(ALPINE)
+        awaitIdle(state)
+        assertEquals(listOf(ALPINE), state.tabs)
+        assertEquals(1, transport.commands.count { it == "show" })
+
+        state.closeTab(ALPINE)
+        awaitIdle(state)
+
+        assertEquals(emptyList(), state.tabs)
+        assertNull(state.selected)
+        assertNull(state.note)
+        assertEquals(emptyList(), state.backlinks)
+        assertNull(state.backlinksError)
+        assertEquals(-1, state.activeTabIndex)
+        assertFalse(state.busy)
+        // Closing a tab is not a query: nothing new was asked of the engine.
+        assertEquals(1, transport.commands.count { it == "show" })
+    }
+
+    @Test
+    fun `closing a tab blocked by an unsaved draft changes nothing`() {
+        val transport = editingTransport()
+        val state = state(transport, newVaultDir())
+        state.openVault()
+        awaitIdle(state)
+        state.select(ALPINE)
+        awaitIdle(state)
+        state.select(BOREAL)
+        awaitIdle(state)
+        state.select(ALPINE)
+        awaitIdle(state)
+        state.startEdit()
+        state.draft = "Half-written body.\n"
+        val asked = transport.commands.toList()
+
+        state.closeTab(ALPINE)
+        awaitIdle(state)
+
+        assertEquals("Save or cancel the body of Alpine before closing its tab.", state.error)
+        assertEquals(listOf(ALPINE, BOREAL), state.tabs)
+        assertEquals(ALPINE, state.selected)
+        assertTrue(state.editing)
+        assertEquals("Half-written body.\n", state.draft)
+        assertTrue(state.hasUnsavedDraft)
+        assertEquals(asked, transport.commands)
+
+        // The same rule blocks the keyboard shortcut, which goes through the active tab.
+        state.closeActiveTab()
+        awaitIdle(state)
+        assertEquals("Save or cancel the body of Alpine before closing its tab.", state.error)
+        assertEquals(listOf(ALPINE, BOREAL), state.tabs)
+        assertEquals("Half-written body.\n", state.draft)
+    }
+
+    @Test
+    fun `closing another tab while a draft is open leaves the editor untouched`() {
+        val transport = editingTransport()
+        val state = state(transport, newVaultDir())
+        state.openVault()
+        awaitIdle(state)
+        state.select(ALPINE)
+        awaitIdle(state)
+        state.select(BOREAL)
+        awaitIdle(state)
+        state.select(ALPINE)
+        awaitIdle(state)
+        state.startEdit()
+        state.draft = "Half-written body.\n"
+        val asked = transport.commands.toList()
+
+        state.closeTab(BOREAL)
+        awaitIdle(state)
+
+        // A tab that is not the edited note carries no draft, so closing it takes nothing away.
+        assertEquals(listOf(ALPINE), state.tabs)
+        assertEquals(ALPINE, state.selected)
+        assertTrue(state.editing)
+        assertEquals("Half-written body.\n", state.draft)
+        assertNull(state.error)
+        assertEquals(asked, transport.commands)
+    }
+
+    @Test
+    fun `cycling tabs moves to the next and the previous one and wraps around`() {
+        val transport = editingTransport()
+        transport.results["list"] = notesPayload(ALPINE, BOREAL, CYAN)
+        val state = state(transport, newVaultDir())
+        state.openVault()
+        awaitIdle(state)
+        listOf(ALPINE, BOREAL, CYAN).forEach { note ->
+            state.select(note)
+            awaitIdle(state)
+        }
+        state.select(ALPINE)
+        awaitIdle(state)
+
+        state.nextTab()
+        awaitIdle(state)
+        assertEquals(BOREAL, state.selected)
+
+        state.nextTab()
+        awaitIdle(state)
+        assertEquals(CYAN, state.selected)
+
+        // The last tab cycles to the first, so one shortcut reaches every tab.
+        state.nextTab()
+        awaitIdle(state)
+        assertEquals(ALPINE, state.selected)
+
+        state.previousTab()
+        awaitIdle(state)
+        assertEquals(CYAN, state.selected)
+    }
+
+    @Test
+    fun `a note retitled on disk renames its tab`() {
+        val transport = editingTransport()
+        val state = state(transport, newVaultDir())
+        state.openVault()
+        awaitIdle(state)
+        state.select(ALPINE)
+        awaitIdle(state)
+
+        val retitled = ALPINE.copy(title = "Alpine ridge")
+        transport.results["list"] = notesPayload(retitled)
+        state.refresh()
+        awaitIdle(state)
+
+        assertEquals(listOf("Alpine ridge"), state.tabs.map { it.title })
+        assertEquals("Alpine ridge", state.selected?.title)
+    }
+
+    @Test
+    fun `the shown note carries its frontmatter properties`() {
+        val transport = ScriptedTransport()
+        transport.results["list"] = notesPayload(ALPINE)
+        transport.results["show"] = shownPayload(
+            source = FRONTMATTER + "\nBody text.\n",
+            frontmatter = buildJsonObject {
+                put("author", "Alguien")
+                put("draft", true)
+                put("weight", 7)
+                putJsonArray("tags") { add("saas"); add("tool") }
+                putJsonObject("meta") { put("region", "eu") }
+            },
+        )
+        transport.results["backlinks"] = backlinksPayload()
+        val state = state(transport, newVaultDir())
+        state.openVault()
+        awaitIdle(state)
+        state.select(ALPINE)
+        awaitIdle(state)
+
+        // The rows keep the order the engine published, so the panel is stable for the same file.
+        assertEquals(
+            listOf("author", "draft", "weight", "tags", "meta"),
+            state.note?.properties?.map { it.key },
+        )
+        assertEquals(
+            NotePropertyValue.Bool(true),
+            state.note?.properties?.first { it.key == "draft" }?.value,
+        )
+        assertEquals(
+            NotePropertyValue.Number("7"),
+            state.note?.properties?.first { it.key == "weight" }?.value,
+        )
+    }
+
+    @Test
+    fun `few properties open expanded and a long block opens collapsed`() {
+        val state = state(freshTransport(), newVaultDir())
+
+        // A note with a handful of keys shows its data; a long block starts closed so the pane is
+        // not pushed down by a wall of metadata.
+        assertTrue(state.propertiesExpanded("alpine.md", 0))
+        assertTrue(state.propertiesExpanded("alpine.md", PROPERTIES_EXPANDED_MAX_KEYS))
+        assertFalse(state.propertiesExpanded("long.md", PROPERTIES_EXPANDED_MAX_KEYS + 1))
+    }
+
+    @Test
+    fun `the properties section stays as the user left it for the session`() {
+        val vault = newVaultDir()
+        val state = state(freshTransport(), vault)
+
+        // A short note is overridden closed and stays closed across the other panes being used.
+        state.toggleProperties("alpine.md", 2)
+        assertFalse(state.propertiesExpanded("alpine.md", 2))
+        state.openVault()
+        awaitIdle(state)
+        assertFalse(state.propertiesExpanded("alpine.md", 2))
+
+        // A long note is overridden open, and the choice outlives leaving and reopening the vault.
+        state.toggleProperties("long.md", PROPERTIES_EXPANDED_MAX_KEYS + 1)
+        assertTrue(state.propertiesExpanded("long.md", PROPERTIES_EXPANDED_MAX_KEYS + 1))
+        state.closeVault()
+        awaitIdle(state)
+        state.openVault()
+        awaitIdle(state)
+        assertTrue(state.propertiesExpanded("long.md", PROPERTIES_EXPANDED_MAX_KEYS + 1))
+        // Another note is unaffected: the choice is per note, not one switch for the pane.
+        assertTrue(state.propertiesExpanded("elsewhere.md", 1))
+    }
+
+    @Test
+    fun `saving a note leaves its tab active and in step with the pane`() {
+        val transport = editingTransport()
+        transport.results["set-body"] = shownPayload(source = FRONTMATTER + "\nSaved body.\n")
+        val state = state(transport, newVaultDir())
+        state.openVault()
+        awaitIdle(state)
+        state.select(ALPINE)
+        awaitIdle(state)
+        state.startEdit()
+        state.draft = "Saved body.\n"
+        state.save()
+        awaitIdle(state)
+
+        // A save is not a navigation: the tab it was made from stays open and stays active.
+        assertEquals(listOf(ALPINE), state.tabs)
+        assertEquals(ALPINE, state.selected)
+        assertEquals(0, state.activeTabIndex)
+        assertEquals("Saved body.\n", noteBody(state.note?.source.orEmpty()))
+        assertFalse(state.editing)
+        assertNull(state.error)
+    }
+
+    @Test
+    fun `leaving the vault closes every tab`() {
+        val transport = editingTransport()
+        val state = state(transport, newVaultDir(), InMemoryRecentVaultsStore())
+        state.openVault()
+        awaitIdle(state)
+        state.select(ALPINE)
+        awaitIdle(state)
+        state.select(BOREAL)
+        awaitIdle(state)
+        assertEquals(listOf(ALPINE, BOREAL), state.tabs)
+
+        state.closeVault()
+        awaitIdle(state)
+
+        assertEquals(emptyList(), state.tabs)
+        assertEquals(-1, state.activeTabIndex)
+        assertNull(state.selected)
+        assertNull(state.note)
+    }
+
     private fun freshTransport(): ScriptedTransport = ScriptedTransport().also { transport ->
         transport.results["list"] = notesPayload()
     }
@@ -845,6 +1163,7 @@ class OnyxDesktopStateJvmTest {
 
         val ALPINE = NoteRef("alpine", "Alpine", "Note", "alpine.md")
         val BOREAL = NoteRef("boreal", "Boreal", "Project", "boreal.md")
+        val CYAN = NoteRef("cyan", "Cyan", "Note", "cyan.md")
 
         /** A note source with a frontmatter block, so [noteBody] has something to strip. */
         val FRONTMATTER = """
@@ -917,6 +1236,7 @@ private fun shownPayload(
     source: String,
     links: List<String> = emptyList(),
     note: NoteRef = NoteRef("alpine", "Alpine", "Note", "alpine.md"),
+    frontmatter: JsonObject = JsonObject(emptyMap()),
 ): JsonObject = buildJsonObject {
     note.id?.let { put("id", it) }
     put("title", note.title)
@@ -925,6 +1245,7 @@ private fun shownPayload(
     putJsonArray("tags") { note.tags.forEach { add(it) } }
     put("source", source)
     putJsonArray("links") { links.forEach { add(it) } }
+    put("frontmatter", frontmatter)
     putJsonArray("warnings") {}
 }
 

@@ -4,11 +4,14 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.focusable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsHoveredAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxHeight
@@ -18,6 +21,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
@@ -45,9 +49,12 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.input.key.KeyEventType
@@ -55,15 +62,20 @@ import androidx.compose.ui.input.key.key
 import androidx.compose.ui.input.key.onKeyEvent
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
+import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.dallay.onyx.engine.Backlink
+import com.dallay.onyx.engine.NoteProperty
+import com.dallay.onyx.engine.NotePropertyValue
+import com.dallay.onyx.engine.NoteRef
 import com.dallay.onyx.engine.ShowResult
 import kotlinx.coroutines.launch
 import java.awt.Frame
@@ -74,6 +86,15 @@ private val PROGRESS_HEIGHT = 4.dp
 
 /** How far one tree level indents its rows. */
 private val TREE_INDENT = 14.dp
+
+/** How wide a tab can grow before its title is cut: a strip of many notes stays navigable. */
+private val TAB_MAX_WIDTH = 190.dp
+
+/** How thick the active tab's indicator is; drawn inside the tab, so it changes no layout. */
+private val TAB_INDICATOR_HEIGHT = 2.dp
+
+/** The share of a Properties row the key takes, so a long value wraps instead of widening it. */
+private const val PROPERTY_KEY_WEIGHT = 0.36f
 
 /**
  * The whole window, in one of its two states.
@@ -511,6 +532,8 @@ private fun NotePane(state: OnyxDesktopState, modifier: Modifier) {
                 }
             }
         }
+        // The strip only exists while something is open: an empty pane keeps its one message.
+        if (state.tabs.isNotEmpty()) NoteTabStrip(state)
         when {
             shown == null || target == null -> PaneMessage(
                 when {
@@ -525,6 +548,83 @@ private fun NotePane(state: OnyxDesktopState, modifier: Modifier) {
             // Remounting per note resets the scroll offset, so a new note always starts at the top.
             else -> key(shown.path) {
                 NoteContent(shown, state, Modifier.weight(1f))
+            }
+        }
+    }
+}
+
+/**
+ * The notes the pane has open, left to right, with the active one marked.
+ *
+ * A click focuses the tab (opening the note if it is somehow not the active one), the cross closes
+ * it, and the underline says which tab the pane is showing. The strip scrolls sideways rather than
+ * squeezing titles, so a long session never pushes the pane's own width around.
+ */
+@Composable
+private fun NoteTabStrip(state: OnyxDesktopState) {
+    Row(
+        modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        state.tabs.forEach { tab ->
+            NoteTabView(
+                tab = tab,
+                active = state.selected?.path == tab.path,
+                onClick = { state.select(tab) },
+                onClose = { state.closeTab(tab) },
+            )
+        }
+    }
+    HorizontalDivider()
+}
+
+@Composable
+private fun NoteTabView(tab: NoteRef, active: Boolean, onClick: () -> Unit, onClose: () -> Unit) {
+    val colors = Onyx.colors
+    val interaction = remember(tab.path) { MutableInteractionSource() }
+    val hovered by interaction.collectIsHoveredAsState()
+    Column(
+        modifier = Modifier
+            .background(
+                when {
+                    active -> colors.selected
+                    hovered -> colors.hover
+                    else -> Color.Transparent
+                },
+            )
+            // Drawn rather than laid out: the strip scrolls sideways, so a width-filling child
+            // would be measured against an unbounded width and draw nothing.
+            .drawBehind {
+                if (!active) return@drawBehind
+                val thickness = TAB_INDICATOR_HEIGHT.toPx()
+                drawRect(
+                    color = colors.accent,
+                    topLeft = Offset(0f, size.height - thickness),
+                    size = Size(size.width, thickness),
+                )
+            }
+            .clickable(interactionSource = interaction, indication = null, onClick = onClick)
+            .padding(
+                start = Onyx.space.lg,
+                end = Onyx.space.xs,
+                top = Onyx.space.sm,
+                bottom = Onyx.space.xs,
+            ),
+    ) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(Onyx.space.xs),
+        ) {
+            Text(
+                text = tab.title,
+                modifier = Modifier.widthIn(max = TAB_MAX_WIDTH),
+                style = Onyx.type.title,
+                color = if (active) colors.textPrimary else colors.textSecondary,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            OnyxGlyphButton(description = "Close ${tab.title}", onClick = onClose, size = 16.dp) {
+                CloseGlyph(size = 8.dp, color = it)
             }
         }
     }
@@ -582,6 +682,12 @@ private fun NoteContent(shown: ShowResult, state: OnyxDesktopState, modifier: Mo
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
         }
+        // Nothing is drawn for a note without frontmatter: an empty Properties box would say only
+        // that the note has no metadata, which the note itself already says.
+        if (shown.properties.isNotEmpty()) {
+            Spacer(Modifier.height(16.dp))
+            PropertiesSection(properties = shown.properties, path = shown.path, state = state)
+        }
         Spacer(Modifier.height(20.dp))
         HorizontalDivider()
         Spacer(Modifier.height(20.dp))
@@ -618,6 +724,156 @@ private fun NoteContent(shown: ShowResult, state: OnyxDesktopState, modifier: Mo
         }
         Spacer(Modifier.height(24.dp))
     }
+}
+
+/**
+ * The note's frontmatter as a collapsible table: one row per key, the key quiet on the left and the
+ * value on the right.
+ *
+ * The header is the whole control, so a click anywhere on it folds the section away; whether it
+ * starts folded is the state's decision (see [PROPERTIES_EXPANDED_MAX_KEYS]) and the user's choice
+ * is remembered for the session. The rows keep the order the engine published and are laid out with
+ * weights, so a long value wraps inside the pane instead of widening it.
+ */
+@Composable
+private fun PropertiesSection(
+    properties: List<NoteProperty>,
+    path: String,
+    state: OnyxDesktopState,
+) {
+    val colors = Onyx.colors
+    val expanded = state.propertiesExpanded(path, properties.size)
+    val interaction = remember(path) { MutableInteractionSource() }
+    val hovered by interaction.collectIsHoveredAsState()
+    Column(Modifier.fillMaxWidth()) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .background(if (hovered) colors.hover else Color.Transparent)
+                .clickable(
+                    interactionSource = interaction,
+                    indication = null,
+                    role = Role.Button,
+                    onClick = { state.toggleProperties(path, properties.size) },
+                )
+                .semantics {
+                    contentDescription = if (expanded) "Collapse properties" else "Expand properties"
+                }
+                .padding(vertical = Onyx.space.sm, horizontal = Onyx.space.xs),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(Onyx.space.sm),
+        ) {
+            DisclosureGlyph(size = 10.dp, expanded = expanded, color = colors.textSecondary)
+            Text(text = "Properties", style = Onyx.type.title, color = colors.textSecondary)
+            Text(text = properties.size.toString(), style = Onyx.type.badge, color = colors.textTertiary)
+        }
+        if (expanded) {
+            properties.forEach { property -> PropertyRow(property) }
+        }
+    }
+}
+
+/** One frontmatter key and its value: the key in secondary text, the value on the right. */
+@Composable
+private fun PropertyRow(property: NoteProperty) {
+    val colors = Onyx.colors
+    Row(
+        modifier = Modifier.fillMaxWidth().padding(vertical = Onyx.space.xs, horizontal = Onyx.space.xs),
+        verticalAlignment = Alignment.Top,
+        horizontalArrangement = Arrangement.spacedBy(Onyx.space.md),
+    ) {
+        Text(
+            text = property.key,
+            modifier = Modifier.weight(PROPERTY_KEY_WEIGHT),
+            style = Onyx.type.caption,
+            color = colors.textSecondary,
+        )
+        Box(Modifier.weight(1f - PROPERTY_KEY_WEIGHT)) {
+            PropertyValueView(property.value)
+        }
+    }
+}
+
+/**
+ * A frontmatter value drawn by the shape it has, not as its text.
+ *
+ * A string is prose, a number and a boolean are shown as YAML wrote them, a list reads as chips that
+ * wrap, and a nested mapping reads as one compact line. An `http`/`https` string — alone or as a
+ * list item — opens in the system browser, which is the only thing a property can do.
+ */
+@Composable
+private fun PropertyValueView(value: NotePropertyValue) {
+    val colors = Onyx.colors
+    when (value) {
+        is NotePropertyValue.Text -> if (value.isWebAddress) {
+            WebAddress(value.text)
+        } else {
+            Text(
+                text = value.text,
+                style = MaterialTheme.typography.bodyMedium,
+                color = colors.textPrimary,
+            )
+        }
+
+        is NotePropertyValue.Number -> Text(
+            text = value.literal,
+            style = MaterialTheme.typography.bodyMedium,
+            color = colors.textPrimary,
+        )
+
+        is NotePropertyValue.Bool -> Text(
+            text = value.value.toString(),
+            style = MaterialTheme.typography.bodyMedium,
+            color = colors.textPrimary,
+        )
+
+        is NotePropertyValue.Items -> PropertyChips(value.items)
+
+        is NotePropertyValue.Fields -> Text(
+            text = value.compact,
+            style = MaterialTheme.typography.bodyMedium,
+            color = colors.textPrimary,
+        )
+
+        NotePropertyValue.Empty -> Text(
+            text = value.compact,
+            style = MaterialTheme.typography.bodyMedium,
+            color = colors.textTertiary,
+        )
+    }
+}
+
+/** A list value as chips that wrap onto as many lines as they need, never off the pane. */
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun PropertyChips(items: List<NotePropertyValue>) {
+    val uriHandler = LocalUriHandler.current
+    FlowRow(
+        horizontalArrangement = Arrangement.spacedBy(Onyx.space.xs),
+        verticalArrangement = Arrangement.spacedBy(Onyx.space.xs),
+    ) {
+        items.forEach { item ->
+            val address = (item as? NotePropertyValue.Text)?.takeIf { it.isWebAddress }
+            OnyxBadge(
+                text = item.compact,
+                onClick = address?.let { web -> { uriHandler.openUri(web.text) } },
+            )
+        }
+    }
+}
+
+/** An `http`/`https` value: an underlined accent that hands the address to the system browser. */
+@Composable
+private fun WebAddress(address: String) {
+    val colors = Onyx.colors
+    val uriHandler = LocalUriHandler.current
+    Text(
+        text = address,
+        modifier = Modifier.clickable(role = Role.Button) { uriHandler.openUri(address) },
+        style = MaterialTheme.typography.bodyMedium,
+        color = colors.accent,
+        textDecoration = TextDecoration.Underline,
+    )
 }
 
 @Composable

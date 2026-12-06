@@ -36,6 +36,15 @@ const val ONYX_RECENT_VAULTS: String = "ONYX_RECENT_VAULTS"
 const val MAX_RECENT_VAULTS: Int = 8
 
 /**
+ * How many properties a note can hold and still open its Properties section expanded.
+ *
+ * A short block is the data the panel exists for, so it is shown; past this many keys the section
+ * starts collapsed, because a wall of metadata would push the note itself off the first screen. The
+ * user's own toggle always wins over this default (see [OnyxDesktopState.propertiesExpanded]).
+ */
+const val PROPERTIES_EXPANDED_MAX_KEYS: Int = 8
+
+/**
  * One entry of the start screen's recent list: a folder the app opened before.
  *
  * [path] is the vault itself and is never rewritten; [displayName] is the optional label the user
@@ -262,6 +271,16 @@ fun serveEngineSessions(): EngineSessionFactory = EngineSessionFactory { vault -
  * with a message instead of closing the session under it. The window close handler asks before
  * discarding, which is the one place the UI has to confirm. This is the simplest rule that cannot
  * lose text without saying so: navigation is simply deferred until the user picks Save or Cancel.
+ *
+ * **Tabs.** [tabs] holds the notes the pane has open, left to right, and [selected] is always the
+ * active one: the pane reads the same property it always did. [select] opens a note in a new tab or
+ * focuses the tab that already holds it, [closeTab] activates a neighbour, and closing the last tab
+ * clears the selection so the pane returns to its empty state. Closing the tab of the edited note
+ * goes through the draft rule above instead of dropping the text.
+ *
+ * **Properties.** A note's frontmatter is published with its `show` payload, so the pane's
+ * Properties section is expanded or collapsed per note: [propertiesExpanded] answers the current
+ * state and [toggleProperties] remembers the user's choice for the session.
  */
 class OnyxDesktopState(
     private val scope: CoroutineScope,
@@ -295,6 +314,19 @@ class OnyxDesktopState(
 
     var selected by mutableStateOf<NoteRef?>(null)
         private set
+
+    /**
+     * The notes open in the pane, left to right.
+     *
+     * [selected] is always the active tab's note while any tab is open, so the rest of the window
+     * keeps reading the one property it always read; closing the last tab clears both.
+     */
+    var tabs by mutableStateOf<List<NoteRef>>(emptyList())
+        private set
+
+    /** The position of the active tab in [tabs], or `-1` when no tab is open. */
+    val activeTabIndex: Int
+        get() = selected?.let { active -> tabs.indexOfFirst { it.path == active.path } } ?: -1
 
     /** The `show` payload of [selected], or `null` while it loads or when it could not be read. */
     var note by mutableStateOf<ShowResult?>(null)
@@ -337,6 +369,15 @@ class OnyxDesktopState(
 
     /** Whether [draft] holds text that has not reached the file yet. */
     val hasUnsavedDraft: Boolean get() = editing && draft != seededDraft
+
+    /**
+     * The Properties sections the user opened or closed, by note path; a path that is absent here
+     * follows the default of [propertiesExpanded].
+     *
+     * Keyed by path so the choice is per note and lasts for the session, including across tab
+     * switches and reopening the vault.
+     */
+    private var propertiesExpansion by mutableStateOf<Map<String, Boolean>>(emptyMap())
 
     val isOpen: Boolean get() = openedVault != null
 
@@ -445,6 +486,7 @@ class OnyxDesktopState(
         notes = emptyList()
         selected = null
         note = null
+        tabs = emptyList()
         backlinks = emptyList()
         backlinksError = null
         error = null
@@ -556,6 +598,7 @@ class OnyxDesktopState(
                 notes = notesInPaneOrder(listed.notes)
                 selected = null
                 note = null
+                tabs = emptyList()
                 backlinks = emptyList()
                 backlinksError = null
                 error = null
@@ -685,13 +728,105 @@ class OnyxDesktopState(
         val sameNote = selected?.path == target.path
         if (sameNote && busy) return
 
-        selected = target
+        // A note that is already open has a tab; opening it again focuses that tab rather than
+        // adding a second one for the same file.
+        val open = tabs.firstOrNull { it.path == target.path } ?: target
+        if (tabs.none { it.path == open.path }) tabs = tabs + open
+        selected = open
         if (!sameNote) {
             note = null
             backlinks = emptyList()
         }
         backlinksError = null
-        launchQuery { active, mine -> load(active, target, mine) }
+        launchQuery { active, mine -> load(active, open, mine) }
+    }
+
+    /**
+     * Closes the tab of [target], leaving the pane empty when it was the last one.
+     *
+     * Closing the active tab activates the tab that was on its right, or the one on its left when
+     * it was the last: a close never leaves the pane blank while another tab is open. A tab that is
+     * not the active one is simply removed, and the note on screen does not move.
+     *
+     * The unsaved-draft rule is the one the rest of the state already uses: while the note is being
+     * edited, closing **its** tab is refused with a message and nothing changes. A tab that is not
+     * the edited note carries no draft, so closing it takes nothing away.
+     */
+    fun closeTab(target: NoteRef) {
+        val index = tabs.indexOfFirst { it.path == target.path }
+        if (index < 0) return
+        val active = selected?.path == target.path
+        if (editing && active) {
+            refuseWhileEditing("closing its tab")
+            return
+        }
+        val remaining = tabs.toMutableList().also { it.removeAt(index) }
+        tabs = remaining
+        if (!active) return
+        val neighbour = remaining.getOrNull(index) ?: remaining.lastOrNull()
+        if (neighbour == null) showNothing() else select(neighbour)
+    }
+
+    /** Closes the active tab: what `Cmd+W` on macOS and `Ctrl+W` elsewhere call. */
+    fun closeActiveTab() {
+        selected?.let(::closeTab)
+    }
+
+    /** Activates the next tab, wrapping from the last to the first. */
+    fun nextTab() {
+        cycleTabs(1)
+    }
+
+    /** Activates the previous tab, wrapping from the first to the last. */
+    fun previousTab() {
+        cycleTabs(-1)
+    }
+
+    /**
+     * Whether the Properties section of the note at [path] is expanded.
+     *
+     * Until the user says otherwise, a note with [PROPERTIES_EXPANDED_MAX_KEYS] keys or fewer opens
+     * expanded — the data is the point of the section — and a longer block opens collapsed so it
+     * does not push the note down. A choice made here is kept for the session.
+     */
+    fun propertiesExpanded(path: String, propertyCount: Int): Boolean =
+        propertiesExpansion[path] ?: (propertyCount <= PROPERTIES_EXPANDED_MAX_KEYS)
+
+    /** Folds the Properties section of the note at [path] out, or away when it is already out. */
+    fun toggleProperties(path: String, propertyCount: Int) {
+        propertiesExpansion = propertiesExpansion + (path to !propertiesExpanded(path, propertyCount))
+    }
+
+    /**
+     * Moves the active tab [delta] places along [tabs], wrapping at either end.
+     *
+     * The editor pins the pane to the note it holds, exactly as it does for a click in the list, so
+     * a shortcut that would navigate away does nothing while a draft is unsaved.
+     */
+    private fun cycleTabs(delta: Int) {
+        if (editing) return
+        if (tabs.size < 2) return
+        val index = activeTabIndex
+        if (index < 0) return
+        val next = ((index + delta) % tabs.size + tabs.size) % tabs.size
+        if (next == index) return
+        select(tabs[next])
+    }
+
+    /**
+     * Returns the pane to its empty state: no note, no backlinks, and no answer from a closed tab.
+     *
+     * The generation moves on so a `show` still running for the tab that was just closed cannot
+     * repopulate a pane the user emptied.
+     */
+    private fun showNothing() {
+        generation += 1
+        busy = false
+        selected = null
+        note = null
+        backlinks = emptyList()
+        backlinksError = null
+        clearEdit()
     }
 
     /**
@@ -715,7 +850,10 @@ class OnyxDesktopState(
             val target = current ?: return@launchQuery
             // The file may have been retitled on disk; the fresh list is the source of truth.
             val fresh = notes.firstOrNull { it.path == target.path }
-            if (fresh != null) selected = fresh
+            if (fresh != null) {
+                selected = fresh
+                refreshTab(target.path, fresh)
+            }
             load(active, fresh ?: target, mine)
         }
     }
@@ -768,7 +906,9 @@ class OnyxDesktopState(
             if (!isCurrent(mine)) return@launchQuery
             note = saved
             // A note retitled on disk is listed under its new title; the list stays the truth.
-            selected = notes.firstOrNull { it.path == saved.path } ?: saved.note
+            val fresh = notes.firstOrNull { it.path == saved.path } ?: saved.note
+            selected = fresh
+            refreshTab(saved.path, fresh)
             clearEdit()
         }
     }
@@ -837,6 +977,17 @@ class OnyxDesktopState(
             // The note is already readable; only the backlinks panel is missing its data.
             if (isCurrent(mine)) backlinksError = describe(failure)
         }
+    }
+
+    /**
+     * Replaces the open tab of [path] with [fresh], keeping its place in the strip.
+     *
+     * A note retitled or re-kinded on disk is still the same tab: only what the tab shows changed,
+     * so the strip is edited in place instead of being rebuilt from the new list.
+     */
+    private fun refreshTab(path: String, fresh: NoteRef) {
+        if (tabs.none { it.path == path }) return
+        tabs = tabs.map { tab -> if (tab.path == path) fresh else tab }
     }
 
     /** Leaves edit mode and forgets the draft; a save, a cancel or leaving the vault reaches here. */

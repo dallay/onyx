@@ -1,6 +1,7 @@
 package com.dallay.onyx.engine
 
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.json.JsonObject
 
 /**
  * The payloads of the `onyx serve` line protocol, as `engine/README.md` documents them.
@@ -74,9 +75,21 @@ data class ShowResult(
     val source: String,
     /** The `[[...]]` destinations found in the note body, in document order. */
     val links: List<String> = emptyList(),
+    /**
+     * Every key of the note's YAML block, under its original name and in the engine's order, with
+     * the shape YAML resolved each value to; `{}` for a note without frontmatter.
+     *
+     * Left as the published JSON rather than a type per shape, because the block is the note's own
+     * data and not part of the protocol: [properties] is the decoded view the UI draws. The field
+     * defaults to empty, so a payload from an engine that predates it still decodes.
+     */
+    val frontmatter: JsonObject = JsonObject(emptyMap()),
     override val warnings: List<String> = emptyList(),
 ) : WithWarnings {
     val note: NoteRef get() = NoteRef(id = id, title = title, kind = kind, path = path, tags = tags)
+
+    /** [frontmatter] as the rows of the Properties panel, its value shapes preserved. */
+    val properties: List<NoteProperty> get() = frontmatter.asNoteProperties()
 }
 
 /** `graph`: `{edges, warnings}`. */

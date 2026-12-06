@@ -221,18 +221,36 @@ internal fun WithTooltip(
 
 /** A short state label: "Missing", "Unreadable". Never a shape the eye reads as an action. */
 @Composable
-internal fun OnyxBadge(text: String, modifier: Modifier = Modifier, danger: Boolean = false) {
+internal fun OnyxBadge(
+    text: String,
+    modifier: Modifier = Modifier,
+    danger: Boolean = false,
+    onClick: (() -> Unit)? = null,
+) {
     val colors = Onyx.colors
     Box(
         modifier = modifier
             .clip(RoundedCornerShape(Onyx.radius.chip))
             .background(if (danger) colors.dangerSurface else colors.surfaceMuted)
+            .then(
+                if (onClick == null) {
+                    Modifier
+                } else {
+                    Modifier.clickable(role = Role.Button, onClick = onClick)
+                },
+            )
             .padding(horizontal = Onyx.space.sm, vertical = Onyx.space.xxs),
     ) {
         Text(
             text = text,
             style = Onyx.type.badge,
-            color = if (danger) colors.dangerText else colors.textTertiary,
+            // A badge with an action behind it is a link, so it carries the accent: that is the one
+            // difference between a value and something that opens.
+            color = when {
+                danger -> colors.dangerText
+                onClick != null -> colors.accent
+                else -> colors.textTertiary
+            },
             maxLines = 1,
             overflow = TextOverflow.Clip,
         )
@@ -335,6 +353,34 @@ internal fun DisclosureGlyph(
         }
         drawLine(color, points[0], points[1], strokeWidth = stroke, cap = StrokeCap.Round)
         drawLine(color, points[1], points[2], strokeWidth = stroke, cap = StrokeCap.Round)
+    }
+}
+
+/**
+ * A cross: the close control of a note tab.
+ *
+ * Drawn from two lines like the other glyphs, so it reads at 8 dp and needs no asset, and so a tab
+ * strip is built from [OnyxGlyphButton] rather than from a second kind of button.
+ */
+@Composable
+internal fun CloseGlyph(size: Dp, color: Color, modifier: Modifier = Modifier) {
+    Canvas(modifier.size(size)) {
+        val stroke = this.size.width * 0.16f
+        val inset = this.size.width * 0.22f
+        drawLine(
+            color,
+            Offset(inset, inset),
+            Offset(this.size.width - inset, this.size.height - inset),
+            strokeWidth = stroke,
+            cap = StrokeCap.Round,
+        )
+        drawLine(
+            color,
+            Offset(this.size.width - inset, inset),
+            Offset(inset, this.size.height - inset),
+            strokeWidth = stroke,
+            cap = StrokeCap.Round,
+        )
     }
 }
 

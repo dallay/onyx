@@ -56,6 +56,9 @@ fun main() = application {
             // Only Save and Cancel drop a draft, so closing asks before it does.
             if (state.hasUnsavedDraft) confirmingClose = true else quit()
         },
+        // Tab shortcuts are read before anything inside the window sees them, so `Cmd+W` closes a
+        // tab even while the body editor holds the keyboard focus.
+        onPreviewKeyEvent = state::handleTabShortcut,
         state = rememberWindowState(size = DpSize(1180.dp, 760.dp)),
         title = "Onyx",
     ) {

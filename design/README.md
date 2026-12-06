@@ -112,6 +112,53 @@ region.
 | `launcher-unavailable-state.png` | a vault whose folder was moved away, marked Missing |
 | `launcher-after-double-click-open.png` | double-click on a recent vault: its notes are listed |
 | `launcher-light-mode-1180x760.png` | the same window with the theme mode set to `Light` |
+| `vault-properties-open.png` | the note pane: one tab, Properties expanded, every value shape |
+| `vault-properties-collapsed.png` | the same note with Properties folded to one header row |
+| `vault-note-tabs.png` | three notes open, the third tab active |
+
+## Notes pane: properties and tabs
+
+Two additions to the pane that reads a note, both inside the token set above: no new colour, gap,
+radius or type style.
+
+### Properties
+
+The frontmatter the engine publishes with `show` is drawn as a collapsible **Properties** section
+between the note's header and its body — above the prose, where a desktop notes app puts metadata.
+
+* One row per key, in the order the engine published (it sorts by key), the key in `textSecondary`
+  on the left and the value on the right.
+* Values are drawn by the shape YAML gave them: a string as prose, a number and a boolean as written,
+  a list as `surfaceMuted` chips that wrap, a nested mapping as one compact `{key: value}` line, and
+  YAML `null` as quiet `null`. The decode step keeps the shapes (`NotePropertyValue` in
+  `sharedLogic`), so nothing is flattened to text and re-parsed.
+* An `http`/`https` string is an underlined accent and opens in the system browser; the same is true
+  of a URL inside a list chip.
+* Rows are weighted, so a long value wraps inside the pane and never widens it.
+* A note without frontmatter draws no Properties section at all.
+* **Expanded by default for a short block, collapsed for a long one.** Up to
+  `PROPERTIES_EXPANDED_MAX_KEYS` (8) keys the section opens, because the data is the point of the
+  section; past that it starts folded, because a wall of metadata would push the note itself off the
+  first screen. Either way the header says how many keys are inside, so nothing is hidden without
+  saying so.
+* The user's own toggle wins and is remembered **per note for the session** (`OnyxDesktopState`),
+  across tab switches and reopening the vault.
+
+### Tabs
+
+The pane holds several notes at once. The strip sits under the pane header: the title, a close
+control built from the existing glyph button, and a 2 dp `accent` underline on the active tab over
+`selected`. It scrolls sideways instead of squeezing titles.
+
+* Opening a note from the tree, a wikilink or a backlink opens a tab, or focuses the tab that already
+  holds it.
+* Closing the active tab activates the tab on its right, or the one on its left when it was last;
+  closing the last tab returns the pane to `Select a note to read it.`
+* Shortcuts, read at the window so no control can swallow them: `Cmd+W` / `Cmd+Shift+[` /
+  `Cmd+Shift+]` on macOS, `Ctrl+W` / `Ctrl+Shift+Tab` / `Ctrl+Tab` elsewhere.
+* The unsaved-draft rule is the one the state already had: closing the tab of the edited note is
+  refused with an inline message and nothing moves. A tab that is not the edited note carries no
+  draft, so closing it takes nothing away.
 
 ## What is deliberately not here
 
