@@ -12,11 +12,14 @@ dependencies:
   - $compose.hotReload.runtimeApi
   - $libs.androidx.lifecycle.viewmodel.compose
   - $libs.androidx.lifecycle.runtime.compose
+  - $libs.kotlinx.serialization.json
 
 dependencies@android:
   - $compose.uiTooling
 
 settings:
+  kotlin:
+    serialization: enabled
   compose:
     enabled: true
     resources:

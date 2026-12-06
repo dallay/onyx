@@ -1,0 +1,213 @@
+package com.dallay.onyx.engine
+
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.booleanOrNull
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.put
+
+/**
+ * Synchronous client for the `onyx serve` process: the queries a desktop UI needs from a warm
+ * graph.
+ *
+ * **Threading.** Every method blocks on the child process's stdin and stdout. This class does no
+ * dispatching of its own, so the caller is responsible for running it off the UI thread (for
+ * example with `withContext(Dispatchers.IO)`). Calls are serialized on the client, so one instance
+ * may be shared, but they never overlap.
+ *
+ * One request gets exactly one response: each response is matched against the `id` the client sent,
+ * so a transport that goes out of order is reported instead of silently mapping another query's
+ * payload. The client never reconnects; after a [EngineTransportException] the caller creates a new
+ * client.
+ *
+ * ```kotlin
+ * val client = OnyxClient(ProcessEngineTransport.launch(binary, vault))
+ * try {
+ *     val notes = client.list()
+ * } finally {
+ *     client.close()
+ * }
+ * ```
+ */
+class OnyxClient(private val transport: EngineTransport) : AutoCloseable {
+    private val json = Json {
+        ignoreUnknownKeys = true
+        explicitNulls = false
+    }
+
+    /** The `id` of the last request sent. Ids increase so responses stay attributable. */
+    private var lastRequestId = 0L
+
+    private var closed = false
+
+    /** Note and relationship counts of the whole vault. Warnings never make this fail. */
+    @Synchronized
+    fun check(): CheckResult = call("check", buildJsonObject {}) { result ->
+        json.decodeFromJsonElement(CheckResult.serializer(), result)
+    }
+
+    /** The notes of the vault, optionally narrowed to one [type]. */
+    @Synchronized
+    fun list(type: String? = null): NotesResult = call("list", buildJsonObject {
+        type?.let { put("type", it) }
+    }) { result ->
+        json.decodeFromJsonElement(NotesResult.serializer(), result)
+    }
+
+    /** A literal, case-insensitive search over titles, paths and text. */
+    @Synchronized
+    fun search(query: String, type: String? = null): NotesResult = call("search", buildJsonObject {
+        put("query", query)
+        type?.let { put("type", it) }
+    }) { result ->
+        json.decodeFromJsonElement(NotesResult.serializer(), result)
+    }
+
+    /** The note with its original Markdown and the `[[...]]` destinations of its body. */
+    @Synchronized
+    fun show(note: String): ShowResult = call("show", buildJsonObject {
+        put("note", note)
+    }) { result ->
+        json.decodeFromJsonElement(ShowResult.serializer(), result)
+    }
+
+    /**
+     * Replaces the body of [note] with [body] and returns the note as it now reads.
+     *
+     * The engine keeps the frontmatter block byte for byte and replaces everything after it, so a
+     * [body] that re-types a `---` block cannot overwrite or duplicate the real one. The answer is
+     * the same payload `show` returns, read from the file that was just written: the caller does not
+     * need a second query to see what landed, and never has to guess it.
+     *
+     * @throws EngineRequestException when the note does not exist or the body is rejected; the file
+     *   is untouched in that case.
+     */
+    @Synchronized
+    fun setBody(note: String, body: String): ShowResult = call("set-body", buildJsonObject {
+        put("note", note)
+        put("body", body)
+    }) { result ->
+        json.decodeFromJsonElement(ShowResult.serializer(), result)
+    }
+
+    /**
+     * Directed relationships, optionally focused on [note].
+     *
+     * [note] is optional because the engine accepts it, but an unfiltered graph serializes the
+     * whole graph: over a large vault that is tens of megabytes and hundreds of milliseconds.
+     * A UI should always pass a note and a filter.
+     */
+    @Synchronized
+    fun graph(
+        note: String? = null,
+        direction: EdgeDirection? = null,
+        predicate: String? = null,
+        type: String? = null,
+    ): GraphResult = call("graph", buildJsonObject {
+        note?.let { put("note", it) }
+        direction?.let { put("direction", it.wire) }
+        predicate?.let { put("predicate", it) }
+        type?.let { put("type", it) }
+    }) { result ->
+        json.decodeFromJsonElement(GraphResult.serializer(), result)
+    }
+
+    /** The notes whose relationships point at [note]. */
+    @Synchronized
+    fun backlinks(note: String): BacklinksResult = call("backlinks", buildJsonObject {
+        put("note", note)
+    }) { result ->
+        json.decodeFromJsonElement(BacklinksResult.serializer(), result)
+    }
+
+    /** The outgoing targets [left] and [right] have in common. */
+    @Synchronized
+    fun shared(
+        left: String,
+        right: String,
+        predicate: String? = null,
+        type: String? = null,
+    ): NotesResult = call("shared", buildJsonObject {
+        put("left", left)
+        put("right", right)
+        predicate?.let { put("predicate", it) }
+        type?.let { put("type", it) }
+    }) { result ->
+        json.decodeFromJsonElement(NotesResult.serializer(), result)
+    }
+
+    /** Closes the transport. Harmless when called twice. */
+    @Synchronized
+    override fun close() {
+        if (closed) return
+        closed = true
+        transport.close()
+    }
+
+    /**
+     * Sends one request and returns its decoded result, which is the one place the `id` echo, the
+     * `ok` flag and the mapping onto the payload types are enforced.
+     */
+    @Synchronized
+    private fun <T> call(
+        command: String,
+        params: JsonObject,
+        decode: (JsonElement) -> T,
+    ): T {
+        if (closed) {
+            throw EngineTransportException("the onyx client for $command is closed")
+        }
+        val id = ++lastRequestId
+        val request = buildJsonObject {
+            put("id", id)
+            put("cmd", command)
+            params.forEach { (key, value) -> put(key, value) }
+        }
+        val responseLine = try {
+            transport.exchange(json.encodeToString(JsonObject.serializer(), request))
+        } catch (error: EngineTransportException) {
+            throw error
+        } catch (error: Exception) {
+            throw EngineTransportException("could not talk to onyx while running $command: ${error.message}", error)
+        }
+
+        val response = try {
+            json.parseToJsonElement(responseLine).jsonObject
+        } catch (error: IllegalArgumentException) {
+            throw EngineTransportException(
+                "onyx $command answered with a line that is not a JSON object: $responseLine",
+                error,
+            )
+        }
+
+        val echoedId = response["id"]
+        if (echoedId == null || echoedId != JsonPrimitive(id)) {
+            throw EngineTransportException(
+                "onyx $command answered request $id with id ${echoedId ?: "missing"}: the response belongs to another request",
+            )
+        }
+
+        val ok = (response["ok"] as? JsonPrimitive)?.booleanOrNull
+            ?: throw EngineTransportException("onyx $command answered without a boolean \"ok\": $responseLine")
+        if (!ok) {
+            val message = (response["error"] as? JsonPrimitive)?.contentOrNull
+                ?: "the engine reported a failure without a message"
+            throw EngineRequestException(requestId = id, command = command, engineMessage = message)
+        }
+
+        val result = response["result"]
+            ?: throw EngineTransportException("onyx $command answered ok without a \"result\": $responseLine")
+        return try {
+            decode(result)
+        } catch (error: IllegalArgumentException) {
+            throw EngineTransportException(
+                "onyx $command answered with a result that does not match the protocol: ${error.message}",
+                error,
+            )
+        }
+    }
+}
