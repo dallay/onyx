@@ -105,7 +105,7 @@ class EngineClientTest {
     }
 
     @Test
-    fun `graph sends the focus, direction, predicate and type`() {
+    fun `graph sends the focus direction predicate and type`() {
         val (client, transport) = client(
             """
             {"id":1,"ok":true,"result":{"edges":[{"source":{"id":"a","title":"Alpine","kind":"Note",

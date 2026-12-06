@@ -13,6 +13,7 @@ dependencies:
   - $libs.androidx.lifecycle.viewmodel.compose
   - $libs.androidx.lifecycle.runtime.compose
   - $libs.kotlinx.serialization.json
+  - $libs.kotlinx.atomicfu
 
 dependencies@android:
   - $compose.uiTooling

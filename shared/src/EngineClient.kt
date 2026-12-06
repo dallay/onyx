@@ -1,5 +1,7 @@
 package com.dallay.onyx.engine
 
+import kotlinx.atomicfu.locks.SynchronizedObject
+import kotlinx.atomicfu.locks.synchronized
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
@@ -44,14 +46,15 @@ class OnyxClient(private val transport: EngineTransport) : AutoCloseable {
 
     private var closed = false
 
+    /** Serializes requests. Multiplatform, so the client also compiles for Kotlin/Native. */
+    private val engineLock = SynchronizedObject()
+
     /** Note and relationship counts of the whole vault. Warnings never make this fail. */
-    @Synchronized
     fun check(): CheckResult = call("check", buildJsonObject {}) { result ->
         json.decodeFromJsonElement(CheckResult.serializer(), result)
     }
 
     /** The notes of the vault, optionally narrowed to one [type]. */
-    @Synchronized
     fun list(type: String? = null): NotesResult = call("list", buildJsonObject {
         type?.let { put("type", it) }
     }) { result ->
@@ -59,7 +62,6 @@ class OnyxClient(private val transport: EngineTransport) : AutoCloseable {
     }
 
     /** A literal, case-insensitive search over titles, paths and text. */
-    @Synchronized
     fun search(query: String, type: String? = null): NotesResult = call("search", buildJsonObject {
         put("query", query)
         type?.let { put("type", it) }
@@ -68,7 +70,6 @@ class OnyxClient(private val transport: EngineTransport) : AutoCloseable {
     }
 
     /** The note with its original Markdown and the `[[...]]` destinations of its body. */
-    @Synchronized
     fun show(note: String): ShowResult = call("show", buildJsonObject {
         put("note", note)
     }) { result ->
@@ -86,7 +87,6 @@ class OnyxClient(private val transport: EngineTransport) : AutoCloseable {
      * @throws EngineRequestException when the note does not exist or the body is rejected; the file
      *   is untouched in that case.
      */
-    @Synchronized
     fun setBody(note: String, body: String): ShowResult = call("set-body", buildJsonObject {
         put("note", note)
         put("body", body)
@@ -101,7 +101,6 @@ class OnyxClient(private val transport: EngineTransport) : AutoCloseable {
      * whole graph: over a large vault that is tens of megabytes and hundreds of milliseconds.
      * A UI should always pass a note and a filter.
      */
-    @Synchronized
     fun graph(
         note: String? = null,
         direction: EdgeDirection? = null,
@@ -117,7 +116,6 @@ class OnyxClient(private val transport: EngineTransport) : AutoCloseable {
     }
 
     /** The notes whose relationships point at [note]. */
-    @Synchronized
     fun backlinks(note: String): BacklinksResult = call("backlinks", buildJsonObject {
         put("note", note)
     }) { result ->
@@ -125,7 +123,6 @@ class OnyxClient(private val transport: EngineTransport) : AutoCloseable {
     }
 
     /** The outgoing targets [left] and [right] have in common. */
-    @Synchronized
     fun shared(
         left: String,
         right: String,
@@ -141,7 +138,6 @@ class OnyxClient(private val transport: EngineTransport) : AutoCloseable {
     }
 
     /** Closes the transport. Harmless when called twice. */
-    @Synchronized
     override fun close() {
         if (closed) return
         closed = true
@@ -151,9 +147,18 @@ class OnyxClient(private val transport: EngineTransport) : AutoCloseable {
     /**
      * Sends one request and returns its decoded result, which is the one place the `id` echo, the
      * `ok` flag and the mapping onto the payload types are enforced.
+     *
+     * Synchronization runs through the one path every query takes, using a multiplatform lock
+     * rather than `@Synchronized`, which exists only on the JVM and would keep this file from
+     * compiling for Kotlin/Native.
      */
-    @Synchronized
     private fun <T> call(
+        command: String,
+        params: JsonObject,
+        decode: (JsonElement) -> T,
+    ): T = synchronized(engineLock) { callLocked(command, params, decode) }
+
+    private fun <T> callLocked(
         command: String,
         params: JsonObject,
         decode: (JsonElement) -> T,
