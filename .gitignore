@@ -1,0 +1,15 @@
+/build/
+.idea/
+**/module.xcodeproj/*
+!**/module.xcodeproj/project.pbxproj
+!**/module.xcodeproj/xcshareddata/
+!**/module.xcodeproj/project.xcworkspace/
+**/xcshareddata/WorkspaceSettings.xcsettings
+xcuserdata
+/.mcp.json
+/.codex/config.toml
+/.agents/mcp_config.json
+/.junie/mcp/mcp.json
+/.pi/mcp.json
+/.opencode/opencode.json
+/odd/

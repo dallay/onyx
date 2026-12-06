@@ -1,0 +1,568 @@
+//! The `serve` protocol: newline-delimited JSON in, one response line out per request.
+//!
+//! Every test spawns the real binary and talks to it over pipes, so the assertions run
+//! against exactly what a desktop client would see.
+
+use serde_json::{Value, json};
+use std::fs;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::path::Path;
+use std::process::{Child, ChildStdin, ChildStdout, Command, ExitStatus, Stdio};
+use tempfile::tempdir;
+
+const KOTLIN: &str = "---
+id: kotlin
+title: Kotlin
+type: Technology
+tags: [language]
+---
+
+Lenguaje tipado.
+";
+
+const CORTEX: &str = "---
+id: cortex
+title: Cortex
+type: Project
+relations:
+  - predicate: USES
+    target: \"[[Kotlin]]\"
+---
+
+Proyecto de ejemplo.
+";
+
+/// No frontmatter `id`, and three body links of which only `Kotlin` resolves.
+const PROFILE: &str = "---
+title: Profile Tailors
+type: Project
+relations:
+  - predicate: USES
+    target: \"[[Kotlin]]\"
+---
+
+Usa [[Kotlin]] y [[Spring Boot]] y [[Missing]].
+";
+
+/// A long-lived child process speaking the serve protocol.
+struct Server {
+    child: Child,
+    stdin: ChildStdin,
+    stdout: BufReader<ChildStdout>,
+}
+
+impl Server {
+    fn open(workspace: &Path) -> Self {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_onyx"))
+            .arg("--workspace")
+            .arg(workspace)
+            .arg("serve")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("serve must start");
+        let stdin = child.stdin.take().unwrap();
+        let stdout = BufReader::new(child.stdout.take().unwrap());
+        Self {
+            child,
+            stdin,
+            stdout,
+        }
+    }
+
+    fn read_line(&mut self) -> Value {
+        let mut line = String::new();
+        let read = self
+            .stdout
+            .read_line(&mut line)
+            .expect("reading one response line");
+        assert!(read > 0, "serve closed stdout before answering");
+        serde_json::from_str(&line).unwrap_or_else(|error| {
+            panic!("every stdout line must be one JSON response, got {line:?} ({error})")
+        })
+    }
+
+    /// One request line in, exactly one response line out.
+    fn request(&mut self, request: Value) -> Value {
+        self.send_raw(&serde_json::to_string(&request).unwrap());
+        self.read_line()
+    }
+
+    fn send_raw(&mut self, line: &str) {
+        writeln!(self.stdin, "{line}").expect("writing a request line");
+        self.stdin.flush().expect("flushing a request line");
+    }
+
+    /// Write several requests first, then read the answers back, to pin ordering.
+    fn pipelined(&mut self, requests: &[Value]) -> Vec<Value> {
+        for request in requests {
+            self.send_raw(&serde_json::to_string(request).unwrap());
+        }
+        requests.iter().map(|_| self.read_line()).collect()
+    }
+
+    /// Close stdin and collect the exit status, the diagnostics, and any stray stdout.
+    fn close(mut self) -> (ExitStatus, String, String) {
+        drop(self.stdin);
+        let mut stray = String::new();
+        self.stdout.read_to_string(&mut stray).unwrap();
+        let mut stderr = String::new();
+        self.child
+            .stderr
+            .take()
+            .unwrap()
+            .read_to_string(&mut stderr)
+            .unwrap();
+        let status = self.child.wait().unwrap();
+        (status, stderr, stray)
+    }
+}
+
+fn note_file(root: &Path, name: &str, contents: &str) {
+    let path = root.join("notes").join(name);
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(path, contents).unwrap();
+}
+
+/// Three notes, three edges, and two unresolved body links.
+fn broken_vault() -> tempfile::TempDir {
+    let dir = tempdir().unwrap();
+    note_file(dir.path(), "kotlin.md", KOTLIN);
+    note_file(dir.path(), "cortex.md", CORTEX);
+    note_file(dir.path(), "projects/profile-tailors.md", PROFILE);
+    dir
+}
+
+/// Two notes, one edge, no warnings.
+fn healthy_vault() -> tempfile::TempDir {
+    let dir = tempdir().unwrap();
+    note_file(dir.path(), "kotlin.md", KOTLIN);
+    note_file(dir.path(), "cortex.md", CORTEX);
+    dir
+}
+
+fn cli(workspace: &Path, args: &[&str]) -> std::process::Output {
+    Command::new(env!("CARGO_BIN_EXE_onyx"))
+        .arg("--workspace")
+        .arg(workspace)
+        .args(args)
+        .output()
+        .unwrap()
+}
+
+fn cli_json(workspace: &Path, args: &[&str]) -> Value {
+    let mut args = args.to_vec();
+    args.push("--json");
+    let output = cli(workspace, &args);
+    serde_json::from_slice(&output.stdout).unwrap_or_else(|error| {
+        panic!(
+            "{args:?} must print JSON, got {:?} ({error})",
+            String::from_utf8_lossy(&output.stdout)
+        )
+    })
+}
+
+fn cli_text(workspace: &Path, args: &[&str]) -> String {
+    let output = cli(workspace, args);
+    assert!(
+        output.status.success(),
+        "{args:?} failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8(output.stdout).unwrap()
+}
+
+#[test]
+fn every_command_answers_one_round_trip_with_the_same_payload_as_the_json_cli() {
+    let dir = broken_vault();
+    let root = dir.path();
+    let mut server = Server::open(root);
+
+    let cases: [(Value, &[&str]); 8] = [
+        (json!({"id": 1, "cmd": "check"}), &["check"]),
+        (
+            json!({"id": "dos", "cmd": "list", "type": "Technology"}),
+            &["list", "--type", "Technology"],
+        ),
+        (
+            json!({"id": {"n": 3}, "cmd": "search", "query": "lenguaje"}),
+            &["search", "lenguaje"],
+        ),
+        (json!({"id": [4], "cmd": "graph"}), &["graph"]),
+        (
+            json!({
+                "id": 5,
+                "cmd": "graph",
+                "note": "Kotlin",
+                "direction": "incoming",
+                "predicate": "links",
+                "type": "Project",
+            }),
+            &[
+                "graph",
+                "Kotlin",
+                "--direction",
+                "incoming",
+                "--predicate",
+                "links",
+                "--type",
+                "Project",
+            ],
+        ),
+        (
+            json!({
+                "id": null,
+                "cmd": "shared",
+                "left": "Cortex",
+                "right": "Profile Tailors",
+                "predicate": "USES",
+            }),
+            &[
+                "shared",
+                "Cortex",
+                "Profile Tailors",
+                "--predicate",
+                "USES",
+            ],
+        ),
+        (
+            json!({"id": 1.5, "cmd": "show", "note": "Profile Tailors"}),
+            &["show", "Profile Tailors"],
+        ),
+        (
+            json!({"id": "ultimo", "cmd": "backlinks", "note": "Kotlin"}),
+            &["backlinks", "Kotlin"],
+        ),
+    ];
+
+    for (request, args) in cases {
+        let id = request["id"].clone();
+        let response = server.request(request);
+        assert_eq!(
+            response["id"], id,
+            "the request id must be echoed verbatim for {args:?}"
+        );
+        assert_eq!(response["ok"], true, "{args:?} must succeed: {response}");
+        assert_eq!(
+            response["result"],
+            cli_json(root, args),
+            "{args:?} must reuse the shape the --json flag produces"
+        );
+    }
+
+    let (status, stderr, stray) = server.close();
+    assert!(status.success(), "serve must exit 0 when stdin closes");
+    assert_eq!(stderr, "", "a healthy session writes no diagnostics");
+    assert_eq!(stray, "", "stdout carries response lines only");
+}
+
+#[test]
+fn a_check_with_warnings_stays_ok_inside_the_protocol() {
+    let dir = broken_vault();
+    let mut server = Server::open(dir.path());
+    let response = server.request(json!({"id": 1, "cmd": "check"}));
+    assert_eq!(response["ok"], true);
+    assert_eq!(response["result"]["notes"], 3);
+    assert_eq!(response["result"]["relationships"], 3);
+    let warnings = response["result"]["warnings"].as_array().unwrap();
+    assert_eq!(warnings.len(), 2);
+    // The CLI still fails on warnings; the protocol reports them inside a success.
+    assert!(!cli(dir.path(), &["check"]).status.success());
+    let (status, _, _) = server.close();
+    assert!(status.success());
+}
+
+#[test]
+fn several_requests_on_one_connection_answer_in_order() {
+    let dir = healthy_vault();
+    let mut server = Server::open(dir.path());
+    let requests = (0..5)
+        .map(|index| json!({"id": index, "cmd": "check"}))
+        .collect::<Vec<_>>();
+    let responses = server.pipelined(&requests);
+    assert_eq!(responses.len(), 5);
+    for (index, response) in responses.iter().enumerate() {
+        assert_eq!(response["id"], index, "responses must preserve order");
+        assert_eq!(response["ok"], true);
+        assert_eq!(response["result"]["notes"], 2);
+    }
+    let (status, stderr, stray) = server.close();
+    assert!(status.success());
+    assert_eq!(stderr, "");
+    assert_eq!(stray, "", "five requests must produce exactly five lines");
+}
+
+#[test]
+fn an_unresolvable_note_fails_with_ok_false_and_the_session_continues() {
+    let dir = broken_vault();
+    let mut server = Server::open(dir.path());
+    let response = server.request(json!({"id": 7, "cmd": "show", "note": "Spring Boot"}));
+    assert_eq!(response["id"], 7);
+    assert_eq!(response["ok"], false);
+    assert_eq!(response["error"], "Note not found: \"Spring Boot\"");
+    assert!(response.get("result").is_none());
+
+    let after = server.request(json!({"id": 8, "cmd": "show", "note": "Kotlin"}));
+    assert_eq!(after["ok"], true);
+    assert_eq!(after["result"]["source"], KOTLIN);
+
+    let unknown = server.request(json!({"id": 9, "cmd": "backlinks", "note": "Missing"}));
+    assert_eq!(unknown["ok"], false);
+    assert_eq!(unknown["error"], "Note not found: \"Missing\"");
+
+    let (status, stderr, _) = server.close();
+    assert!(status.success(), "a failed request must not kill the process");
+    assert_eq!(stderr, "");
+}
+
+#[test]
+fn bad_requests_are_reported_without_closing_the_connection() {
+    let dir = healthy_vault();
+    let mut server = Server::open(dir.path());
+
+    let unknown = server.request(json!({"id": 1, "cmd": "nope"}));
+    assert_eq!(unknown["ok"], false);
+    assert!(
+        unknown["error"].as_str().unwrap().contains("unknown command"),
+        "{unknown}"
+    );
+
+    let missing_param = server.request(json!({"id": 2, "cmd": "show"}));
+    assert_eq!(missing_param["ok"], false);
+    assert!(
+        missing_param["error"].as_str().unwrap().contains("note"),
+        "{missing_param}"
+    );
+
+    let malformed = server.send_raw_then_read("{not json");
+    assert_eq!(malformed["ok"], false);
+    assert_eq!(malformed["id"], Value::Null);
+
+    let good = server.request(json!({"id": 3, "cmd": "check"}));
+    assert_eq!(good["ok"], true);
+    assert_eq!(good["result"]["notes"], 2);
+
+    let (status, _, _) = server.close();
+    assert!(status.success());
+}
+
+#[test]
+fn a_note_edited_between_two_requests_is_reflected_in_the_second() {
+    let dir = healthy_vault();
+    let root = dir.path();
+    let mut server = Server::open(root);
+    assert_eq!(
+        server.request(json!({"id": 1, "cmd": "check"}))["result"]["relationships"],
+        1
+    );
+
+    note_file(
+        root,
+        "cortex.md",
+        "---
+id: cortex
+title: Cortex
+type: Project
+relations:
+  - predicate: USES
+    target: \"[[Kotlin]]\"
+  - predicate: REQUIRES
+    target: \"[[Spring Boot]]\"
+---
+
+Proyecto de ejemplo que ahora enlaza [[Kotlin]] en el cuerpo.
+",
+    );
+
+    let second = server.request(json!({"id": 2, "cmd": "check"}));
+    assert_eq!(second["result"]["relationships"], 2);
+    assert_eq!(
+        second["result"]["warnings"],
+        json!(["cortex.md: Note not found: \"[[Spring Boot]]\""])
+    );
+    let shown = server.request(json!({"id": 3, "cmd": "show", "note": "Cortex"}));
+    assert!(shown["result"]["source"].as_str().unwrap().contains("ahora enlaza"));
+    assert_eq!(shown["result"]["links"], json!(["Kotlin"]));
+
+    let (status, _, _) = server.close();
+    assert!(status.success());
+}
+
+#[test]
+fn a_deleted_note_disappears_and_takes_its_warnings_with_it() {
+    let dir = broken_vault();
+    let root = dir.path();
+    let mut server = Server::open(root);
+    let before = server.request(json!({"id": 1, "cmd": "check"}));
+    assert_eq!(before["result"]["notes"], 3);
+    assert_eq!(before["result"]["warnings"].as_array().unwrap().len(), 2);
+
+    fs::remove_file(root.join("notes/projects/profile-tailors.md")).unwrap();
+
+    let after = server.request(json!({"id": 2, "cmd": "check"}));
+    assert_eq!(after["result"]["notes"], 2);
+    assert_eq!(after["result"]["relationships"], 1);
+    assert_eq!(
+        after["result"]["warnings"],
+        json!([]),
+        "a deleted note must not linger in the graph or the warnings"
+    );
+    let listed = server.request(json!({"id": 3, "cmd": "list"}));
+    assert_eq!(listed["result"]["notes"].as_array().unwrap().len(), 2);
+    let backlinks = server.request(json!({"id": 4, "cmd": "backlinks", "note": "Kotlin"}));
+    let sources = backlinks["result"]["backlinks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|backlink| backlink["source"]["title"].as_str().unwrap().to_owned())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        sources,
+        vec!["Cortex"],
+        "the deleted note must stop pointing at Kotlin"
+    );
+
+    let (status, _, _) = server.close();
+    assert!(status.success());
+}
+
+#[test]
+fn a_renamed_note_is_served_under_its_new_path() {
+    let dir = healthy_vault();
+    let root = dir.path();
+    let mut server = Server::open(root);
+    let before = server.request(json!({"id": 1, "cmd": "list"}));
+    assert_eq!(before["result"]["notes"][1]["path"], "kotlin.md");
+
+    fs::rename(
+        root.join("notes/kotlin.md"),
+        root.join("notes/kotlin-language.md"),
+    )
+    .unwrap();
+
+    let after = server.request(json!({"id": 2, "cmd": "list"}));
+    assert_eq!(after["result"]["notes"][1]["path"], "kotlin-language.md");
+    assert_eq!(after["result"]["notes"].as_array().unwrap().len(), 2);
+
+    let (status, _, _) = server.close();
+    assert!(status.success());
+}
+
+#[test]
+fn backlinks_agree_with_graph_direction_incoming_on_both_surfaces() {
+    let dir = broken_vault();
+    let root = dir.path();
+
+    let human_backlinks = cli_text(root, &["backlinks", "Kotlin"]);
+    assert_eq!(
+        human_backlinks,
+        cli_text(root, &["graph", "Kotlin", "--direction", "incoming"])
+    );
+    assert_eq!(
+        human_backlinks.trim(),
+        "Cortex [Project] -USES-> Kotlin [Technology]\n\
+         Profile Tailors [Project] -LINKS-> Kotlin [Technology]\n\
+         Profile Tailors [Project] -USES-> Kotlin [Technology]"
+    );
+
+    let payload = cli_json(root, &["backlinks", "Kotlin"]);
+    assert_eq!(
+        payload.as_object().unwrap().keys().collect::<Vec<_>>(),
+        vec!["backlinks", "warnings"]
+    );
+    let backlinks = payload["backlinks"].as_array().unwrap();
+    assert_eq!(backlinks.len(), 3);
+    assert_eq!(backlinks[0]["source"]["title"], "Cortex");
+    assert_eq!(backlinks[0]["predicate"], "USES");
+    assert_eq!(backlinks[1]["source"]["title"], "Profile Tailors");
+    assert_eq!(backlinks[1]["predicate"], "LINKS");
+    assert_eq!(backlinks[2]["predicate"], "USES");
+    assert!(backlinks[0].get("target").is_none());
+    assert_eq!(payload["warnings"].as_array().unwrap().len(), 2);
+
+    let mut server = Server::open(root);
+    let served = server.request(json!({"id": 1, "cmd": "backlinks", "note": "Kotlin"}));
+    assert_eq!(served["result"], payload);
+    let incoming = server.request(json!({
+        "id": 2,
+        "cmd": "graph",
+        "note": "Kotlin",
+        "direction": "incoming",
+    }));
+    let edges = incoming["result"]["edges"].as_array().unwrap();
+    assert_eq!(
+        edges
+            .iter()
+            .map(|edge| json!({
+                "source": edge["source"].clone(),
+                "predicate": edge["predicate"].clone(),
+            }))
+            .collect::<Vec<_>>(),
+        backlinks.clone()
+    );
+
+    let empty = server.request(json!({"id": 3, "cmd": "backlinks", "note": "Cortex"}));
+    assert_eq!(empty["result"]["backlinks"], json!([]));
+    assert_eq!(empty["result"]["warnings"].as_array().unwrap().len(), 2);
+    assert_eq!(
+        cli_text(root, &["backlinks", "Cortex"]).trim(),
+        "No matching relationships."
+    );
+
+    let (status, _, _) = server.close();
+    assert!(status.success());
+}
+
+#[test]
+fn an_unchanged_stat_stamp_serves_the_cached_source() {
+    // Documented staleness window: an edit that keeps both mtime and length is not seen.
+    let dir = healthy_vault();
+    let root = dir.path();
+    let path = root.join("notes/kotlin.md");
+    let mut server = Server::open(root);
+    assert_eq!(
+        server.request(json!({"id": 1, "cmd": "show", "note": "Kotlin"}))["result"]["source"],
+        KOTLIN
+    );
+
+    let modified = fs::metadata(&path).unwrap().modified().unwrap();
+    let edited = KOTLIN.replace("tipado", "tipada");
+    assert_eq!(edited.len(), KOTLIN.len(), "the edit must keep the length");
+    fs::write(&path, &edited).unwrap();
+    fs::OpenOptions::new()
+        .write(true)
+        .open(&path)
+        .unwrap()
+        .set_modified(modified)
+        .unwrap();
+    assert_eq!(
+        fs::metadata(&path).unwrap().modified().unwrap(),
+        modified,
+        "this test needs a filesystem that round-trips modification times"
+    );
+
+    let cached = server.request(json!({"id": 2, "cmd": "show", "note": "Kotlin"}));
+    assert_eq!(cached["result"]["source"], KOTLIN);
+
+    // A real edit moves the mtime, and then it is re-read.
+    fs::write(&path, &edited).unwrap();
+    fs::OpenOptions::new()
+        .write(true)
+        .open(&path)
+        .unwrap()
+        .set_modified(modified + std::time::Duration::from_secs(1))
+        .unwrap();
+    let fresh = server.request(json!({"id": 3, "cmd": "show", "note": "Kotlin"}));
+    assert_eq!(fresh["result"]["source"], edited);
+
+    let (status, _, _) = server.close();
+    assert!(status.success());
+}
+
+impl Server {
+    fn send_raw_then_read(&mut self, line: &str) -> Value {
+        self.send_raw(line);
+        self.read_line()
+    }
+}
