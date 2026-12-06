@@ -7,7 +7,7 @@ import kotlin.test.assertEquals
  * [noteBody] is what the window renders, so the frontmatter cases that reach it are pinned here
  * instead of relying on a manual session with the real vault.
  */
-class NoteTextJvmTest {
+class NoteTextTest {
     @Test
     fun `the frontmatter block is stripped and the body is kept verbatim`() {
         val source = """

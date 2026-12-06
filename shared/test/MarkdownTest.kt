@@ -9,7 +9,7 @@ import kotlin.test.assertTrue
  * as data. Nothing in this file touches Compose: the model is compared whole, which also catches a
  * span that the parser would silently drop.
  */
-class MarkdownJvmTest {
+class MarkdownTest {
     @Test
     fun `headings carry their level from one to six`() {
         val document = parseMarkdown(
