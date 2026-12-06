@@ -13,3 +13,6 @@ xcuserdata
 /.pi/mcp.json
 /.opencode/opencode.json
 /odd/
+
+# Native engine artifacts, produced by tools/build-mobile-libs.sh
+androidApp/jniLibs/

@@ -11,3 +11,6 @@ settings:
   android:
     applicationId: com.dallay.onyx
     namespace: com.dallay.onyx
+    # Only arm64-v8a ships a native library today, so restrict the APK to that ABI
+    # instead of shipping three that cannot load the engine.
+    abiFilters: [ arm64-v8a ]
