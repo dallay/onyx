@@ -1,8 +1,13 @@
 product:
   type: kmp/lib
-  platforms: [android, iosArm64, iosSimulatorArm64, jvm]
+  platforms: [android, jvm]
 
+# Compose: the sample app screen, the platform-name demo, and the desktop window state. Hosts that
+# draw Compose (Android, desktop) depend on this module; iOS uses native SwiftUI over sharedLogic
+# instead, so it never links this one.
 dependencies:
+  - //sharedLogic
+  - $libs.kotlinx.coroutines.core
   - $compose.runtime
   - $compose.foundation
   - $compose.material3
@@ -12,15 +17,13 @@ dependencies:
   - $compose.hotReload.runtimeApi
   - $libs.androidx.lifecycle.viewmodel.compose
   - $libs.androidx.lifecycle.runtime.compose
+  # OnyxDesktopStateJvmTest scripts the engine transport with hand-built JSON payloads.
   - $libs.kotlinx.serialization.json
-  - $libs.kotlinx.atomicfu
 
 dependencies@android:
   - $compose.uiTooling
 
 settings:
-  kotlin:
-    serialization: enabled
   compose:
     enabled: true
     resources:

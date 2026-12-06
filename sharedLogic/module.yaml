@@ -1,0 +1,14 @@
+product:
+  type: kmp/lib
+  platforms: [android, iosArm64, iosSimulatorArm64, jvm]
+
+# The engine client, the wire protocol, the Markdown parser and the body helpers: everything an
+# Android, iOS or desktop host needs, with no Compose and no UI runtime. This is the module iOS
+# links, so a stray UI dependency here would cost every iOS user the Compose runtime.
+dependencies:
+  - $libs.kotlinx.serialization.json
+  - $libs.kotlinx.atomicfu
+
+settings:
+  kotlin:
+    serialization: enabled

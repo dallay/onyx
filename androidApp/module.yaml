@@ -1,7 +1,10 @@
 product: android/app
 
 dependencies:
-  - //shared
+  - //sharedUI
+  # The JNI bridge (NativeEngineTransport/OnyxClient) lives in sharedLogic, so the app relies on it
+  # directly instead of inheriting it through sharedUI.
+  - //sharedLogic
   - $libs.androidx.activity.compose
   - $compose.preview
   - $compose.uiTooling

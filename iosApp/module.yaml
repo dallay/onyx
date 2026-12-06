@@ -1,4 +1,6 @@
 product: ios/app
 
 dependencies:
-  - //shared
+  # The iOS app draws native SwiftUI, so it links the logic module only: pulling in sharedUI would
+  # put the Compose runtime in every iOS build for no UI that uses it.
+  - //sharedLogic
