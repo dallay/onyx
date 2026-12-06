@@ -42,34 +42,47 @@ import androidx.compose.ui.unit.sp
 import com.dallay.onyx.engine.Backlink
 import com.dallay.onyx.engine.NoteRef
 import com.dallay.onyx.engine.ShowResult
+import java.awt.Frame
 
 private val NOTES_PANE_WIDTH = 340.dp
 private val BACKLINKS_PANE_WIDTH = 300.dp
 private val PROGRESS_HEIGHT = 4.dp
 
 /**
- * The whole window: vault bar, error banner, and the three regions of the MVP — note list, note,
- * backlinks. It reads and writes [OnyxDesktopState] only; no engine call happens here.
+ * The whole window, in one of its two states.
+ *
+ * With no vault open it is the start screen: a vault picker. With a vault open it is the three
+ * regions of the MVP — note list, note, backlinks — behind a vault bar that leads back to the start
+ * screen. It reads and writes [OnyxDesktopState] only; no engine call happens here.
+ *
+ * [owner] is the window a native dialog (the folder chooser) is parented to; no other state
+ * depends on it.
  */
 @Composable
-fun OnyxDesktopScreen(state: OnyxDesktopState) {
+fun OnyxDesktopScreen(state: OnyxDesktopState, owner: Frame? = null) {
     MaterialTheme(colorScheme = lightColorScheme()) {
         Surface(modifier = Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.surface) {
-            Column(Modifier.fillMaxSize()) {
-                VaultBar(state)
-                Box(Modifier.fillMaxWidth().height(PROGRESS_HEIGHT)) {
-                    if (state.busy) LinearProgressIndicator(Modifier.fillMaxSize())
-                }
-                state.error?.let { ErrorBanner(it) }
-                HorizontalDivider()
-                Row(Modifier.fillMaxSize()) {
-                    NotesPane(state, Modifier.width(NOTES_PANE_WIDTH).fillMaxHeight())
-                    VerticalDivider()
-                    NotePane(state, Modifier.weight(1f).fillMaxHeight())
-                    VerticalDivider()
-                    BacklinksPane(state, Modifier.width(BACKLINKS_PANE_WIDTH).fillMaxHeight())
-                }
-            }
+            if (state.isOpen) VaultScreen(state) else StartScreen(state, owner)
+        }
+    }
+}
+
+/** The open-vault state: vault bar, error banner, and the three panes. */
+@Composable
+private fun VaultScreen(state: OnyxDesktopState) {
+    Column(Modifier.fillMaxSize()) {
+        VaultBar(state)
+        Box(Modifier.fillMaxWidth().height(PROGRESS_HEIGHT)) {
+            if (state.busy) LinearProgressIndicator(Modifier.fillMaxSize())
+        }
+        state.error?.let { ErrorBanner(it) }
+        HorizontalDivider()
+        Row(Modifier.fillMaxSize()) {
+            NotesPane(state, Modifier.width(NOTES_PANE_WIDTH).fillMaxHeight())
+            VerticalDivider()
+            NotePane(state, Modifier.weight(1f).fillMaxHeight())
+            VerticalDivider()
+            BacklinksPane(state, Modifier.width(BACKLINKS_PANE_WIDTH).fillMaxHeight())
         }
     }
 }
@@ -94,6 +107,9 @@ private fun VaultBar(state: OnyxDesktopState) {
             Button(onClick = state::openVault, enabled = !state.busy && !state.editing) {
                 Text(if (state.isOpen) "Reopen vault" else "Open vault")
             }
+            // The way back to the picker. A draft in the editor refuses the move in the state, with
+            // a message, rather than being dropped silently; that is why this stays enabled.
+            TextButton(onClick = state::closeVault) { Text("All vaults") }
         }
         state.openedVault?.let { vault ->
             Text(
@@ -106,8 +122,9 @@ private fun VaultBar(state: OnyxDesktopState) {
     }
 }
 
+/** The one error surface: the vault screen's banner and the start screen's inline message. */
 @Composable
-private fun ErrorBanner(message: String) {
+internal fun ErrorBanner(message: String) {
     Surface(modifier = Modifier.fillMaxWidth(), color = MaterialTheme.colorScheme.errorContainer) {
         Text(
             text = message,

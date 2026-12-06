@@ -19,7 +19,15 @@ import java.awt.Dimension
 
 fun main() = application {
     val scope = rememberCoroutineScope()
-    val state = remember { OnyxDesktopState(scope, serveEngineSessions()) }
+    val state = remember {
+        OnyxDesktopState(
+            scope = scope,
+            engine = serveEngineSessions(),
+            // The recent list is a properties file in the user's application-data directory (see
+            // defaultRecentVaultsFile), so the next launch offers the same vaults again.
+            recent = PropertiesRecentVaultsStore(defaultRecentVaultsFile()),
+        )
+    }
     var confirmingClose by remember { mutableStateOf(false) }
 
     fun quit() {
@@ -44,7 +52,7 @@ fun main() = application {
         LaunchedEffect(Unit) {
             window.minimumSize = Dimension(960, 620)
         }
-        OnyxDesktopScreen(state)
+        OnyxDesktopScreen(state, window)
         if (confirmingClose) {
             AlertDialog(
                 onDismissRequest = { confirmingClose = false },

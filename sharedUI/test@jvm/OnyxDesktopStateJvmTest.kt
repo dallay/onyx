@@ -394,14 +394,239 @@ class OnyxDesktopStateJvmTest {
         assertEquals(listOf("list", "show", "backlinks"), transport.commands)
     }
 
+    @Test
+    fun `opening a vault makes it the most recent entry`() {
+        val opened = newVaultDir()
+        val other = newVaultDir()
+        val store = InMemoryRecentVaultsStore()
+        val state = state(freshTransport(), opened, store)
+
+        state.openVault()
+        awaitIdle(state)
+        state.openVaultAt(other)
+        awaitIdle(state)
+
+        assertEquals(listOf(other, opened), state.recentVaults.map { it.path })
+        assertEquals(listOf(other, opened), store.load())
+        // The list shows the folder name, which is what the row in bold is.
+        assertEquals(other.fileName.toString(), state.recentVaults.first().name)
+    }
+
+    @Test
+    fun `re-opening a recent vault moves it to the top without duplicating it`() {
+        val first = newVaultDir()
+        val second = newVaultDir()
+        val store = InMemoryRecentVaultsStore()
+        val state = state(freshTransport(), first, store)
+
+        state.openVaultAt(first)
+        awaitIdle(state)
+        state.openVaultAt(second)
+        awaitIdle(state)
+        state.openVaultAt(first)
+        awaitIdle(state)
+        // The same directory reached through a path that normalizes to it is the same vault.
+        state.openVaultAt(first.resolve("."))
+        awaitIdle(state)
+
+        assertEquals(listOf(first, second), state.recentVaults.map { it.path })
+        assertEquals(listOf(first, second), store.load())
+    }
+
+    @Test
+    fun `the recent list survives a restart`() {
+        val storeFile = newRecentFile()
+        val first = newVaultDir()
+        val second = newVaultDir()
+        val before = state(freshTransport(), first, PropertiesRecentVaultsStore(storeFile))
+
+        before.openVault()
+        awaitIdle(before)
+        before.openVaultAt(second)
+        awaitIdle(before)
+
+        // A second state over the same file is what the next launch does.
+        val after = state(freshTransport(), first, PropertiesRecentVaultsStore(storeFile))
+
+        assertEquals(listOf(second, first), after.recentVaults.map { it.path })
+        assertTrue(Files.isRegularFile(storeFile))
+    }
+
+    @Test
+    fun `removing a recent vault drops it from the list and the next launch`() {
+        val storeFile = newRecentFile()
+        val first = newVaultDir()
+        val second = newVaultDir()
+        val state = state(freshTransport(), first, PropertiesRecentVaultsStore(storeFile))
+
+        state.openVault()
+        awaitIdle(state)
+        state.openVaultAt(second)
+        awaitIdle(state)
+
+        state.removeRecent(second)
+
+        assertEquals(listOf(first), state.recentVaults.map { it.path })
+        awaitTrue("the removed vault left the file") {
+            PropertiesRecentVaultsStore(storeFile).load() == listOf(first)
+        }
+        val relaunched = state(freshTransport(), first, PropertiesRecentVaultsStore(storeFile))
+        assertEquals(listOf(first), relaunched.recentVaults.map { it.path })
+    }
+
+    @Test
+    fun `opening a recent vault that no longer exists reports the error and keeps the entry`() {
+        val gone = newVaultDir()
+        val transport = freshTransport()
+        val state = state(transport, newVaultDir(), InMemoryRecentVaultsStore(listOf(gone)))
+        deleteRecursively(gone)
+
+        state.openVaultAt(gone)
+        awaitIdle(state)
+
+        assertEquals("There is no vault directory at $gone.", state.error)
+        assertFalse(state.isOpen)
+        // The entry stays so the user can retry or remove it; nothing crashed and no engine ran.
+        assertEquals(listOf(gone), state.recentVaults.map { it.path })
+        assertEquals(emptyList(), transport.commands)
+    }
+
+    @Test
+    fun `creating a vault makes the folder and opens it even when it has no notes`() {
+        val parent = newVaultDir()
+        val state = state(freshTransport(), parent, InMemoryRecentVaultsStore())
+
+        state.createVault(parent, "Fresh vault")
+        awaitIdle(state)
+
+        val created = parent.resolve("Fresh vault")
+        assertTrue(Files.isDirectory(created))
+        assertTrue(state.isOpen)
+        assertEquals(created, state.openedVault)
+        assertEquals(emptyList(), state.notes)
+        // An empty vault is a valid vault, not a failure.
+        assertNull(state.error)
+        assertFalse(state.busy)
+        assertEquals(listOf(created), state.recentVaults.map { it.path })
+    }
+
+    @Test
+    fun `creating a vault refuses a name that is not a folder name`() {
+        val parent = newVaultDir()
+        val transport = freshTransport()
+        val state = state(transport, parent, InMemoryRecentVaultsStore())
+
+        state.createVault(parent, "   ")
+        awaitIdle(state)
+        assertEquals("Enter a name for the new vault.", state.error)
+
+        state.createVault(parent, "a/b")
+        awaitIdle(state)
+        assertEquals("\"a/b\" is not a usable vault name.", state.error)
+
+        assertFalse(state.isOpen)
+        assertEquals(emptyList(), state.recentVaults)
+        assertEquals(emptyList(), transport.commands)
+    }
+
+    @Test
+    fun `leaving the vault returns to the start screen and closes the session`() {
+        val transport = editingTransport()
+        val vault = newVaultDir()
+        val state = state(transport, vault, InMemoryRecentVaultsStore())
+
+        state.openVault()
+        awaitIdle(state)
+        state.select(ALPINE)
+        awaitIdle(state)
+
+        state.closeVault()
+
+        assertFalse(state.isOpen)
+        assertNull(state.openedVault)
+        assertEquals(emptyList(), state.notes)
+        assertNull(state.selected)
+        assertNull(state.note)
+        assertNull(state.error)
+        assertFalse(state.busy)
+        // The vault is still on the start screen's list, and the engine process was let go.
+        assertEquals(listOf(vault), state.recentVaults.map { it.path })
+        awaitTrue("the engine session was closed") { transport.closeCount == 1 }
+    }
+
+    @Test
+    fun `leaving the vault is refused while a draft is unsaved`() {
+        val transport = editingTransport()
+        val vault = newVaultDir()
+        val state = state(transport, vault, InMemoryRecentVaultsStore())
+
+        state.openVault()
+        awaitIdle(state)
+        state.select(ALPINE)
+        awaitIdle(state)
+        state.startEdit()
+        state.draft = "Half-written body.\n"
+
+        state.closeVault()
+
+        assertTrue(state.isOpen)
+        assertEquals("Save or cancel the body of Alpine before leaving this vault.", state.error)
+        assertTrue(state.editing)
+        assertEquals("Half-written body.\n", state.draft)
+        assertEquals(0, transport.closeCount)
+    }
+
+    @Test
+    fun `the recent list keeps the newest entries only`() {
+        val store = InMemoryRecentVaultsStore()
+        val vaults = (1..10).map { newVaultDir() }
+        val state = state(freshTransport(), vaults.first(), store)
+
+        vaults.forEach { vault ->
+            state.openVaultAt(vault)
+            awaitIdle(state)
+        }
+
+        val kept = vaults.takeLast(8).reversed()
+        assertEquals(kept, state.recentVaults.map { it.path })
+        assertEquals(kept, store.load())
+    }
+
+    @Test
+    fun `a vault the engine rejects leaves the start screen with the engine text`() {
+        val transport = freshTransport()
+        transport.rejected["list"] = "no notes root at that path"
+        val vault = newVaultDir()
+        val state = state(transport, vault, InMemoryRecentVaultsStore())
+
+        state.openVaultAt(vault)
+        awaitIdle(state)
+
+        assertEquals("The engine rejected list: no notes root at that path", state.error)
+        // Nothing opened, so the picker stays on screen and only a session that lived is recorded.
+        assertFalse(state.isOpen)
+        assertNull(state.openedVault)
+        assertEquals(emptyList(), state.notes)
+        assertEquals(emptyList(), state.recentVaults)
+        awaitTrue("the failed session was closed") { transport.closeCount == 1 }
+    }
+
+    private fun freshTransport(): ScriptedTransport = ScriptedTransport().also { transport ->
+        transport.results["list"] = notesPayload()
+    }
+
     private fun editingTransport(): ScriptedTransport = ScriptedTransport().also { transport ->
         transport.results["list"] = notesPayload(ALPINE, BOREAL)
         transport.results["show"] = shownPayload(source = FRONTMATTER + "\nBody text.\n")
         transport.results["backlinks"] = backlinksPayload()
     }
 
-    private fun state(transport: EngineTransport, vault: Path): OnyxDesktopState =
-        OnyxDesktopState(scope, EngineSessionFactory { OnyxClient(transport) }).also {
+    private fun state(
+        transport: EngineTransport,
+        vault: Path,
+        recent: RecentVaultsStore = InMemoryRecentVaultsStore(),
+    ): OnyxDesktopState =
+        OnyxDesktopState(scope, EngineSessionFactory { OnyxClient(transport) }, recent).also {
             it.vaultPath = vault.toString()
         }
 
@@ -413,8 +638,22 @@ class OnyxDesktopStateJvmTest {
         }
     }
 
+    /** Waits for an effect the state does off the UI thread, such as writing the recent list. */
+    private fun awaitTrue(what: String, condition: () -> Boolean) {
+        val deadline = System.nanoTime() + AWAIT_TIMEOUT_MS * 1_000_000
+        while (!condition()) {
+            if (System.nanoTime() > deadline) fail("$what did not happen within $AWAIT_TIMEOUT_MS ms")
+            Thread.sleep(2L)
+        }
+    }
+
     private fun newVaultDir(): Path =
         Files.createTempDirectory("onyx-desktop-state").also { scratch.add(it) }
+
+    /** A path for the recent-vaults file, inside a scratch directory this test deletes. */
+    private fun newRecentFile(): Path =
+        Files.createTempDirectory("onyx-recent-vaults").also { scratch.add(it) }
+            .resolve("recent-vaults.properties")
 
     private fun deleteRecursively(root: Path) {
         if (!Files.exists(root)) return

@@ -16,13 +16,135 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.io.IOException
 import java.nio.file.Files
 import java.nio.file.InvalidPathException
 import java.nio.file.Path
 import java.nio.file.Paths
+import java.util.Properties
 
 /** The environment variable that pre-fills the vault field when the window opens. */
 const val ONYX_VAULT: String = "ONYX_VAULT"
+
+/** The environment variable that points the recent-vaults file at another path. */
+const val ONYX_RECENT_VAULTS: String = "ONYX_RECENT_VAULTS"
+
+/** How many recent vaults the start screen keeps, newest first. */
+const val MAX_RECENT_VAULTS: Int = 8
+
+/**
+ * One entry of the start screen's recent list: a folder the app opened before.
+ *
+ * Only the path is remembered. [name] is the label the list shows in bold, so a vault is
+ * recognisable by the folder the user picked rather than by its full path.
+ */
+data class RecentVault(val path: Path) {
+    val name: String
+        get() = path.fileName?.toString()?.takeIf { it.isNotBlank() } ?: path.toString()
+}
+
+/** Remembers the recent vaults between launches. */
+interface RecentVaultsStore {
+    /** The vaults to show on the start screen, most recent first. */
+    fun load(): List<Path>
+
+    /** Replaces the remembered list with [vaults]. */
+    fun save(vaults: List<Path>)
+}
+
+/** Keeps the recent vaults for this session only: the default, and what a test scripts. */
+class InMemoryRecentVaultsStore(initial: List<Path> = emptyList()) : RecentVaultsStore {
+    private var vaults: List<Path> = initial.toList()
+
+    override fun load(): List<Path> = vaults
+
+    override fun save(vaults: List<Path>) {
+        this.vaults = vaults.toList()
+    }
+}
+
+/**
+ * Stores the recent vaults as a `java.util.Properties` file, one `vault.N` key per entry, most
+ * recent first.
+ *
+ * The file is plain text under the user's application-data directory (see
+ * [defaultRecentVaultsFile]), so the list survives a restart without adding a persistence
+ * dependency and anyone can inspect or clear it by hand. An unreadable, malformed or absent file is
+ * an empty list: a start screen with no history beats a window that will not open.
+ */
+class PropertiesRecentVaultsStore(private val file: Path) : RecentVaultsStore {
+    override fun load(): List<Path> = try {
+        if (!Files.isRegularFile(file)) {
+            emptyList()
+        } else {
+            val properties = Properties()
+            Files.newInputStream(file).use(properties::load)
+            // Keys are read in order rather than counted, so a gap a user left while editing the
+            // file skips one entry instead of hiding the rest.
+            val vaults = mutableListOf<Path>()
+            var index = 1
+            while (true) {
+                val value = properties.getProperty("$VAULT_KEY_PREFIX$index")?.trim()
+                if (value == null) break
+                if (value.isNotEmpty()) {
+                    try {
+                        vaults.add(Paths.get(value).toAbsolutePath().normalize())
+                    } catch (_: InvalidPathException) {
+                        // A hand-edited line that is no longer a path is skipped, not fatal.
+                    }
+                }
+                index += 1
+            }
+            vaults
+        }
+    } catch (_: IOException) {
+        emptyList()
+    } catch (_: SecurityException) {
+        emptyList()
+    }
+
+    override fun save(vaults: List<Path>) {
+        val properties = Properties()
+        vaults.forEachIndexed { index, vault ->
+            properties.setProperty("$VAULT_KEY_PREFIX${index + 1}", vault.toString())
+        }
+        file.parent?.let { Files.createDirectories(it) }
+        Files.newOutputStream(file).use { output ->
+            properties.store(output, "Onyx recent vaults, most recent first.")
+        }
+    }
+
+    private companion object {
+        const val VAULT_KEY_PREFIX = "vault."
+    }
+}
+
+/**
+ * The file the desktop app keeps its recent vaults in: `recent-vaults.properties` inside the
+ * per-user application-data directory of the platform.
+ *
+ * [ONYX_RECENT_VAULTS] points it at another file, which is how a launch keeps its history in a
+ * scratch directory instead of the user's home — the same override convention as [ONYX_VAULT] and
+ * the engine's own `ONYX_BIN`.
+ */
+fun defaultRecentVaultsFile(): Path {
+    val override = System.getenv(ONYX_RECENT_VAULTS).orEmpty().trim()
+    if (override.isNotEmpty()) return Paths.get(override).toAbsolutePath().normalize()
+
+    val home = Paths.get(System.getProperty("user.home").orEmpty())
+    val os = System.getProperty("os.name").orEmpty().lowercase()
+    val directory = when {
+        os.startsWith("windows") ->
+            Paths.get(System.getenv("APPDATA") ?: home.resolve("AppData/Roaming").toString())
+                .resolve("Onyx")
+
+        os.startsWith("mac") -> home.resolve("Library/Application Support/Onyx")
+
+        else -> Paths.get(System.getenv("XDG_DATA_HOME") ?: home.resolve(".local/share").toString())
+            .resolve("onyx")
+    }
+    return directory.resolve("recent-vaults.properties")
+}
 
 /**
  * Opens the engine session of one vault.
@@ -41,10 +163,17 @@ fun serveEngineSessions(): EngineSessionFactory = EngineSessionFactory { vault -
 }
 
 /**
- * Owns the engine session of the single desktop window.
+ * Owns the state of the single desktop window: the start screen while no vault is open, and the
+ * engine session of the vault that is.
  *
  * It holds one [OnyxClient] over the session opened by [EngineSessionFactory]. The client is created
- * by [openVault] and closed by [close]; nothing else creates or closes one.
+ * by [start] and closed by [close], [closeVault] or by the next open; nothing else creates or closes
+ * one.
+ *
+ * **Recent vaults.** A vault that opens successfully is remembered through [RecentVaultsStore],
+ * newest first and without duplicates, so the start screen can offer it on the next launch. Only a
+ * path that really opened is recorded; a path that has disappeared stays listed and reports itself
+ * in [error] when clicked, and [removeRecent] is how it goes away.
  *
  * **Threading.** Every engine call runs on [Dispatchers.IO] inside a coroutine of [scope], which is
  * the UI scope, so the window never blocks on a query. Calls are serialized on the client and the
@@ -54,17 +183,22 @@ fun serveEngineSessions(): EngineSessionFactory = EngineSessionFactory { vault -
  *
  * **Unsaved drafts.** Only [save] and [cancelEdit] ever drop [draft]. While [editing] is on, the
  * pane is pinned to the note being edited: [select] does nothing, [refresh] re-reads the file but
- * never touches the draft, and [openVault] refuses with a message instead of closing the session
- * under it. The window close handler asks before discarding, which is the one place the UI has to
- * confirm. This is the simplest rule that cannot lose text without saying so: navigation is simply
- * deferred until the user picks Save or Cancel.
+ * never touches the draft, and [openVault], [openVaultAt], [createVault] and [closeVault] refuse
+ * with a message instead of closing the session under it. The window close handler asks before
+ * discarding, which is the one place the UI has to confirm. This is the simplest rule that cannot
+ * lose text without saying so: navigation is simply deferred until the user picks Save or Cancel.
  */
 class OnyxDesktopState(
     private val scope: CoroutineScope,
     private val engine: EngineSessionFactory,
+    private val recent: RecentVaultsStore = InMemoryRecentVaultsStore(),
 ) {
     /** The vault path in the text field, seeded from [ONYX_VAULT]. */
     var vaultPath by mutableStateOf(System.getenv(ONYX_VAULT).orEmpty().trim())
+
+    /** The vaults the start screen lists, most recent first. */
+    var recentVaults by mutableStateOf<List<RecentVault>>(emptyList())
+        private set
 
     /** The vault the open client serves, or `null` while no vault is open. */
     var openedVault by mutableStateOf<Path?>(null)
@@ -124,6 +258,12 @@ class OnyxDesktopState(
     private var client: OnyxClient? = null
     private var generation = 0
 
+    init {
+        // The start screen is readable before any engine session exists, so the file is read once
+        // here rather than on every composition.
+        recentVaults = recent.load().map(::RecentVault)
+    }
+
     /**
      * Opens [vaultPath] as an engine session and lists its notes.
      *
@@ -131,11 +271,7 @@ class OnyxDesktopState(
      * binary, a rejected path or a dead engine ends here as [error] instead of an exception.
      */
     fun openVault() {
-        // Opening another vault drops the note being edited, and with it the draft.
-        if (editing) {
-            error = "Save or cancel the body of ${selected?.title ?: "the note"} before opening another vault."
-            return
-        }
+        if (refuseWhileEditing("opening another vault")) return
         val entered = vaultPath.trim()
         if (entered.isEmpty()) {
             error = "Enter the path of the vault to open."
@@ -151,7 +287,103 @@ class OnyxDesktopState(
             error = "There is no vault directory at $vault."
             return
         }
+        start(vault, create = false)
+    }
 
+    /**
+     * Opens [vault] as an engine session, for a folder picked in the start screen's chooser or one
+     * of [recentVaults].
+     *
+     * A folder that has since disappeared is reported in [error] and left in [recentVaults]: the
+     * start screen stays usable, and [removeRecent] is how the user drops it.
+     */
+    fun openVaultAt(vault: Path) {
+        if (refuseWhileEditing("opening another vault")) return
+        val normalized = vault.toAbsolutePath().normalize()
+        if (!Files.isDirectory(normalized)) {
+            error = "There is no vault directory at $normalized."
+            return
+        }
+        start(normalized, create = false)
+    }
+
+    /**
+     * Creates the folder [name] inside [parent] when it is not there yet and opens it as a vault.
+     *
+     * A brand-new vault with no notes is a valid vault: the engine lists nothing and that is an
+     * empty list, not a failure. Creating it runs off the UI thread with the rest of the session.
+     */
+    fun createVault(parent: Path, name: String) {
+        if (refuseWhileEditing("opening another vault")) return
+        val trimmed = name.trim()
+        if (trimmed.isEmpty()) {
+            error = "Enter a name for the new vault."
+            return
+        }
+        // A name is one folder, so it can never point at another directory or climb out of it.
+        if (trimmed == "." || trimmed == ".." || trimmed.contains('/') || trimmed.contains('\\')) {
+            error = "\"$trimmed\" is not a usable vault name."
+            return
+        }
+        val base = parent.toAbsolutePath().normalize()
+        if (!Files.isDirectory(base)) {
+            error = "There is no folder at $base to create the vault in."
+            return
+        }
+        start(base.resolve(trimmed), create = true)
+    }
+
+    /**
+     * Closes the open session and returns the window to the start screen.
+     *
+     * The engine process is let go off the UI thread, and the vault stays in [recentVaults] so the
+     * start screen can offer it again. An unsaved draft refuses the move, exactly like opening
+     * another vault does.
+     */
+    fun closeVault() {
+        if (refuseWhileEditing("leaving this vault")) return
+        generation += 1
+        val mine = generation
+        busy = false
+        val active = client
+        client = null
+        openedVault = null
+        notes = emptyList()
+        selected = null
+        note = null
+        backlinks = emptyList()
+        backlinksError = null
+        error = null
+        clearEdit()
+        scope.launch {
+            try {
+                withContext(Dispatchers.IO) { active?.close() }
+            } catch (failure: CancellationException) {
+                throw failure
+            } catch (failure: Exception) {
+                if (isCurrent(mine)) error = describe(failure)
+            }
+        }
+    }
+
+    /** Drops [vault] from [recentVaults]; a path that no longer exists is removed the same way. */
+    fun removeRecent(vault: Path) {
+        val target = vault.toAbsolutePath().normalize()
+        val remaining = recentVaults.filterNot { it.path == target }
+        if (remaining.size == recentVaults.size) return
+        recentVaults = remaining
+        val paths = remaining.map { it.path }
+        scope.launch { persistRecent(paths) }
+    }
+
+    /**
+     * Opens the already-validated [vault], creating its directory first when [create] asks for it.
+     *
+     * The process is started and the first `list` runs on [Dispatchers.IO], so the window stays
+     * usable while a cold engine parses the vault; the result is published only when [vault] is
+     * still the session the user wants.
+     */
+    private fun start(vault: Path, create: Boolean) {
         val previous = client
         client = null
         vaultPath = vault.toString()
@@ -161,6 +393,7 @@ class OnyxDesktopState(
             try {
                 val listed = withContext(Dispatchers.IO) {
                     previous?.close()
+                    if (create) Files.createDirectories(vault)
                     val opened = engine.open(vault)
                     created = opened
                     try {
@@ -183,6 +416,10 @@ class OnyxDesktopState(
                 backlinks = emptyList()
                 backlinksError = null
                 error = null
+                // The start screen offers what actually opened, so only a live vault is recorded.
+                recentVaults = (listOf(RecentVault(vault)) + recentVaults.filterNot { it.path == vault })
+                    .take(MAX_RECENT_VAULTS)
+                persistRecent(recentVaults.map { it.path })
             } catch (failure: CancellationException) {
                 throw failure
             } catch (failure: Exception) {
@@ -191,6 +428,33 @@ class OnyxDesktopState(
                 end(mine)
             }
         }
+    }
+
+    /**
+     * Writes [paths] to the recent-vaults file off the UI thread.
+     *
+     * A failure is swallowed on purpose: a read-only application-data directory must not stop a
+     * vault from opening, and the list still works for this session.
+     */
+    private suspend fun persistRecent(paths: List<Path>) {
+        try {
+            withContext(Dispatchers.IO) { recent.save(paths) }
+        } catch (failure: CancellationException) {
+            throw failure
+        } catch (_: Exception) {
+            // See the KDoc: the recents are a convenience, not part of the vault.
+        }
+    }
+
+    /**
+     * Reports that the open draft blocks [action] and returns whether the action was refused.
+     */
+    private fun refuseWhileEditing(action: String): Boolean {
+        if (!editing) return false
+        // Opening another vault or leaving this one would drop the note being edited, and with it
+        // the draft.
+        error = "Save or cancel the body of ${selected?.title ?: "the note"} before $action."
+        return true
     }
 
     /**
@@ -367,7 +631,7 @@ class OnyxDesktopState(
         }
     }
 
-    /** Leaves edit mode and forgets the draft; only a save or a cancel reaches here. */
+    /** Leaves edit mode and forgets the draft; a save, a cancel or leaving the vault reaches here. */
     private fun clearEdit() {
         editing = false
         editedPath = null
