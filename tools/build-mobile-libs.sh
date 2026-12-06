@@ -20,7 +20,7 @@ TOOLCHAIN="$NDK/toolchains/llvm/prebuilt/darwin-x86_64/bin"
 echo "== Android (aarch64-linux-android) =="
 CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$TOOLCHAIN/aarch64-linux-android21-clang" \
 CARGO_TARGET_AARCH64_LINUX_ANDROID_AR="$TOOLCHAIN/llvm-ar" \
-  cargo build --release --locked --manifest-path "$ENGINE/Cargo.toml" --target aarch64-linux-android
+  cargo build --release --locked --manifest-path "$ENGINE/Cargo.toml" --no-default-features --target aarch64-linux-android
 
 mkdir -p "$ROOT/androidApp/jniLibs/arm64-v8a"
 cp "$ENGINE/target/aarch64-linux-android/release/libonyx_cli.so" "$ROOT/androidApp/jniLibs/arm64-v8a/"
@@ -33,8 +33,8 @@ fi
 echo "ok: 3 JNI symbols present in androidApp/jniLibs/arm64-v8a/libonyx_cli.so"
 
 echo "== iOS (device + simulator) =="
-cargo build --release --locked --manifest-path "$ENGINE/Cargo.toml" --target aarch64-apple-ios
-cargo build --release --locked --manifest-path "$ENGINE/Cargo.toml" --target aarch64-apple-ios-sim
+cargo build --release --locked --manifest-path "$ENGINE/Cargo.toml" --no-default-features --target aarch64-apple-ios
+cargo build --release --locked --manifest-path "$ENGINE/Cargo.toml" --no-default-features --target aarch64-apple-ios-sim
 
 for target in aarch64-apple-ios aarch64-apple-ios-sim; do
   lib="$ENGINE/target/$target/release/libonyx_cli.a"
