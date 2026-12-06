@@ -69,28 +69,206 @@ enum BundledVault {
     }
 }
 
-// MARK: - The probe the screen shows
+// MARK: - What one query answered
 
-/// Runs one in-process session and returns the text the screen shows.
+/// One query's answer: the value, or the engine's own message explaining why there is none.
 ///
-/// The queries themselves run in Kotlin, over the shared `OnyxClient`: the only Swift part of
-/// the client stack is `OnyxEngineTransport`, which carries the C session. That split is what
-/// keeps an `ok: false` answer a line of text here instead of an exception crossing into Swift,
-/// where it could only terminate the app.
-enum EngineProbe {
-    /// Installs the vault, opens a transport over it, and answers the four queries the screen
-    /// shows. Never throws: a failure is the returned text.
-    static func run() -> String {
-        do {
-            let documents = try FileManager.default.url(
-                for: .documentDirectory, in: .userDomainMask, appropriateFor: nil, create: true)
-            let vault = try BundledVault.install(into: documents)
-            let transport = OnyxEngineTransport(workspace: documents.path, notesRoot: "vault")
-            return ViewControllerKt.engineReport(transport: transport, vault: vault.path)
-        } catch let error as OnyxEngineError {
-            return "engine error: \(error.message)"
-        } catch {
-            return "unexpected failure: \(error.localizedDescription)"
+/// The engine reports a rejected query as `ok: false` with an `error` line, and Kotlin's client
+/// turns that into an exception. `VaultSession` catches it in Kotlin — Swift cannot — and hands it
+/// back as `.failure`, so a failed query is text on the screen instead of a dead process.
+enum EngineAnswer<Value> {
+    case value(Value)
+    case failure(String)
+}
+
+extension EngineAnswer: Sendable where Value: Sendable {}
+
+// MARK: - The vault as Swift values
+
+/// One note of the vault as the list shows it.
+struct NoteSummary: Identifiable, Hashable, Sendable {
+    let title: String
+    let kind: String
+    /// Path relative to the vault, with `/` as the separator.
+    let path: String
+    let tags: [String]
+
+    var id: String { path }
+
+    init(title: String, kind: String, path: String, tags: [String]) {
+        self.title = title
+        self.kind = kind
+        self.path = path
+        self.tags = tags
+    }
+
+    init(_ reference: NoteRef) {
+        self.init(
+            title: reference.title,
+            kind: reference.kind,
+            path: reference.path,
+            tags: reference.tags)
+    }
+}
+
+/// One note as the detail screen draws it.
+struct NoteDocument: Identifiable, Equatable, Sendable {
+    let title: String
+    let kind: String
+    let path: String
+    let tags: [String]
+    /// The `[[...]]` destinations the engine found in the body, in document order.
+    let links: [String]
+    /// The body without its frontmatter, exactly as `noteBody` returns it; the editor is seeded
+    /// from this, so the frontmatter can never reach the editor.
+    let body: String
+    /// The blocks `parseMarkdown` produced from that body.
+    let blocks: [NoteBlock]
+
+    var id: String { path }
+
+    /// Whether the note has anything to draw besides its frontmatter.
+    var hasBody: Bool { !body.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+}
+
+extension NoteSummary {
+    init(_ document: NoteDocument) {
+        self.init(
+            title: document.title, kind: document.kind, path: document.path, tags: document.tags)
+    }
+}
+
+/// One note whose relationships point at the open note.
+struct BacklinkSummary: Identifiable, Hashable, Sendable {
+    let source: NoteSummary
+    let predicate: String
+
+    var id: String { "\(source.path)|\(predicate)" }
+}
+
+// MARK: - The engine
+
+/// The engine behind the screen: one session, and the serial queue every query runs on.
+///
+/// Nothing here blocks the caller. Each method awaits an answer that `queue` produces, so the view
+/// layer never waits on the engine: the session is opened, used and closed on that queue, and the
+/// calls themselves come from Kotlin's client, which serializes them a second time.
+final class VaultEngine: @unchecked Sendable {
+    private let queue = DispatchQueue(label: "com.dallay.onyx.engine")
+    private let core = EngineCore()
+
+    /// Replaces the open session with one over `workspace`, indexing `notesRoot` inside it.
+    func open(workspace: String, notesRoot: String) async {
+        await perform { core in core.open(workspace: workspace, notesRoot: notesRoot) }
+    }
+
+    /// The notes of the open vault, or the engine's message.
+    func notes() async -> EngineAnswer<[NoteSummary]> {
+        await perform { $0.notes() }
+    }
+
+    /// The note `target` names, or the engine's message.
+    func show(_ target: String) async -> EngineAnswer<NoteDocument> {
+        await perform { $0.show(target) }
+    }
+
+    /// The notes whose relationships point at `target`, or the engine's message.
+    func backlinks(_ target: String) async -> EngineAnswer<[BacklinkSummary]> {
+        await perform { $0.backlinks(target) }
+    }
+
+    /// Replaces the body of `target` and answers the note as it now reads, or the engine's message.
+    func saveBody(_ target: String, body: String) async -> EngineAnswer<NoteDocument> {
+        await perform { $0.saveBody(target, body: body) }
+    }
+
+    /// Closes the open session. The next `open` starts a fresh one.
+    func close() async {
+        await perform { $0.close() }
+    }
+
+    /// Runs `work` on the engine queue and resumes with its answer. Every engine call takes this
+    /// path, which is what keeps it off the main thread.
+    private func perform<Value: Sendable>(
+        _ work: @escaping @Sendable (EngineCore) -> Value
+    ) async -> Value {
+        let core = self.core
+        return await withCheckedContinuation { continuation in
+            queue.async { continuation.resume(returning: work(core)) }
         }
+    }
+}
+
+/// The queue-owned part of [`VaultEngine`]: the Kotlin session and the mapping to Swift values.
+///
+/// It is never touched from another thread, which is why it is unchecked-Sendable rather than
+/// isolated: the serial queue *is* its isolation.
+private final class EngineCore: @unchecked Sendable {
+    /// The open session, or `nil` before the first `open`.
+    private var session: VaultSession?
+
+    /// Replaces the session, closing the previous one first so at most one engine session exists.
+    func open(workspace: String, notesRoot: String) {
+        session?.close()
+        session = nil
+        // The transport is created here, on the queue, so it is only ever used from one thread.
+        let transport = OnyxEngineTransport(workspace: workspace, notesRoot: notesRoot)
+        session = VaultSession(transport: transport)
+    }
+
+    func notes() -> EngineAnswer<[NoteSummary]> {
+        guard let session else { return .failure("No vault is open yet.") }
+        let answer = session.notes()
+        if let message = answer.error { return .failure(message) }
+        return .value(answer.notes.map(NoteSummary.init))
+    }
+
+    func show(_ target: String) -> EngineAnswer<NoteDocument> {
+        guard let session else { return .failure("No vault is open yet.") }
+        let answer = session.show(target: target)
+        if let message = answer.error { return .failure(message) }
+        guard let shown = answer.note else {
+            return .failure("The engine showed no note for \(target).")
+        }
+        return .value(NoteDocument(shown))
+    }
+
+    func backlinks(_ target: String) -> EngineAnswer<[BacklinkSummary]> {
+        guard let session else { return .failure("No vault is open yet.") }
+        let answer = session.backlinks(target: target)
+        if let message = answer.error { return .failure(message) }
+        return .value(
+            answer.backlinks.map { BacklinkSummary(source: NoteSummary($0.source), predicate: $0.predicate) })
+    }
+
+    func saveBody(_ target: String, body: String) -> EngineAnswer<NoteDocument> {
+        guard let session else { return .failure("No vault is open yet.") }
+        let answer = session.save(target: target, body: body)
+        if let message = answer.error { return .failure(message) }
+        guard let saved = answer.note else {
+            return .failure("The engine answered the save of \(target) without the note.")
+        }
+        return .value(NoteDocument(saved))
+    }
+
+    func close() {
+        session?.close()
+        session = nil
+    }
+}
+
+extension NoteDocument {
+    /// The screen model of `show`'s answer: the fields, the body without its frontmatter, and the
+    /// document Kotlin's parser built from that body.
+    init(_ shown: ShowResult) {
+        title = shown.title
+        kind = shown.kind
+        path = shown.path
+        tags = shown.tags
+        links = shown.links
+        body = NoteTextKt.noteBody(source: shown.source)
+        blocks = NoteBlock.blocks(
+            from: MarkdownKt.parseMarkdown(
+                source: body.trimmingCharacters(in: .whitespacesAndNewlines)))
     }
 }

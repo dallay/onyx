@@ -2,10 +2,3 @@ product: ios/app
 
 dependencies:
   - //shared
-  - $compose.runtime
-  - $compose.foundation
-  - $compose.material3
-  - $compose.ui
-
-settings:
-  compose: enabled
