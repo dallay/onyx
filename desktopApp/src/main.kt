@@ -17,6 +17,16 @@ import androidx.compose.ui.window.application
 import androidx.compose.ui.window.rememberWindowState
 import java.awt.Dimension
 
+/**
+ * The appearance the window opens in.
+ *
+ * One choice, made here for the whole application: both screens and their dialogs read the palette
+ * from the theme this puts in place, so no component decides for itself and light mode cannot half
+ * apply. Dark is the app's own look; [OnyxThemeMode.System] is the default so a desktop set to
+ * light gets a window that matches it.
+ */
+private val THEME_MODE = OnyxThemeMode.System
+
 fun main() = application {
     val scope = rememberCoroutineScope()
     val state = remember {
@@ -46,35 +56,53 @@ fun main() = application {
             // Only Save and Cancel drop a draft, so closing asks before it does.
             if (state.hasUnsavedDraft) confirmingClose = true else quit()
         },
-        state = rememberWindowState(size = DpSize(1380.dp, 880.dp)),
+        state = rememberWindowState(size = DpSize(1180.dp, 760.dp)),
         title = "Onyx",
     ) {
         LaunchedEffect(Unit) {
             window.minimumSize = Dimension(960, 620)
+            // Before the first frame is shown, so macOS reads the properties when it builds the
+            // frame rather than repainting a title bar that is already on screen.
+            applyWindowChrome(window)
+            // A launcher that opens behind the window you started it from has already failed at the
+            // one thing it was opened for, so it asks to be frontmost once, at launch.
+            window.toFront()
+            window.requestFocus()
         }
-        OnyxDesktopScreen(state, window)
-        if (confirmingClose) {
-            AlertDialog(
-                onDismissRequest = { confirmingClose = false },
-                title = { Text("Discard the unsaved body?") },
-                text = {
-                    Text(
-                        "The body of ${state.selected?.title ?: "this note"} has not been saved yet. " +
-                            "Closing the window loses it.",
-                    )
-                },
-                confirmButton = {
-                    TextButton(
-                        onClick = {
-                            confirmingClose = false
-                            quit()
-                        },
-                    ) { Text("Discard and close") }
-                },
-                dismissButton = {
-                    TextButton(onClick = { confirmingClose = false }) { Text("Keep editing") }
-                },
-            )
+        OnyxTheme(THEME_MODE) {
+            OnyxDesktopScreen(state, window)
+            if (confirmingClose) {
+                val colors = Onyx.colors
+                AlertDialog(
+                    onDismissRequest = { confirmingClose = false },
+                    containerColor = colors.surface,
+                    titleContentColor = colors.textPrimary,
+                    textContentColor = colors.textSecondary,
+                    title = { Text("Discard the unsaved body?", style = Onyx.type.title) },
+                    text = {
+                        Text(
+                            text = "The body of ${state.selected?.title ?: "this note"} has not been " +
+                                "saved yet. Closing the window loses it.",
+                            style = Onyx.type.caption,
+                        )
+                    },
+                    confirmButton = {
+                        TextButton(
+                            onClick = {
+                                confirmingClose = false
+                                quit()
+                            },
+                        ) {
+                            Text("Discard and close", style = Onyx.type.button, color = colors.dangerText)
+                        }
+                    },
+                    dismissButton = {
+                        TextButton(onClick = { confirmingClose = false }) {
+                            Text("Keep editing", style = Onyx.type.button, color = colors.textSecondary)
+                        }
+                    },
+                )
+            }
         }
     }
 }

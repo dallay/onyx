@@ -22,6 +22,7 @@ import kotlinx.serialization.json.putJsonArray
 import java.io.File
 import java.nio.file.Files
 import java.nio.file.Path
+import java.nio.file.attribute.PosixFilePermission
 import kotlin.test.AfterTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -611,8 +612,182 @@ class OnyxDesktopStateJvmTest {
         awaitTrue("the failed session was closed") { transport.closeCount == 1 }
     }
 
+    @Test
+    fun `renaming a recent vault changes its label only and survives the next launch`() {
+        val storeFile = newRecentFile()
+        val vault = newVaultDir()
+        val marker = Files.createFile(vault.resolve("note.md"))
+        val state = state(freshTransport(), vault, PropertiesRecentVaultsStore(storeFile))
+
+        state.openVault()
+        awaitIdle(state)
+        state.renameRecent(vault, "  Deep Work  ")
+        awaitIdle(state)
+
+        val entry = state.recentVaults.single()
+        assertEquals("Deep Work", entry.name)
+        assertEquals(vault, entry.path)
+        assertTrue(entry.hasCustomName)
+        // The folder is untouched: only the label the sidebar shows changed.
+        assertTrue(Files.exists(marker))
+        assertEquals("note.md", marker.fileName.toString())
+
+        // The write is off the UI thread, so the next launch is read once it has landed.
+        awaitTrue("the display name reached the file") {
+            PropertiesRecentVaultsStore(storeFile).loadEntries().singleOrNull()?.displayName == "Deep Work"
+        }
+        val relaunched = state(freshTransport(), vault, PropertiesRecentVaultsStore(storeFile))
+        assertEquals("Deep Work", relaunched.recentVaults.single().name)
+        assertEquals(vault, relaunched.recentVaults.single().path)
+    }
+
+    @Test
+    fun `a blank display name falls back to the folder name and drops the override`() {
+        val store = InMemoryRecentVaultsStore()
+        val vault = newVaultDir()
+        val state = state(freshTransport(), vault, store)
+
+        state.openVault()
+        awaitIdle(state)
+        state.renameRecent(vault, "Renamed")
+        assertEquals("Renamed", state.recentVaults.single().name)
+
+        state.renameRecent(vault, "   ")
+        assertEquals(vault.fileName.toString(), state.recentVaults.single().name)
+        assertFalse(state.recentVaults.single().hasCustomName)
+        assertNull(store.loadEntries().single().displayName)
+    }
+
+    @Test
+    fun `a renamed vault keeps its label when it is opened again`() {
+        val store = InMemoryRecentVaultsStore()
+        val first = newVaultDir()
+        val second = newVaultDir()
+        val state = state(freshTransport(), first, store)
+
+        state.openVaultAt(first)
+        awaitIdle(state)
+        state.renameRecent(first, "Client Archive")
+        state.openVaultAt(second)
+        awaitIdle(state)
+        state.openVaultAt(first)
+        awaitIdle(state)
+
+        assertEquals(listOf("Client Archive", second.fileName.toString()), state.recentVaults.map { it.name })
+        assertEquals(first, state.recentVaults.first().path)
+    }
+
+    @Test
+    fun `a recent vault whose folder is gone is marked unavailable`() {
+        val gone = newVaultDir()
+        val kept = newVaultDir()
+        val state = state(
+            freshTransport(),
+            kept,
+            InMemoryRecentVaultsStore(listOf(gone, kept)),
+        )
+        deleteRecursively(gone)
+
+        state.refreshRecentAvailability()
+        awaitTrue("the missing vault was reported") {
+            state.recentAvailability[gone] == RecentVaultAvailability.Missing
+        }
+        assertEquals(RecentVaultAvailability.Available, state.recentAvailability[kept])
+    }
+
+    @Test
+    fun `a recent vault this user cannot read is marked unavailable`() {
+        val locked = newVaultDir()
+        val state = state(freshTransport(), locked, InMemoryRecentVaultsStore(listOf(locked)))
+        try {
+            denyReading(locked)
+            state.refreshRecentAvailability()
+            awaitTrue("the unreadable vault was reported") {
+                state.recentAvailability[locked] == RecentVaultAvailability.Unreadable
+            }
+        } finally {
+            allowReading(locked)
+        }
+    }
+
+    @Test
+    fun `opening a folder without read permission says so and starts no engine`() {
+        val locked = newVaultDir()
+        val transport = freshTransport()
+        val state = state(transport, locked, InMemoryRecentVaultsStore(listOf(locked)))
+        try {
+            denyReading(locked)
+            state.openVaultAt(locked)
+            awaitIdle(state)
+
+            assertEquals(
+                "Onyx cannot read $locked. Check the folder's permissions and try again.",
+                state.error,
+            )
+            assertFalse(state.isOpen)
+            assertEquals(emptyList(), transport.commands)
+        } finally {
+            allowReading(locked)
+        }
+    }
+
+    @Test
+    fun `opening a path that is a file says so instead of calling it missing`() {
+        val vault = newVaultDir()
+        val file = Files.createFile(vault.resolve("notes.md"))
+        val transport = freshTransport()
+        val state = state(transport, vault, InMemoryRecentVaultsStore())
+
+        state.openVaultAt(file)
+        awaitIdle(state)
+
+        assertEquals(
+            "$file is a file, not a folder. Choose a folder that holds Markdown notes.",
+            state.error,
+        )
+        assertFalse(state.isOpen)
+        assertEquals(emptyList(), transport.commands)
+    }
+
+    @Test
+    fun `revealing a vault that is gone targets its nearest existing folder`() {
+        val vault = newVaultDir()
+        val nested = vault.resolve("a/b")
+        Files.createDirectories(nested)
+        val state = state(freshTransport(), vault, InMemoryRecentVaultsStore())
+
+        assertEquals(nested, state.revealTarget(nested))
+
+        deleteRecursively(vault.resolve("a"))
+        val revealed = state.revealTarget(nested)
+
+        assertEquals(vault, revealed)
+        assertTrue(Files.isDirectory(revealed))
+    }
+
     private fun freshTransport(): ScriptedTransport = ScriptedTransport().also { transport ->
         transport.results["list"] = notesPayload()
+    }
+
+    /** Takes the read bit off [directory], which is what makes it unreadable to its own owner. */
+    private fun denyReading(directory: Path) {
+        Files.setPosixFilePermissions(
+            directory,
+            setOf(PosixFilePermission.OWNER_EXECUTE, PosixFilePermission.OWNER_WRITE),
+        )
+        assertFalse(Files.isReadable(directory))
+    }
+
+    /** Puts the read bit back so the scratch directory can be deleted. */
+    private fun allowReading(directory: Path) {
+        Files.setPosixFilePermissions(
+            directory,
+            setOf(
+                PosixFilePermission.OWNER_READ,
+                PosixFilePermission.OWNER_WRITE,
+                PosixFilePermission.OWNER_EXECUTE,
+            ),
+        )
     }
 
     private fun editingTransport(): ScriptedTransport = ScriptedTransport().also { transport ->

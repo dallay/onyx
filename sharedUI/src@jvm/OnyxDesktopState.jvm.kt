@@ -35,12 +35,38 @@ const val MAX_RECENT_VAULTS: Int = 8
 /**
  * One entry of the start screen's recent list: a folder the app opened before.
  *
- * Only the path is remembered. [name] is the label the list shows in bold, so a vault is
- * recognisable by the folder the user picked rather than by its full path.
+ * [path] is the vault itself and is never rewritten; [displayName] is the optional label the user
+ * gave it and is the only part a rename touches. Without one, [name] is the folder's own name, so a
+ * vault is recognisable by the folder the user picked rather than by its full path.
  */
-data class RecentVault(val path: Path) {
-    val name: String
+data class RecentVault(val path: Path, val displayName: String? = null) {
+    /** The last segment of [path]: what the vault is called on disk. */
+    val folderName: String
         get() = path.fileName?.toString()?.takeIf { it.isNotBlank() } ?: path.toString()
+
+    /** The label a row shows: the display name if the user set one, else [folderName]. */
+    val name: String
+        get() = displayName?.trim()?.takeIf { it.isNotEmpty() } ?: folderName
+
+    /** Whether [name] is a name the user chose rather than the folder's own. */
+    val hasCustomName: Boolean get() = displayName?.isNotBlank() == true
+}
+
+/**
+ * What the sidebar can say about a remembered vault without touching it.
+ *
+ * [Available] is the only state a vault can be opened from; the other two are drawn differently so
+ * a folder that moved or lost its permissions does not look like one that would open.
+ */
+enum class RecentVaultAvailability {
+    /** The folder is there and can be listed. */
+    Available,
+
+    /** The folder is gone, or is no longer a folder. */
+    Missing,
+
+    /** The folder is there but this user may not read it. */
+    Unreadable,
 }
 
 /** Remembers the recent vaults between launches. */
@@ -50,30 +76,57 @@ interface RecentVaultsStore {
 
     /** Replaces the remembered list with [vaults]. */
     fun save(vaults: List<Path>)
+
+    /**
+     * The entries as stored, display names included.
+     *
+     * A store that only knows paths answers with the paths alone, so the display name stays an
+     * addition a store can ignore rather than a requirement every implementation must carry.
+     */
+    fun loadEntries(): List<RecentVault> = load().map(::RecentVault)
+
+    /** Replaces the remembered entries, display names included. */
+    fun saveEntries(vaults: List<RecentVault>) = save(vaults.map { it.path })
 }
 
 /** Keeps the recent vaults for this session only: the default, and what a test scripts. */
 class InMemoryRecentVaultsStore(initial: List<Path> = emptyList()) : RecentVaultsStore {
-    private var vaults: List<Path> = initial.toList()
+    private var entries: List<RecentVault> = initial.map(::RecentVault)
 
-    override fun load(): List<Path> = vaults
+    override fun load(): List<Path> = entries.map { it.path }
 
+    /**
+     * Replaces the paths while keeping the display name of every vault that stays.
+     *
+     * Dropping the names here would make a rename vanish on the next open for no reason the caller
+     * asked for, so the list is matched by path rather than rebuilt.
+     */
     override fun save(vaults: List<Path>) {
-        this.vaults = vaults.toList()
+        val known = entries.associateBy { it.path }
+        entries = vaults.map { path -> known[path] ?: RecentVault(path) }
+    }
+
+    override fun loadEntries(): List<RecentVault> = entries
+
+    override fun saveEntries(vaults: List<RecentVault>) {
+        entries = vaults.toList()
     }
 }
 
 /**
- * Stores the recent vaults as a `java.util.Properties` file, one `vault.N` key per entry, most
- * recent first.
+ * Stores the recent vaults as a `java.util.Properties` file, one `vault.N` path per entry with an
+ * optional `name.N` display name beside it, most recent first.
  *
  * The file is plain text under the user's application-data directory (see
  * [defaultRecentVaultsFile]), so the list survives a restart without adding a persistence
  * dependency and anyone can inspect or clear it by hand. An unreadable, malformed or absent file is
- * an empty list: a start screen with no history beats a window that will not open.
+ * an empty list: a start screen with no history beats a window that will not open. A file written
+ * before display names existed still loads, with the folder names.
  */
 class PropertiesRecentVaultsStore(private val file: Path) : RecentVaultsStore {
-    override fun load(): List<Path> = try {
+    override fun load(): List<Path> = loadEntries().map { it.path }
+
+    override fun loadEntries(): List<RecentVault> = try {
         if (!Files.isRegularFile(file)) {
             emptyList()
         } else {
@@ -81,14 +134,21 @@ class PropertiesRecentVaultsStore(private val file: Path) : RecentVaultsStore {
             Files.newInputStream(file).use(properties::load)
             // Keys are read in order rather than counted, so a gap a user left while editing the
             // file skips one entry instead of hiding the rest.
-            val vaults = mutableListOf<Path>()
+            val vaults = mutableListOf<RecentVault>()
             var index = 1
             while (true) {
                 val value = properties.getProperty("$VAULT_KEY_PREFIX$index")?.trim()
                 if (value == null) break
                 if (value.isNotEmpty()) {
                     try {
-                        vaults.add(Paths.get(value).toAbsolutePath().normalize())
+                        vaults.add(
+                            RecentVault(
+                                path = Paths.get(value).toAbsolutePath().normalize(),
+                                displayName = properties.getProperty("$NAME_KEY_PREFIX$index")
+                                    ?.trim()
+                                    ?.takeIf { it.isNotEmpty() },
+                            ),
+                        )
                     } catch (_: InvalidPathException) {
                         // A hand-edited line that is no longer a path is skipped, not fatal.
                     }
@@ -104,9 +164,19 @@ class PropertiesRecentVaultsStore(private val file: Path) : RecentVaultsStore {
     }
 
     override fun save(vaults: List<Path>) {
+        val known = loadEntries().associateBy { it.path }
+        saveEntries(vaults.map { path -> known[path] ?: RecentVault(path) })
+    }
+
+    override fun saveEntries(vaults: List<RecentVault>) {
         val properties = Properties()
         vaults.forEachIndexed { index, vault ->
-            properties.setProperty("$VAULT_KEY_PREFIX${index + 1}", vault.toString())
+            properties.setProperty("$VAULT_KEY_PREFIX${index + 1}", vault.path.toString())
+            // Only a name the user chose is written, so the folder rename on disk keeps showing
+            // through until the user overrides it.
+            vault.displayName?.takeIf { it.isNotBlank() }?.let { name ->
+                properties.setProperty("$NAME_KEY_PREFIX${index + 1}", name.trim())
+            }
         }
         file.parent?.let { Files.createDirectories(it) }
         Files.newOutputStream(file).use { output ->
@@ -116,6 +186,7 @@ class PropertiesRecentVaultsStore(private val file: Path) : RecentVaultsStore {
 
     private companion object {
         const val VAULT_KEY_PREFIX = "vault."
+        const val NAME_KEY_PREFIX = "name."
     }
 }
 
@@ -172,8 +243,9 @@ fun serveEngineSessions(): EngineSessionFactory = EngineSessionFactory { vault -
  *
  * **Recent vaults.** A vault that opens successfully is remembered through [RecentVaultsStore],
  * newest first and without duplicates, so the start screen can offer it on the next launch. Only a
- * path that really opened is recorded; a path that has disappeared stays listed and reports itself
- * in [error] when clicked, and [removeRecent] is how it goes away.
+ * path that really opened is recorded; a path that has disappeared stays listed, reports itself in
+ * [error] when clicked and is marked in [recentAvailability], and [removeRecent] is how it goes
+ * away. [renameRecent] changes the label the sidebar shows and nothing on disk.
  *
  * **Threading.** Every engine call runs on [Dispatchers.IO] inside a coroutine of [scope], which is
  * the UI scope, so the window never blocks on a query. Calls are serialized on the client and the
@@ -198,6 +270,16 @@ class OnyxDesktopState(
 
     /** The vaults the start screen lists, most recent first. */
     var recentVaults by mutableStateOf<List<RecentVault>>(emptyList())
+        private set
+
+    /**
+     * What the sidebar can say about each remembered vault, keyed by its path.
+     *
+     * A path is absent until it has been checked, and the check runs off the UI thread, so a slow
+     * or unreachable volume cannot delay the window. A vault that is not here is still listed: the
+     * sidebar shows it as unavailable, and removing it is the user's decision.
+     */
+    var recentAvailability by mutableStateOf<Map<Path, RecentVaultAvailability>>(emptyMap())
         private set
 
     /** The vault the open client serves, or `null` while no vault is open. */
@@ -258,10 +340,14 @@ class OnyxDesktopState(
     private var client: OnyxClient? = null
     private var generation = 0
 
+    /** Bumped whenever [recentVaults] changes, so a check of an older list is not published. */
+    private var recentsGeneration = 0
+
     init {
         // The start screen is readable before any engine session exists, so the file is read once
         // here rather than on every composition.
-        recentVaults = recent.load().map(::RecentVault)
+        recentVaults = recent.loadEntries()
+        refreshRecentAvailability()
     }
 
     /**
@@ -283,8 +369,9 @@ class OnyxDesktopState(
             error = "\"$entered\" is not a usable vault path: ${failure.message}"
             return
         }
-        if (!Files.isDirectory(vault)) {
-            error = "There is no vault directory at $vault."
+        val problem = vaultProblem(vault)
+        if (problem != null) {
+            error = problem
             return
         }
         start(vault, create = false)
@@ -294,14 +381,18 @@ class OnyxDesktopState(
      * Opens [vault] as an engine session, for a folder picked in the start screen's chooser or one
      * of [recentVaults].
      *
-     * A folder that has since disappeared is reported in [error] and left in [recentVaults]: the
-     * start screen stays usable, and [removeRecent] is how the user drops it.
+     * The folder is checked before the engine is touched, and each way it can be wrong — gone, a
+     * file, unreadable — has its own sentence in [error]. The start screen stays usable either way,
+     * and the entry stays in [recentVaults]: [removeRecent] is how the user drops it.
      */
     fun openVaultAt(vault: Path) {
         if (refuseWhileEditing("opening another vault")) return
         val normalized = vault.toAbsolutePath().normalize()
-        if (!Files.isDirectory(normalized)) {
-            error = "There is no vault directory at $normalized."
+        val problem = vaultProblem(normalized)
+        if (problem != null) {
+            error = problem
+            // The row the user just tried is the one whose state changed on disk.
+            refreshRecentAvailability()
             return
         }
         start(normalized, create = false)
@@ -371,9 +462,58 @@ class OnyxDesktopState(
         val target = vault.toAbsolutePath().normalize()
         val remaining = recentVaults.filterNot { it.path == target }
         if (remaining.size == recentVaults.size) return
-        recentVaults = remaining
-        val paths = remaining.map { it.path }
-        scope.launch { persistRecent(paths) }
+        setRecents(remaining)
+    }
+
+    /**
+     * Renames the label [vault] shows in the sidebar, leaving the folder and its notes untouched.
+     *
+     * Only the display name changes; the path a vault is opened from is never rewritten. A blank
+     * name clears the override, so the row falls back to the folder's own name — which is how a
+     * rename is undone.
+     */
+    fun renameRecent(vault: Path, displayName: String) {
+        val target = vault.toAbsolutePath().normalize()
+        val index = recentVaults.indexOfFirst { it.path == target }
+        if (index < 0) return
+        val renamed = recentVaults.toMutableList()
+        renamed[index] = recentVaults[index].copy(displayName = displayName.trim().ifEmpty { null })
+        if (renamed == recentVaults) return
+        setRecents(renamed)
+    }
+
+    /**
+     * The path a file manager should show to point at [vault].
+     *
+     * Revealing a vault that is still there means the vault itself; one that has gone away means
+     * its nearest folder that still exists, because the usual reason to reveal a missing vault is
+     * to see what became of it. The answer is always a path that exists, or the vault's own path
+     * when nothing above it does.
+     */
+    fun revealTarget(vault: Path): Path {
+        val start = vault.toAbsolutePath().normalize()
+        var candidate: Path? = start
+        while (candidate != null && !Files.exists(candidate)) candidate = candidate.parent
+        return candidate ?: start
+    }
+
+    /**
+     * Re-checks every remembered vault for the sidebar, off the UI thread.
+     *
+     * Called when the list changes and when the window opens; cheap enough to call again after an
+     * open failed, which is when a folder is most likely to have moved.
+     */
+    fun refreshRecentAvailability() {
+        val paths = recentVaults.map { it.path }
+        val mine = recentsGeneration
+        if (paths.isEmpty()) {
+            recentAvailability = emptyMap()
+            return
+        }
+        scope.launch {
+            val checked = withContext(Dispatchers.IO) { paths.associateWith(::availabilityOf) }
+            if (mine == recentsGeneration) recentAvailability = checked
+        }
     }
 
     /**
@@ -417,9 +557,12 @@ class OnyxDesktopState(
                 backlinksError = null
                 error = null
                 // The start screen offers what actually opened, so only a live vault is recorded.
-                recentVaults = (listOf(RecentVault(vault)) + recentVaults.filterNot { it.path == vault })
-                    .take(MAX_RECENT_VAULTS)
-                persistRecent(recentVaults.map { it.path })
+                // A vault that is already on the list keeps the name the user gave it.
+                val known = recentVaults.firstOrNull { it.path == vault } ?: RecentVault(vault)
+                setRecents(
+                    (listOf(known) + recentVaults.filterNot { it.path == vault })
+                        .take(MAX_RECENT_VAULTS),
+                )
             } catch (failure: CancellationException) {
                 throw failure
             } catch (failure: Exception) {
@@ -431,18 +574,70 @@ class OnyxDesktopState(
     }
 
     /**
-     * Writes [paths] to the recent-vaults file off the UI thread.
+     * Publishes [entries] as the new recent list, persists them and re-checks their availability.
+     *
+     * Every change to the list goes through here so the three effects cannot drift apart: a list
+     * the window shows without the file behind it, or with stale availability, would be a bug the
+     * next reader would have to find in two places.
+     */
+    private fun setRecents(entries: List<RecentVault>) {
+        recentVaults = entries
+        recentsGeneration += 1
+        scope.launch { persistRecent(entries) }
+        refreshRecentAvailability()
+    }
+
+    /**
+     * Writes [entries] to the recent-vaults file off the UI thread.
      *
      * A failure is swallowed on purpose: a read-only application-data directory must not stop a
      * vault from opening, and the list still works for this session.
      */
-    private suspend fun persistRecent(paths: List<Path>) {
+    private suspend fun persistRecent(entries: List<RecentVault>) {
         try {
-            withContext(Dispatchers.IO) { recent.save(paths) }
+            withContext(Dispatchers.IO) { recent.saveEntries(entries) }
         } catch (failure: CancellationException) {
             throw failure
         } catch (_: Exception) {
             // See the KDoc: the recents are a convenience, not part of the vault.
+        }
+    }
+
+    /**
+     * Why [vault] cannot be opened, as the sentence the user reads, or `null` when it can.
+     *
+     * Each way a path can be wrong has its own answer: a folder that is gone, a path that is a file
+     * rather than a folder, and a folder this user cannot read. A bare "does not exist" for a file
+     * would send the user looking for a missing folder that is in fact right there.
+     */
+    private fun vaultProblem(vault: Path): String? {
+        if (Files.exists(vault) && !Files.isDirectory(vault)) {
+            return "$vault is a file, not a folder. Choose a folder that holds Markdown notes."
+        }
+        return when (availabilityOf(vault)) {
+            RecentVaultAvailability.Available -> null
+            RecentVaultAvailability.Missing -> "There is no vault directory at $vault."
+            RecentVaultAvailability.Unreadable ->
+                "Onyx cannot read $vault. Check the folder's permissions and try again."
+        }
+    }
+
+    /**
+     * Probes [vault] for the sidebar: present, a folder, and listable by this user.
+     *
+     * Opening the folder is the honest test: the read bit alone does not tell whether an ACL will
+     * refuse the listing the engine is about to do.
+     */
+    private fun availabilityOf(vault: Path): RecentVaultAvailability {
+        if (!Files.exists(vault) || !Files.isDirectory(vault)) return RecentVaultAvailability.Missing
+        if (!Files.isReadable(vault)) return RecentVaultAvailability.Unreadable
+        return try {
+            Files.newDirectoryStream(vault).use { }
+            RecentVaultAvailability.Available
+        } catch (_: IOException) {
+            RecentVaultAvailability.Unreadable
+        } catch (_: SecurityException) {
+            RecentVaultAvailability.Unreadable
         }
     }
 

@@ -27,7 +27,6 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.VerticalDivider
-import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.key
 import androidx.compose.runtime.remember
@@ -51,26 +50,30 @@ private val PROGRESS_HEIGHT = 4.dp
 /**
  * The whole window, in one of its two states.
  *
- * With no vault open it is the start screen: a vault picker. With a vault open it is the three
- * regions of the MVP — note list, note, backlinks — behind a vault bar that leads back to the start
- * screen. It reads and writes [OnyxDesktopState] only; no engine call happens here.
+ * With no vault open it is the launcher: the recent vaults and the two ways in. With a vault open
+ * it is the three regions of the MVP — note list, note, backlinks — behind a vault bar that leads
+ * back to the launcher. It reads and writes [OnyxDesktopState] only; no engine call happens here.
+ *
+ * The palette is put in place by whoever owns the window, so dialogs drawn outside this composable
+ * speak the same colours; here only the surface is picked up from it.
  *
  * [owner] is the window a native dialog (the folder chooser) is parented to; no other state
  * depends on it.
  */
 @Composable
 fun OnyxDesktopScreen(state: OnyxDesktopState, owner: Frame? = null) {
-    MaterialTheme(colorScheme = lightColorScheme()) {
-        Surface(modifier = Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.surface) {
-            if (state.isOpen) VaultScreen(state) else StartScreen(state, owner)
-        }
+    val chrome = rememberOnyxChrome()
+    Surface(modifier = Modifier.fillMaxSize(), color = Onyx.colors.window) {
+        if (state.isOpen) VaultScreen(state, chrome) else StartScreen(state, owner, chrome)
     }
 }
 
 /** The open-vault state: vault bar, error banner, and the three panes. */
 @Composable
-private fun VaultScreen(state: OnyxDesktopState) {
-    Column(Modifier.fillMaxSize()) {
+private fun VaultScreen(state: OnyxDesktopState, chrome: OnyxChrome) {
+    // The same top inset as the launcher: the vault bar is drawn under the window's title bar too,
+    // so without it the traffic lights would sit on top of the vault's name.
+    Column(Modifier.fillMaxSize().padding(top = chrome.contentTopInset)) {
         VaultBar(state)
         Box(Modifier.fillMaxWidth().height(PROGRESS_HEIGHT)) {
             if (state.busy) LinearProgressIndicator(Modifier.fillMaxSize())
