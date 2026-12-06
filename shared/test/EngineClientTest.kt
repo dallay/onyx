@@ -321,3 +321,23 @@ class EngineClientTest {
         assertFalse(transport.requests[0].contains("null"))
     }
 }
+
+class EngineFailureTest {
+    @Test
+    fun `a rejected request reports the engine reason even when the id is null`() {
+        // The engine answers a session that could not open with `id: null` and `ok: false`.
+        // Turning that into an id-mismatch error would hide why the vault could not be opened.
+        val (client, _) = client(
+            """{"id":null,"ok":false,"error":"Notes root does not exist: /x"}""",
+        )
+        val failure = assertFailsWith<EngineRequestException> { client.check() }
+        assertEquals("Notes root does not exist: /x", failure.engineMessage)
+    }
+
+    @Test
+    fun `a successful request still has to echo the id`() {
+        val (client, _) = client("""{"id":999,"ok":true,"result":{"notes":0,"relationships":0,"warnings":[]}}""")
+        val failure = assertFailsWith<EngineTransportException> { client.check() }
+        assertTrue(failure.message!!.contains("belongs to another request"), failure.message)
+    }
+}

@@ -189,19 +189,22 @@ class OnyxClient(private val transport: EngineTransport) : AutoCloseable {
             )
         }
 
-        val echoedId = response["id"]
-        if (echoedId == null || echoedId != JsonPrimitive(id)) {
-            throw EngineTransportException(
-                "onyx $command answered request $id with id ${echoedId ?: "missing"}: the response belongs to another request",
-            )
-        }
-
+        // A rejected request is reported with the engine's own reason, before the id echo is
+        // checked: the engine answers a session that could not open with `id: null` and
+        // `ok: false`, and turning that into an id-mismatch error would hide the real cause.
         val ok = (response["ok"] as? JsonPrimitive)?.booleanOrNull
             ?: throw EngineTransportException("onyx $command answered without a boolean \"ok\": $responseLine")
         if (!ok) {
             val message = (response["error"] as? JsonPrimitive)?.contentOrNull
                 ?: "the engine reported a failure without a message"
             throw EngineRequestException(requestId = id, command = command, engineMessage = message)
+        }
+
+        val echoedId = response["id"]
+        if (echoedId == null || echoedId != JsonPrimitive(id)) {
+            throw EngineTransportException(
+                "onyx $command answered request $id with id ${echoedId ?: "missing"}: the response belongs to another request",
+            )
         }
 
         val result = response["result"]
