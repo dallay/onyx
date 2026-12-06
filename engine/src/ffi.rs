@@ -462,7 +462,26 @@ mod tests {
         );
         assert_eq!(
             exchange(session, r#"{"id":"dos","cmd":"show","note":"B"}"#),
-            r#"{"id":"dos","ok":true,"result":{"id":null,"title":"B","kind":"Note","path":"b.md","tags":[],"source":"---\ntitle: B\n---\n\nB.\n","links":[],"warnings":[]}}"#
+            r#"{"id":"dos","ok":true,"result":{"id":null,"title":"B","kind":"Note","path":"b.md","tags":[],"source":"---\ntitle: B\n---\n\nB.\n","links":[],"frontmatter":{"title":"B"},"warnings":[]}}"#
+        );
+        unsafe { onyx_session_close(session) };
+    }
+
+    /// The C ABI is the only surface a mobile host can reach, so the field a properties panel
+    /// reads is pinned here as a whole line rather than left implied by the other tests.
+    #[test]
+    fn the_c_abi_answers_frontmatter_keys_the_engine_does_not_model() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("note.md"),
+            "---\ntitle: Alpine\nstatus: active\nauthor: Alguien\n---\n\nCuerpo.\n",
+        )
+        .unwrap();
+        let session = open(dir.path(), ".");
+        assert_eq!(
+            exchange(session, r#"{"id":1,"cmd":"show","note":"Alpine"}"#),
+            r#"{"id":1,"ok":true,"result":{"id":null,"title":"Alpine","kind":"Note","path":"note.md","tags":[],"source":"---\ntitle: Alpine\nstatus: active\nauthor: Alguien\n---\n\nCuerpo.\n","links":[],"frontmatter":{"author":"Alguien","status":"active","title":"Alpine"},"warnings":[]}}"#,
+            "a key the engine does not model must reach the host inside `frontmatter`"
         );
         unsafe { onyx_session_close(session) };
     }

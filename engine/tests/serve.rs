@@ -679,6 +679,73 @@ fn a_rewrite_of_the_same_length_is_visible_on_the_next_request() {
 }
 
 #[test]
+fn show_carries_the_complete_frontmatter_over_the_protocol() {
+    let workspace = tempdir().unwrap();
+    fs::write(
+        workspace.path().join("note.md"),
+        "---\ntitle: Alpine\nsource: chat\nauthor: Alguien\npublished: 2024-01-02\ndraft: false\nweight: 7\nrating: 4.5\nareas:\n  - perfiles\nmeta:\n  origin: import\n---\n\nCuerpo.\n",
+    )
+    .unwrap();
+
+    let mut server = Server::open(workspace.path());
+    let response = server.request(json!({"id": 1, "cmd": "show", "note": "Alpine"}));
+    assert_eq!(response["ok"], true, "{response}");
+    assert_eq!(
+        response["result"]["frontmatter"],
+        json!({
+            "title": "Alpine",
+            "source": "chat",
+            "author": "Alguien",
+            "published": "2024-01-02",
+            "draft": false,
+            "weight": 7,
+            "rating": 4.5,
+            "areas": ["perfiles"],
+            "meta": {"origin": "import"},
+        }),
+        "the protocol must serve every frontmatter key in its own shape: {response}"
+    );
+    // The modelled fields still answer as their own fields.
+    assert_eq!(response["result"]["title"], "Alpine");
+    assert_eq!(response["result"]["kind"], "Note");
+    assert_eq!(response["result"]["tags"], json!([]));
+    assert_eq!(
+        response["result"],
+        cli_json(workspace.path(), &["show", "Alpine"]),
+        "the protocol and --json must publish the same show payload"
+    );
+
+    // A save answers with the same shape, so the panel needs no follow-up request.
+    let saved = server.request(json!({
+        "id": 2, "cmd": "set-body", "note": "Alpine", "body": "Nuevo.\n"
+    }));
+    assert_eq!(saved["ok"], true, "{saved}");
+    assert_eq!(
+        saved["result"]["frontmatter"],
+        response["result"]["frontmatter"]
+    );
+
+    let (status, stderr, stray) = server.close();
+    assert!(status.success());
+    assert_eq!(stderr, "");
+    assert_eq!(stray, "");
+}
+
+#[test]
+fn a_note_without_frontmatter_answers_an_empty_object_over_the_protocol() {
+    let workspace = tempdir().unwrap();
+    fs::write(workspace.path().join("loose.md"), "Sin frontmatter.\n").unwrap();
+
+    let mut server = Server::open(workspace.path());
+    let response = server.request(json!({"id": 1, "cmd": "show", "note": "loose"}));
+    assert_eq!(response["ok"], true, "{response}");
+    assert_eq!(response["result"]["frontmatter"], json!({}), "{response}");
+
+    let (status, _, _) = server.close();
+    assert!(status.success());
+}
+
+#[test]
 fn set_body_rejects_an_unknown_note_and_a_missing_body() {
     let workspace = tempdir().unwrap();
     fs::write(

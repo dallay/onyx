@@ -49,7 +49,7 @@ relations:
 Prototipo local.
 ```
 
-Un destino puede ser un ID, un nombre de nota o una ruta relativa a la raíz de notas. Usa el ID para conservar la referencia al cambiar el título o mover el archivo. Las notas sin frontmatter usan el nombre del archivo como título y el tipo `Note`. Los tipos y predicados son abiertos. La búsqueda literal y los filtros ignoran mayúsculas y minúsculas.
+Un destino puede ser un ID, un nombre de nota o una ruta relativa a la raíz de notas. Usa el ID para conservar la referencia al cambiar el título o mover el archivo. Las notas sin frontmatter usan el nombre del archivo como título y el tipo `Note`. Los tipos y predicados son abiertos. La búsqueda literal y los filtros ignoran mayúsculas y minúsculas. El motor modela cinco claves del frontmatter (`id`, `title`, `type`, `tags` y `relations`); las demás no las interpreta, pero tampoco las pierde: `set-body` las conserva byte a byte y `show --json` las publica en el campo `frontmatter`.
 
 `check` comprueba el frontmatter, los IDs duplicados y los destinos que falten o tengan varias coincidencias. Devuelve un código de error si hay incidencias. Las demás consultas muestran los avisos y operan sobre los datos que pudieron leer y resolver. El cuerpo de una nota también crea relaciones: cada `[[Destino]]` escrito en el texto añade una relación `LINKS`, de modo que `graph <nota> --direction incoming --predicate links` lista las notas que la enlazan. Los destinos entre acentos graves o dentro de un bloque de código no cuentan, y los enlaces del cuerpo y los del frontmatter conviven en el mismo grafo.
 
@@ -65,7 +65,7 @@ Una nota se serializa como `{id, title, kind, path, tags}`: `id` vale `null` si 
 | --- | --- |
 | `check` | `{notes, relationships, warnings}`, con los mismos recuentos que el texto |
 | `list`, `search`, `shared` | `{notes, warnings}` |
-| `show` | los campos de la nota, `source` con el Markdown original y `links` con los destinos `[[...]]` del cuerpo |
+| `show` | los campos de la nota, `source` con el Markdown original, `links` con los destinos `[[...]]` del cuerpo y `frontmatter` con todas las claves del bloque, modeladas o no |
 | `graph` | `{edges, warnings}`, y cada arista es `{source, predicate, target}` con notas en los dos extremos |
 | `backlinks` | `{backlinks, warnings}`, y cada entrada es `{source, predicate}`: la nota que apunta y la relación con la que lo hace |
 
@@ -77,6 +77,36 @@ Una nota se serializa como `{id, title, kind, path, tags}`: `id` vale `null` si 
 ```
 
 `check` sigue devolviendo un código de error cuando hay avisos, aunque los publique dentro del JSON.
+
+### El frontmatter completo en `show`
+
+`show` añade el campo `frontmatter`: un objeto con **todas** las claves del bloque, las modele el motor o no, cada una con su nombre original (`type`, no `kind`) y ordenadas por clave, de modo que el panel de propiedades se dibuja siempre igual. Los cinco campos modelados siguen apareciendo además como campos propios del payload, con el mismo significado que tenían, así que un cliente que solo los lee no cambia.
+
+```json
+{
+  "id": "profile-tailors",
+  "title": "Profile Tailors",
+  "kind": "Project",
+  "path": "profile.md",
+  "tags": ["saas"],
+  "source": "---\nid: profile-tailors\n...",
+  "links": [],
+  "frontmatter": {
+    "author": "Alguien",
+    "id": "profile-tailors",
+    "published": "2024-01-02",
+    "tags": ["saas"],
+    "title": "Profile Tailors",
+    "type": "Project",
+    "weight": 7
+  },
+  "warnings": []
+}
+```
+
+Los valores conservan la forma que tienen en el YAML: una cadena sigue siendo una cadena, un entero no se convierte en decimal, y las listas y los mapas anidados llegan como listas y objetos JSON anidados. Una nota sin frontmatter publica `{}`, nunca `null`, así que el panel puede dibujar una tabla vacía sin distinguir los dos casos. Ningún otro payload lleva este campo; la respuesta de `set-body` lo incluye porque tiene exactamente la misma forma que `show`, y también lo publican el protocolo, la ABI de C y JNI sin código extra, porque las tres superficies comparten el mismo constructor de payload.
+
+Dos claves repetidas en el mismo bloque invalidan el bloque entero, como antes: la nota no se carga y `check` informa `duplicate mapping key` con la línea del archivo.
 
 ## Editar el cuerpo de una nota
 

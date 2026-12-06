@@ -37,6 +37,11 @@ pub struct Frontmatter {
 #[derive(Clone)]
 pub struct Note {
     pub metadata: Frontmatter,
+    /// Every frontmatter key as the note wrote it, keyed by its original name and ordered
+    /// by key. `metadata` reads the same block into the fields the engine models; a key it
+    /// does not model is kept here, with the shape its YAML value has. Empty, never null,
+    /// for a note without frontmatter.
+    pub frontmatter: BTreeMap<String, Value>,
     pub relative_path: String,
     pub title: String,
     pub kind: String,
@@ -48,14 +53,21 @@ pub struct Note {
 impl Note {
     fn parse(relative_path: String, source: String) -> Result<Self> {
         let split = split_frontmatter(&source)?;
-        let (metadata, links) = match &split {
+        let (metadata, frontmatter, links) = match &split {
             Some(split) => {
                 let yaml = source[split.yaml.0..split.yaml.1].replace("\r\n", "\n");
+                // The typed parse is the one the graph already reads: it keeps the modelled
+                // fields exactly as they were, including the values it coerces to a string.
                 let metadata =
                     serde_saphyr::from_str::<Option<Frontmatter>>(&yaml)?.unwrap_or_default();
-                (metadata, body_links(&source[split.body..]))
+                // A second parse of the same block collects every key in the shape the file
+                // wrote it. The two parses agree on what is valid YAML, so a note the engine
+                // accepts today is never rejected here, and only a changed file pays for it.
+                let frontmatter = serde_saphyr::from_str::<Option<BTreeMap<String, Value>>>(&yaml)?
+                    .unwrap_or_default();
+                (metadata, frontmatter, body_links(&source[split.body..]))
             }
-            None => (Frontmatter::default(), body_links(&source)),
+            None => (Frontmatter::default(), BTreeMap::new(), body_links(&source)),
         };
         let stem = Path::new(&relative_path)
             .file_stem()
@@ -69,6 +81,7 @@ impl Note {
             .to_owned();
         Ok(Self {
             metadata,
+            frontmatter,
             relative_path,
             title,
             kind,
@@ -776,6 +789,9 @@ pub struct ShowResponse<'a> {
     note: NoteJson<'a>,
     source: &'a str,
     links: &'a [String],
+    /// The complete frontmatter, including the keys the engine does not model, so a
+    /// properties panel can show them. An object, empty for a note without frontmatter.
+    frontmatter: &'a BTreeMap<String, Value>,
     warnings: &'a [String],
 }
 
@@ -831,6 +847,7 @@ pub fn payload<'a>(graph: &'a Graph, selection: Selection<'a>) -> Payload<'a> {
             note: NoteJson::of(note),
             source: &note.source,
             links: &note.links,
+            frontmatter: &note.frontmatter,
             warnings: &graph.warnings,
         }),
         Selection::Edges(edges) => Payload::Graph(GraphResponse {
