@@ -1,0 +1,8 @@
+product:
+  type: kmp/lib
+  platforms: [android, iosArm64, iosSimulatorArm64, jvm]
+
+# The graph's model and its geometry: nodes, edges, the viewport transform, hit testing, predicate
+# chip placement and the drawing's own sizes. Deliberately Compose-free and dependency-free, so the
+# iOS app can link it over Kotlin/Native and a consumer can compute positions, hit test and place
+# labels on any platform without pulling in a UI runtime.

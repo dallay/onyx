@@ -2,6 +2,7 @@ modules:
   - androidApp
   - desktopApp
   - graphCanvas
+  - graphModel
   - iosApp
   - sharedLogic
   - sharedUI

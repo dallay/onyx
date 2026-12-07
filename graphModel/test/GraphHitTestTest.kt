@@ -1,7 +1,5 @@
-package com.dallay.onyx.graphcanvas
+package com.dallay.onyx.graphmodel
 
-import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.geometry.Size
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertNull
@@ -26,21 +24,21 @@ class GraphHitTestTest {
         val at = FRAME.place(GraphPoint.Centre, VIEW)
         val reach = METRICS.focusRadius * VIEW.scale + METRICS.labelGap
 
-        assertEquals("focus", hitTest(NODES, at + Offset(reach - 0.5f, 0f), FRAME, VIEW, METRICS)?.id)
-        assertNull(hitTest(NODES, at + Offset(reach + 0.5f, 0f), FRAME, VIEW, METRICS))
+        assertEquals("focus", hitTest(NODES, at + GraphOffset(reach - 0.5f, 0f), FRAME, VIEW, METRICS)?.id)
+        assertNull(hitTest(NODES, at + GraphOffset(reach + 0.5f, 0f), FRAME, VIEW, METRICS))
     }
 
     @Test
     fun `a point outside every node hits nothing`() {
-        assertNull(hitTest(NODES, Offset(4f, 4f), FRAME, VIEW, METRICS))
-        assertNull(hitTest(NODES, Offset(PANE.width - 4f, PANE.height - 4f), FRAME, VIEW, METRICS))
+        assertNull(hitTest(NODES, GraphOffset(4f, 4f), FRAME, VIEW, METRICS))
+        assertNull(hitTest(NODES, GraphOffset(PANE.width - 4f, PANE.height - 4f), FRAME, VIEW, METRICS))
     }
 
     @Test
     fun `a click between two nodes opens neither`() {
         val focusAt = FRAME.place(GraphPoint.Centre, VIEW)
         val neighbourAt = FRAME.place(NEIGHBOUR.position, VIEW)
-        val between = Offset((focusAt.x + neighbourAt.x) / 2f, focusAt.y)
+        val between = GraphOffset((focusAt.x + neighbourAt.x) / 2f, focusAt.y)
 
         assertNull(hitTest(NODES, between, FRAME, VIEW, METRICS))
         // Each dot is still its own target, so the gap is between them and not on top of one.
@@ -71,7 +69,7 @@ class GraphHitTestTest {
             chipGap = 3f,
             hairline = 1f,
         )
-        val PANE = Size(800f, 600f)
+        val PANE = GraphSize(800f, 600f)
         val FRAME = graphFrame(PANE, METRICS)
         val VIEW = GraphViewport()
         val NEIGHBOUR = GraphNode(

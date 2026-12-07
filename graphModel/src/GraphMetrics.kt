@@ -1,48 +1,43 @@
-package com.dallay.onyx.graphcanvas
-
-import androidx.compose.runtime.Immutable
-import androidx.compose.ui.unit.Density
-import androidx.compose.ui.unit.dp
+package com.dallay.onyx.graphmodel
 
 /** Room kept on either side of the drawing for a node's label, so no label runs off the pane. */
-internal val LABEL_INSET_X_DP = 96.dp
+const val LABEL_INSET_X_DP: Float = 96f
 
 /** Room kept above and below it, for the same reason. */
-internal val LABEL_INSET_Y_DP = 44.dp
+const val LABEL_INSET_Y_DP: Float = 44f
 
 /** The radius of a neighbour's dot. */
-internal val NODE_RADIUS_DP = 7.dp
+const val NODE_RADIUS_DP: Float = 7f
 
 /** The radius of the focused node's dot: bigger, so the middle of the picture is obvious. */
-internal val FOCUS_RADIUS_DP = 11.dp
+const val FOCUS_RADIUS_DP: Float = 11f
 
 /** The box a node's label occupies, whatever it says. */
-internal val LABEL_WIDTH_DP = 96.dp
-internal val LABEL_HEIGHT_DP = 16.dp
+const val LABEL_WIDTH_DP: Float = 96f
+const val LABEL_HEIGHT_DP: Float = 16f
 
 /** How far from a node its label starts. */
-internal val LABEL_GAP_DP = 6.dp
+const val LABEL_GAP_DP: Float = 6f
 
 /** How wide a predicate's text may grow before the rest of it becomes an ellipsis. */
-internal val CHIP_MAX_WIDTH_DP = 84.dp
+const val CHIP_MAX_WIDTH_DP: Float = 84f
 
 /** The room the words keep inside their chip, so the chip masks a little of the line all round. */
-internal val CHIP_PAD_X_DP = 3.dp
-internal val CHIP_PAD_Y_DP = 1.dp
+const val CHIP_PAD_X_DP: Float = 3f
+const val CHIP_PAD_Y_DP: Float = 1f
 
 /** The space the chip placement keeps between a chip and anything it may not touch. */
-internal val CHIP_GAP_DP = 3.dp
+const val CHIP_GAP_DP: Float = 3f
 
 /** One device independent pixel: every drawn width is a multiple of it. */
-internal val HAIRLINE_DP = 1.dp
+const val HAIRLINE_DP: Float = 1f
 
 /**
  * The drawing's own sizes, in pixels: the one value the maths and the drawing pass share.
  *
- * It is a value rather than a set of reads of [Density] so the pure functions in this module —
- * placement, hit testing, chip layout — can be tested without one.
+ * It is a value rather than a set of reads of the screen's density so the pure functions in this
+ * module — placement, hit testing, chip layout — can be tested without a screen at all.
  */
-@Immutable
 data class GraphMetrics(
     /** Room kept on either side of the plot for a node's label. */
     val labelInsetX: Float,
@@ -68,20 +63,22 @@ data class GraphMetrics(
     val hairline: Float,
 )
 
-/** The drawing's sizes for the current screen. */
-fun graphMetrics(density: Density): GraphMetrics = with(density) {
-    GraphMetrics(
-        labelInsetX = LABEL_INSET_X_DP.toPx(),
-        labelInsetY = LABEL_INSET_Y_DP.toPx(),
-        nodeRadius = NODE_RADIUS_DP.toPx(),
-        focusRadius = FOCUS_RADIUS_DP.toPx(),
-        labelWidth = LABEL_WIDTH_DP.toPx(),
-        labelHeight = LABEL_HEIGHT_DP.toPx(),
-        labelGap = LABEL_GAP_DP.toPx(),
-        chipMaxWidth = CHIP_MAX_WIDTH_DP.toPx().toInt().coerceAtLeast(1),
-        chipPadX = CHIP_PAD_X_DP.toPx(),
-        chipPadY = CHIP_PAD_Y_DP.toPx(),
-        chipGap = CHIP_GAP_DP.toPx(),
-        hairline = HAIRLINE_DP.toPx(),
-    )
-}
+/**
+ * The drawing's sizes for a screen of [densityScale] — the number of pixels in a device
+ * independent pixel, which is what a Compose host reads from its `Density` and what a SwiftUI host
+ * reads from the screen's scale.
+ */
+fun graphMetrics(densityScale: Float): GraphMetrics = GraphMetrics(
+    labelInsetX = LABEL_INSET_X_DP * densityScale,
+    labelInsetY = LABEL_INSET_Y_DP * densityScale,
+    nodeRadius = NODE_RADIUS_DP * densityScale,
+    focusRadius = FOCUS_RADIUS_DP * densityScale,
+    labelWidth = LABEL_WIDTH_DP * densityScale,
+    labelHeight = LABEL_HEIGHT_DP * densityScale,
+    labelGap = LABEL_GAP_DP * densityScale,
+    chipMaxWidth = (CHIP_MAX_WIDTH_DP * densityScale).toInt().coerceAtLeast(1),
+    chipPadX = CHIP_PAD_X_DP * densityScale,
+    chipPadY = CHIP_PAD_Y_DP * densityScale,
+    chipGap = CHIP_GAP_DP * densityScale,
+    hairline = HAIRLINE_DP * densityScale,
+)

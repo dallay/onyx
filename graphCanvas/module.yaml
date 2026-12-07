@@ -1,10 +1,15 @@
 product:
   type: kmp/lib
-  platforms: [jvm]
+  platforms: [jvm, android]
 
-# The graph renderer: a canvas, a viewport, hit testing and predicate chips, and nothing about what
-# the nodes mean. Compose only, so it can move to another host without dragging Onyx with it.
+# The graph renderer as Compose sees it: the canvas, the style, and the elements it composes. It
+# knows only how the model is drawn — every number it draws by comes from graphModel.
+#
+# Compose covers desktop and Android; an iOS host is SwiftUI and can never consume a composable, so
+# it links graphModel instead and draws the same model natively. Nothing in this module may leak
+# into graphModel, which is what keeps that possible.
 dependencies:
+  - //graphModel
   - $compose.runtime
   - $compose.foundation
   - $compose.material3

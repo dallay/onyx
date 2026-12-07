@@ -1,7 +1,5 @@
-package com.dallay.onyx.graphcanvas
+package com.dallay.onyx.graphmodel
 
-import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.geometry.Size
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
@@ -60,9 +58,9 @@ class GraphViewportTest {
     }
 
     @Test
-    fun `a pan that would leave the content off screen moves it there, and reset restores the framing`() {
+    fun `a pan that would leave the content off screen moves it there and reset restores the framing`() {
         val framed = GraphViewport()
-        val panned = framed.pannedBy(Offset(PANE.width * 2f, -PANE.height * 2f))
+        val panned = framed.pannedBy(GraphOffset(PANE.width * 2f, -PANE.height * 2f))
 
         assertTrue(panned.isMoved)
         val at = FRAME.place(GraphPoint.Centre, panned)
@@ -78,22 +76,22 @@ class GraphViewportTest {
     @Test
     fun `the plot keeps at most a third of the pane as a margin either side`() {
         // Narrower than the labels' room needs: both insets are capped at a third of the pane.
-        val tiny = graphFrame(Size(100f, 100f), METRICS)
+        val tiny = graphFrame(GraphSize(100f, 100f), METRICS)
 
         assertEquals(30f, tiny.plot.left, 0.001f)
         assertEquals(30f, tiny.plot.top, 0.001f)
         assertEquals(40f, tiny.plot.width, 0.001f)
         assertEquals(40f, tiny.plot.height, 0.001f)
-        assertEquals(Offset(50f, 50f), tiny.centre)
+        assertEquals(GraphOffset(50f, 50f), tiny.centre)
 
         // Wide enough for the inset on the vertical axis only: that axis keeps its own room.
-        val narrow = graphFrame(Size(240f, 180f), METRICS)
+        val narrow = graphFrame(GraphSize(240f, 180f), METRICS)
 
         assertEquals(240f * 0.3f, narrow.plot.left, 0.001f)
         assertEquals(44f, narrow.plot.top, 0.001f)
         assertEquals(240f - 2f * 240f * 0.3f, narrow.plot.width, 0.001f)
         assertEquals(180f - 2f * 44f, narrow.plot.height, 0.001f)
-        assertEquals(Offset(120f, 90f), narrow.centre)
+        assertEquals(GraphOffset(120f, 90f), narrow.centre)
     }
 
     private companion object {
@@ -111,7 +109,7 @@ class GraphViewportTest {
             chipGap = 3f,
             hairline = 1f,
         )
-        val PANE = Size(800f, 600f)
+        val PANE = GraphSize(800f, 600f)
         val FRAME = graphFrame(PANE, METRICS)
         val NODES = listOf(
             GraphNode(

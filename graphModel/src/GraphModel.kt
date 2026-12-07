@@ -1,6 +1,4 @@
-package com.dallay.onyx.graphcanvas
-
-import androidx.compose.runtime.Immutable
+package com.dallay.onyx.graphmodel
 
 /**
  * A point of the caller's own space: `0..1` on both axes, so a layout is computed once and the
@@ -9,7 +7,6 @@ import androidx.compose.runtime.Immutable
  * Positions are inputs to this module, never something it computes: where a node belongs is the
  * caller's business, and this decides only how it is drawn, panned and hit-tested.
  */
-@Immutable
 data class GraphPoint(val x: Float, val y: Float) {
     companion object {
         /** The middle of the drawing area: what the viewport's zoom is anchored on. */
@@ -28,11 +25,11 @@ enum class GraphLabelSide { Left, Right, Above, Below }
 /**
  * One thing the canvas draws, described by what it looks like rather than by what it means.
  *
- * [styleKey] is handed to [GraphStyle.colorOf] for the node's colour and means nothing here; the
- * domain that decides the keys and the palette stays outside. [placeholder] is drawn hollow, is not
- * hit as a target and cannot be activated: a node the caller knows about but has nothing to open.
+ * [styleKey] is handed to the drawing's colour function for the node's colour and means nothing
+ * here; the domain that decides the keys and the palette stays outside. [placeholder] is drawn
+ * hollow, is not hit as a target and cannot be activated: a node the caller knows about but has
+ * nothing to open.
  */
-@Immutable
 data class GraphNode(
     val id: String,
     val label: String,
@@ -53,7 +50,6 @@ data class GraphNode(
  * Direction is kept because it is drawn — an arrowhead at the target end — and an edge whose two
  * ends are the same node is drawn as a loop above that node.
  */
-@Immutable
 data class GraphEdge(
     val sourceId: String,
     val targetId: String,

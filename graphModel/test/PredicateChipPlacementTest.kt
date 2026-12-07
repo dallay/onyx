@@ -1,8 +1,5 @@
-package com.dallay.onyx.graphcanvas
+package com.dallay.onyx.graphmodel
 
-import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.geometry.Rect
-import androidx.compose.ui.geometry.Size
 import kotlin.math.PI
 import kotlin.math.cos
 import kotlin.math.sin
@@ -23,7 +20,7 @@ import kotlin.test.assertTrue
 class PredicateChipPlacementTest {
     @Test
     fun `a chip sits on its own anchor when nothing is in the way`() {
-        val chip = chip("focus", "a", "links", anchor = Offset(300f, 200f), direction = Offset(1f, 0f))
+        val chip = chip("focus", "a", "links", anchor = GraphOffset(300f, 200f), direction = GraphOffset(1f, 0f))
 
         val placements = placePredicateChips(listOf(chip), emptyList(), BOUNDS, step = 20f, gap = 3f)
 
@@ -32,9 +29,9 @@ class PredicateChipPlacementTest {
 
     @Test
     fun `a chip nudged off a taken anchor slides along its own line before across it`() {
-        val direction = Offset(1f, 0f)
-        val first = chip("focus", "a", "links", anchor = Offset(300f, 200f), direction = direction)
-        val second = chip("focus", "b", "cites", anchor = Offset(300f, 200f), direction = direction)
+        val direction = GraphOffset(1f, 0f)
+        val first = chip("focus", "a", "links", anchor = GraphOffset(300f, 200f), direction = direction)
+        val second = chip("focus", "b", "cites", anchor = GraphOffset(300f, 200f), direction = direction)
 
         val placements = placePredicateChips(listOf(first, second), emptyList(), BOUNDS, step = 70f, gap = 3f)
 
@@ -43,29 +40,29 @@ class PredicateChipPlacementTest {
         assertNotEquals(placements[0].topLeft, moved)
         // Along its own line: the same height as the anchor and one whole step further out — never
         // the single step across that would make the chip name a line it is not on.
-        assertEquals(cornerOf(first) + Offset(70f, 0f), moved)
+        assertEquals(cornerOf(first) + GraphOffset(70f, 0f), moved)
     }
 
     @Test
-    fun `the ladder tries the anchor, then along the line, then across it`() {
-        val chip = chip("focus", "a", "links", anchor = Offset(300f, 200f), direction = Offset(1f, 0f))
+    fun `the ladder tries the anchor then along the line then across it`() {
+        val chip = chip("focus", "a", "links", anchor = GraphOffset(300f, 200f), direction = GraphOffset(1f, 0f))
 
         val candidates = predicateChipCandidates(chip, step = 20f)
 
         assertEquals(cornerOf(chip), candidates[0])
-        assertEquals(cornerOf(chip) + Offset(20f, 0f), candidates[1])
-        assertEquals(cornerOf(chip) - Offset(20f, 0f), candidates[2])
+        assertEquals(cornerOf(chip) + GraphOffset(20f, 0f), candidates[1])
+        assertEquals(cornerOf(chip) - GraphOffset(20f, 0f), candidates[2])
         // The first step across comes only after both steps along the line.
-        assertEquals(cornerOf(chip) + Offset(0f, 20f), candidates[3])
+        assertEquals(cornerOf(chip) + GraphOffset(0f, 20f), candidates[3])
     }
 
     @Test
-    fun `the crowded pane places every predicate inside it and clear of nodes, labels and each other`() {
+    fun `the crowded pane places every predicate inside it clear of the nodes the labels and each other`() {
         val placements = placePredicateChips(CROWDED_CHIPS, CROWDED_OBSTACLES, BOUNDS, step = STEP, gap = GAP)
 
         assertEquals(CROWDED_CHIPS.size, placements.size)
         placements.forEach { placement ->
-            val box = Rect(placement.topLeft, placement.chip.size)
+            val box = GraphRect(placement.topLeft, placement.chip.size)
             assertTrue(inside(BOUNDS, box), "chip ${placement.chip.text} is cut by the pane: $box")
             CROWDED_OBSTACLES.forEach { obstacle ->
                 assertFalse(
@@ -75,9 +72,9 @@ class PredicateChipPlacementTest {
             }
         }
         placements.forEachIndexed { index, placement ->
-            val box = Rect(placement.topLeft, placement.chip.size)
+            val box = GraphRect(placement.topLeft, placement.chip.size)
             placements.take(index).forEach { earlier ->
-                val other = Rect(earlier.topLeft, earlier.chip.size)
+                val other = GraphRect(earlier.topLeft, earlier.chip.size)
                 assertFalse(
                     box.overlaps(other.inflate(GAP)),
                     "chips ${placement.chip.text} and ${earlier.chip.text} overlap: $box over $other",
@@ -96,19 +93,19 @@ class PredicateChipPlacementTest {
 
     @Test
     fun `a chip whose line was panned clear of the pane is not placed`() {
-        val far = chip("focus", "a", "links", anchor = Offset(5_000f, 5_000f), direction = Offset(1f, 0f))
+        val far = chip("focus", "a", "links", anchor = GraphOffset(5_000f, 5_000f), direction = GraphOffset(1f, 0f))
 
         assertTrue(placePredicateChips(listOf(far), emptyList(), BOUNDS, step = 20f, gap = 3f).isEmpty())
     }
 
     @Test
     fun `a chip with no free step is clamped into the pane instead of being cut by it`() {
-        val chip = chip("focus", "a", "links", anchor = Offset(5f, 5f), direction = Offset(1f, 0f))
+        val chip = chip("focus", "a", "links", anchor = GraphOffset(5f, 5f), direction = GraphOffset(1f, 0f))
 
         val placements =
-            placePredicateChips(listOf(chip), listOf(Rect(Offset.Zero, PANE)), BOUNDS, step = 20f, gap = 3f)
+            placePredicateChips(listOf(chip), listOf(GraphRect(GraphOffset.Zero, PANE)), BOUNDS, step = 20f, gap = 3f)
 
-        assertEquals(listOf(Offset(BOUNDS.left, BOUNDS.top)), placements.map { it.topLeft })
+        assertEquals(listOf(GraphOffset(BOUNDS.left, BOUNDS.top)), placements.map { it.topLeft })
     }
 
     private companion object {
@@ -126,9 +123,9 @@ class PredicateChipPlacementTest {
             chipGap = 3f,
             hairline = 1f,
         )
-        val PANE = Size(800f, 600f)
+        val PANE = GraphSize(800f, 600f)
         val FRAME = graphFrame(PANE, METRICS)
-        val BOUNDS = Rect(Offset.Zero, PANE).deflate(METRICS.hairline)
+        val BOUNDS = GraphRect(GraphOffset.Zero, PANE).deflate(METRICS.hairline)
         val GAP = METRICS.chipGap
         const val STEP = 8.5f
 
@@ -170,7 +167,7 @@ class PredicateChipPlacementTest {
         val CROWDED_OBSTACLES = CROWDED_NODES.flatMap { node ->
             val at = FRAME.place(node.position, GraphViewport())
             listOf(
-                Rect(center = at, radius = (if (node.focused) 11f else 7f) + GAP),
+                GraphRect(center = at, radius = (if (node.focused) 11f else 7f) + GAP),
                 titleRect(node, at, PANE, METRICS),
             )
         }
@@ -200,7 +197,7 @@ class PredicateChipPlacementTest {
                 text = text,
                 anchor = from + span * GRAPH_CHIP_POSITION,
                 direction = span / span.getDistance(),
-                size = Size(width, 15f),
+                size = GraphSize(width, 15f),
             )
         }
 
@@ -208,21 +205,21 @@ class PredicateChipPlacementTest {
             source: String,
             target: String,
             text: String,
-            anchor: Offset,
-            direction: Offset,
+            anchor: GraphOffset,
+            direction: GraphOffset,
         ): GraphPredicateChip = GraphPredicateChip(
             sourceId = source,
             targetId = target,
             text = text,
             anchor = anchor,
             direction = direction,
-            size = Size(60f, 14f),
+            size = GraphSize(60f, 14f),
         )
 
-        fun cornerOf(chip: GraphPredicateChip): Offset =
-            Offset(chip.anchor.x - chip.size.width / 2f, chip.anchor.y - chip.size.height / 2f)
+        fun cornerOf(chip: GraphPredicateChip): GraphOffset =
+            GraphOffset(chip.anchor.x - chip.size.width / 2f, chip.anchor.y - chip.size.height / 2f)
 
-        fun inside(bounds: Rect, box: Rect): Boolean =
+        fun inside(bounds: GraphRect, box: GraphRect): Boolean =
             box.left >= bounds.left && box.top >= bounds.top &&
                 box.right <= bounds.right && box.bottom <= bounds.bottom
     }

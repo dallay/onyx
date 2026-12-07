@@ -1,9 +1,4 @@
-package com.dallay.onyx.graphcanvas
-
-import androidx.compose.runtime.Immutable
-import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.geometry.Rect
-import androidx.compose.ui.geometry.Size
+package com.dallay.onyx.graphmodel
 
 /** Where along an edge its chip starts, so the chip clears the node the edge leaves. */
 const val GRAPH_CHIP_POSITION: Float = 0.60f
@@ -12,22 +7,20 @@ const val GRAPH_CHIP_POSITION: Float = 0.60f
 const val GRAPH_CHIP_STEPS: Int = 12
 
 /** One predicate waiting for a place on the pane: its words, its line and the box its text needs. */
-@Immutable
 data class GraphPredicateChip(
     /** The ids of the edge it names, so the drawing can raise it with its node. */
     val sourceId: String,
     val targetId: String,
     val text: String,
     /** The point on the edge the chip starts at, before it is nudged clear of anything. */
-    val anchor: Offset,
+    val anchor: GraphOffset,
     /** The direction the edge runs, as a unit vector. */
-    val direction: Offset,
-    val size: Size,
+    val direction: GraphOffset,
+    val size: GraphSize,
 )
 
 /** A chip with the corner it was given: flat, clear of everything, and inside the pane. */
-@Immutable
-data class GraphPredicatePlacement(val chip: GraphPredicateChip, val topLeft: Offset)
+data class GraphPredicatePlacement(val chip: GraphPredicateChip, val topLeft: GraphOffset)
 
 /**
  * Every corner a chip tries, in the order it tries them: its own anchor first, then the rings around
@@ -43,9 +36,9 @@ fun predicateChipCandidates(
     chip: GraphPredicateChip,
     step: Float,
     steps: Int = GRAPH_CHIP_STEPS,
-): List<Offset> {
-    val across = Offset(-chip.direction.y, chip.direction.x)
-    val corners = ArrayList<Offset>(1 + steps * 8)
+): List<GraphOffset> {
+    val across = GraphOffset(-chip.direction.y, chip.direction.x)
+    val corners = ArrayList<GraphOffset>(1 + steps * 8)
     corners += cornerOf(chip, chip.anchor)
     for (ring in 1..steps) {
         val reach = ring * step
@@ -77,13 +70,13 @@ fun predicateChipCandidates(
  */
 fun placePredicateChips(
     chips: List<GraphPredicateChip>,
-    obstacles: List<Rect>,
-    bounds: Rect,
+    obstacles: List<GraphRect>,
+    bounds: GraphRect,
     step: Float,
     gap: Float,
 ): List<GraphPredicatePlacement> {
     if (chips.isEmpty()) return emptyList()
-    val taken = ArrayList<Rect>(obstacles.size + chips.size).apply { addAll(obstacles) }
+    val taken = ArrayList<GraphRect>(obstacles.size + chips.size).apply { addAll(obstacles) }
     val placements = ArrayList<GraphPredicatePlacement>(chips.size)
     chips.forEach { chip ->
         // A chip whose anchor is a whole chip clear of the pane has no line on screen to name; one
@@ -92,28 +85,28 @@ fun placePredicateChips(
             return@forEach
         }
         val topLeft = predicateChipCandidates(chip, step).firstOrNull { corner ->
-            val box = Rect(corner, chip.size)
+            val box = GraphRect(corner, chip.size)
             inside(bounds, box) && taken.none { other -> other.overlaps(box.inflate(gap)) }
         } ?: clampIntoPane(chip, bounds)
-        taken += Rect(topLeft, chip.size)
+        taken += GraphRect(topLeft, chip.size)
         placements += GraphPredicatePlacement(chip, topLeft)
     }
     return placements
 }
 
 /** The corner a chip of [chip]'s size takes when its middle is at [centre]. */
-private fun cornerOf(chip: GraphPredicateChip, centre: Offset): Offset =
-    Offset(centre.x - chip.size.width / 2f, centre.y - chip.size.height / 2f)
+private fun cornerOf(chip: GraphPredicateChip, centre: GraphOffset): GraphOffset =
+    GraphOffset(centre.x - chip.size.width / 2f, centre.y - chip.size.height / 2f)
 
 /** Whether [box] lies wholly inside [bounds] — the pane, which a chip may not be cut by. */
-private fun inside(bounds: Rect, box: Rect): Boolean =
+private fun inside(bounds: GraphRect, box: GraphRect): Boolean =
     box.left >= bounds.left && box.top >= bounds.top &&
         box.right <= bounds.right && box.bottom <= bounds.bottom
 
 /** [chip] moved the least it can be and still lie inside [bounds]. */
-private fun clampIntoPane(chip: GraphPredicateChip, bounds: Rect): Offset {
+private fun clampIntoPane(chip: GraphPredicateChip, bounds: GraphRect): GraphOffset {
     val base = cornerOf(chip, chip.anchor)
-    return Offset(
+    return GraphOffset(
         base.x.coerceIn(bounds.left, (bounds.right - chip.size.width).coerceAtLeast(bounds.left)),
         base.y.coerceIn(bounds.top, (bounds.bottom - chip.size.height).coerceAtLeast(bounds.top)),
     )

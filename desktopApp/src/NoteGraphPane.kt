@@ -22,14 +22,14 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.unit.dp
 import com.dallay.onyx.engine.NoteRef
-import com.dallay.onyx.graphcanvas.GRAPH_ZOOM_STEP
 import com.dallay.onyx.graphcanvas.GraphCanvas
 import com.dallay.onyx.graphcanvas.GraphCanvasState
-import com.dallay.onyx.graphcanvas.GraphEdge
-import com.dallay.onyx.graphcanvas.GraphLabelSide
-import com.dallay.onyx.graphcanvas.GraphNode
-import com.dallay.onyx.graphcanvas.GraphPoint
 import com.dallay.onyx.graphcanvas.GraphStyle
+import com.dallay.onyx.graphmodel.GRAPH_ZOOM_STEP
+import com.dallay.onyx.graphmodel.GraphEdge
+import com.dallay.onyx.graphmodel.GraphLabelSide
+import com.dallay.onyx.graphmodel.GraphNode
+import com.dallay.onyx.graphmodel.GraphPoint
 
 /**
  * The note pane's graph: the selected note in the middle, the notes it links to and the notes that
@@ -41,11 +41,12 @@ import com.dallay.onyx.graphcanvas.GraphStyle
  * attempted here.
  *
  * This file is the adapter, and nothing else. The model is [LocalNoteGraph] in `sharedUI`, which
- * decides what is in the picture and where each node sits; the renderer is the `graphCanvas` module,
- * which knows only a node with an id, a label, a style key and a position. Between them sit the two
- * translations below — [LocalGraphNode.toGraphNode] and [graphStyle] — plus the toolbar, whose
- * legend and the palette behind it are Onyx's own vocabulary. The renderer can therefore be
- * replaced without touching the app, and the layout changed without touching the renderer.
+ * decides what is in the picture and where each node sits; the renderer is the `graphCanvas` module
+ * over `graphModel`, which knows only a node with an id, a label, a style key and a position. Between
+ * them sit the two translations below — [LocalGraphNode.toGraphNode] and [graphStyle] — plus the
+ * toolbar, whose legend and the palette behind it are Onyx's own vocabulary. The renderer can
+ * therefore be replaced without touching the app, and the layout changed without touching the
+ * renderer.
  */
 @Composable
 internal fun NoteGraphPane(state: OnyxDesktopState, modifier: Modifier) {
