@@ -140,8 +140,8 @@ region.
 | `vault-quick-switcher-opened.png` | a note opened from the palette in a tab, with its backlinks |
 | `vault-quick-switcher-focus-restored.png` | after Escape: the palette is gone and the keyboard ring is back on the note row it came from |
 | `vault-note-rename-delete-actions.png` | the note pane's `Rename` and `Delete` beside `Edit body`; no dialog stands between the user and either |
-| `vault-rename-dialog.png` | the rename dialog seeded with the current title, and the line that says the file name, the id and the notes that link here are untouched |
-| `vault-rename-broken-links-notice.png` | after the rename: the tree row and the open tab follow the new title, the id and the path stay, and a quiet strip counts the two notes whose link no longer resolves |
+| `vault-rename-dialog.png` | **out of date** — captured while a rename changed only the `title`. The dialog now says the file takes the new name and the notes that link here are rewritten; re-capture before using this row. |
+| `vault-rename-broken-links-notice.png` | **out of date** — captured while a rename left the notes that linked here untouched. The window now moves the file, follows it with the tab, and shows `Renamed …; N notes updated.`; re-capture before using this row. |
 | `vault-note-deleted-to-trash.png` | after `Delete` on the open note: its tab closed and the tree is one row shorter; the file itself is under `<vault>/.trash/<timestamp>-k1.md`, bytes intact |
 
 ## Notes pane: properties and tabs

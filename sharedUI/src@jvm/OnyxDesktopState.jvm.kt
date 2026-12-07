@@ -308,8 +308,8 @@ enum class NotePaneMode {
  *
  * **Creating and jumping.** [createNote] writes a new note through the engine and opens it, so the
  * vault is the only place the note ever lives; a blank title is refused in [createError] before any
- * request, and a title another note already has is not an error because the engine names the file
- * by its id. The quick switcher ([openQuickSwitcher], [updateQuickSwitcherQuery]) asks the engine's
+ * request, and a title another note already has is not an error because the engine names the new
+ * file `<name>-2.md` instead of replacing the one already there. The quick switcher ([openQuickSwitcher], [updateQuickSwitcherQuery]) asks the engine's
  * own `search` behind a short debounce, and only the newest query may publish: a slow answer for a
  * query the user already left is dropped instead of filling the list.
  *
@@ -450,11 +450,11 @@ class OnyxDesktopState(
         private set
 
     /**
-     * The quiet notice the last rename left behind, or `null` when there is nothing to say.
+     * The quiet notice the last rename left behind, or `null` before the first one.
      *
-     * Renaming a note's title does not rewrite the notes that link to it — that is a larger feature
-     * with its own risks — so a rename that broke references counts the notes affected and says so
-     * here, quietly, instead of opening a dialog over the note the user just renamed.
+     * A rename moves the file and rewrites the notes that linked to it, so the notice is the one
+     * place that says what happened: the new title and how many notes followed it. It is a strip,
+     * never a dialog, because the rename already succeeded and the user is looking at the note.
      */
     var renameNotice by mutableStateOf<String?>(null)
         private set
@@ -1200,8 +1200,8 @@ class OnyxDesktopState(
      *
      * The title is validated here, before any request: a blank one is refused in [createError] and
      * nothing is sent, so the form can say what is missing instead of the engine echoing it back.
-     * A duplicate title is deliberately not checked — the engine names the file by its id, so two
-     * notes may share a title — and a successful create closes the form.
+     * A duplicate title is deliberately not checked — the engine numbers the second file and never
+     * replaces the first, so two notes may share a title — and a successful create closes the form.
      *
      * The answer is the note as `show` publishes it, so the new note is opened from the engine's own
      * text and the listing is refreshed behind it: the tree gains the note in the folder its path
@@ -1291,18 +1291,19 @@ class OnyxDesktopState(
     }
 
     /**
-     * Renames [renameTarget] to [title] and updates the tab strip and the tree from the answer.
+     * Renames [renameTarget] to [title]: the file takes the new name, the tab and the tree row
+     * follow it, and the notes that linked here are rewritten by the engine.
      *
      * The title is validated here, before any request: a blank one is refused in [renameError] and
      * nothing is sent, exactly as the create form refuses one. The vault is re-listed afterwards
-     * because the tree is ordered by title, so a rename can move the row as well as relabel it; the
-     * open tab is edited in place and keeps its position, and the pane shows the note the engine
-     * just wrote rather than the title the client asked for.
+     * because the tree is ordered by title and the row's path changed, so a rename can move the row
+     * as well as relabel it. The open tab is found by the path the note **had** — the engine
+     * publishes it as `previous_path`, because a tab cannot be looked up by a path that did not
+     * exist a moment ago — and is edited in place, so it keeps its position in the strip.
      *
-     * The engine leaves the notes that link to the old title untouched, so its answer counts the
-     * ones whose link stopped resolving and that becomes [renameNotice] — never a dialog. Those
-     * links are what the Backlinks pane lists, so it is re-read rather than left saying that a note
-     * points here when its `[[...]]` no longer resolves.
+     * The engine answers with how many notes it rewrote to follow the new name, and that count is
+     * [renameNotice] — a quiet strip, never a dialog. Links are what the Backlinks pane lists, so it
+     * is re-read rather than left naming a path that no longer exists.
      */
     fun renameNote(title: String) {
         val active = client ?: return
@@ -1324,16 +1325,19 @@ class OnyxDesktopState(
                 if (!isCurrent(mine)) return@launch
                 notes = notesInPaneOrder(listed.notes)
                 val fresh = notes.firstOrNull { it.path == renamed.path } ?: renamed.note
-                refreshTab(renamed.path, fresh)
-                if (selected?.path == renamed.path) {
+                // The file moved: the tab is the one that held the old path, and it keeps its place.
+                val previous = renamed.previousPath ?: target.path
+                val wasActive = selected?.path == previous
+                refreshTab(previous, fresh)
+                if (wasActive) {
                     selected = fresh
                     note = renamed
                 }
                 renaming = false
                 renameTarget = null
                 renameBusy = false
-                renameNotice = renamed.brokenLinks.takeIf { it > 0 }?.let(::brokenLinksNotice)
-                if (selected?.path == renamed.path) reloadBacklinks(active, fresh, mine)
+                renameNotice = renamedNotice(renamed.title, renamed.rewritten, renamed.brokenLinks)
+                if (wasActive) reloadBacklinks(active, fresh, mine)
                 // The graph is the pane's other view of the same note, so its labels follow.
                 if (notePaneMode == NotePaneMode.Graph) loadGraph()
             } catch (failure: CancellationException) {
@@ -1622,4 +1626,20 @@ private fun describe(failure: Exception): String = when (failure) {
 internal fun brokenLinksNotice(count: Int): String = when (count) {
     1 -> "1 note now has a link that no longer resolves."
     else -> "$count notes now have a link that no longer resolves."
+}
+
+/**
+ * The one sentence a rename leaves behind: the new title, and how many notes followed it.
+ *
+ * It reports what the engine did rather than warning about what it left broken, so a rename that
+ * updated three notes says so and a rename that needed no other edit still confirms the new name.
+ * A rename that could not make every reference resolve appends that, in the same quiet voice.
+ */
+internal fun renamedNotice(title: String, rewritten: Int, brokenLinks: Int): String {
+    val updated = when (rewritten) {
+        0 -> "Renamed $title."
+        1 -> "Renamed $title; 1 note updated."
+        else -> "Renamed $title; $rewritten notes updated."
+    }
+    return if (brokenLinks > 0) "$updated ${brokenLinksNotice(brokenLinks)}" else updated
 }

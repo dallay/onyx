@@ -33,7 +33,7 @@ La demo incluye seis notas y seis relaciones. Profile Tailors y Cortex usan Kotl
 ./target/debug/onyx -w /tmp/onyx-demo graph "Mi proyecto"
 ```
 
-`new` crea la nota en la raíz de notas y asigna un ID persistente a cada archivo; si el directorio no existe, lo crea, y es el único comando que lo hace. Con `--notes-root <DIR>` la nota nace dentro de ese subdirectorio, que también se crea si falta. `edit` abre el Markdown desde esa misma raíz en el ejecutable indicado por `--editor`, `VISUAL` o `EDITOR`, con `vi` como valor por defecto. Si el editor necesita argumentos, puedes pasar la ruta de un script que lo invoque. También puedes editar los archivos directamente. Para crear una relación en una nota existente, añádela al campo `relations` y guarda el archivo.
+`new` crea la nota en la raíz de notas con el nombre de archivo que dicta el título y le asigna un ID persistente; si el directorio no existe, lo crea, y es el único comando que lo hace. El nombre es el título en minúsculas, con los acentos desplegados y todo lo que no sea una letra o un dígito reducido a un `-` (sin repetirlos ni dejarlos en los extremos), recortado a 64 caracteres: `Kotlin JVM` escribe `kotlin-jvm.md` y `Diseño Ágil: café & código / 2024` escribe `diseno-agil-cafe-codigo-2024.md`. Un título que no deja nada con lo que nombrar el archivo —vacío o solo signos— se rechaza con `Error: A note title needs a letter or a number` y no escribe nada. Si el nombre ya existe no se sobrescribe nada: la nota siguiente es `kotlin-jvm-2.md`, después `kotlin-jvm-3.md`, y así sucesivamente. Con `--notes-root <DIR>` la nota nace dentro de ese subdirectorio, que también se crea si falta. `edit` abre el Markdown desde esa misma raíz en el ejecutable indicado por `--editor`, `VISUAL` o `EDITOR`, con `vi` como valor por defecto. Si el editor necesita argumentos, puedes pasar la ruta de un script que lo invoque. También puedes editar los archivos directamente. Para crear una relación en una nota existente, añádela al campo `relations` y guarda el archivo.
 
 ```markdown
 ---
@@ -49,7 +49,7 @@ relations:
 Prototipo local.
 ```
 
-Un destino puede ser un ID, un nombre de nota o una ruta relativa a la raíz de notas. Usa el ID para conservar la referencia al cambiar el título o mover el archivo. Las notas sin frontmatter usan el nombre del archivo como título y el tipo `Note`. Los tipos y predicados son abiertos. La búsqueda literal y los filtros ignoran mayúsculas y minúsculas. El motor modela cinco claves del frontmatter (`id`, `title`, `type`, `tags` y `relations`); las demás no las interpreta, pero tampoco las pierde: `set-body` las conserva byte a byte y `show --json` las publica en el campo `frontmatter`.
+Un destino puede ser un ID, un nombre de nota o una ruta relativa a la raíz de notas. Usa el ID cuando la referencia no deba depender de un nombre: un renombrado reescribe los `[[enlaces]]` y las `relations`, pero nunca toca un ID. Las notas sin frontmatter usan el nombre del archivo como título y el tipo `Note`. Los tipos y predicados son abiertos. La búsqueda literal y los filtros ignoran mayúsculas y minúsculas. El motor modela cinco claves del frontmatter (`id`, `title`, `type`, `tags` y `relations`); las demás no las interpreta, pero tampoco las pierde: `set-body` las conserva byte a byte y `show --json` las publica en el campo `frontmatter`.
 
 `check` comprueba el frontmatter, los IDs duplicados y los destinos que falten o tengan varias coincidencias. Devuelve un código de error si hay incidencias. Las demás consultas muestran los avisos y operan sobre los datos que pudieron leer y resolver. El cuerpo de una nota también crea relaciones: cada `[[Destino]]` escrito en el texto añade una relación `LINKS`, de modo que `graph <nota> --direction incoming --predicate links` lista las notas que la enlazan. Los destinos entre acentos graves o dentro de un bloque de código no cuentan, y los enlaces del cuerpo y los del frontmatter conviven en el mismo grafo.
 
@@ -57,7 +57,7 @@ Un destino puede ser un ID, un nombre de nota o una ruta relativa a la raíz de 
 
 ## Salida JSON
 
-La bandera global `--json` sustituye el texto por un objeto JSON de una sola línea, pensado para un cliente de escritorio que consume el motor por un subproceso. Funciona con `check`, `list`, `search`, `graph`, `shared`, `backlinks`, `show`, `rename` y `delete`; `new` y `edit` no la usan, y `serve` la acepta pero la ignora porque su salida ya es JSON. En `rename` y `delete` el objeto es el mismo que responde el protocolo, y el aviso de enlaces rotos viaja dentro de `broken_links` en vez de por la salida de error. Sin la bandera, cada comando imprime exactamente lo mismo que antes, incluidos los avisos `Warning:` en la salida de error.
+La bandera global `--json` sustituye el texto por un objeto JSON de una sola línea, pensado para un cliente de escritorio que consume el motor por un subproceso. Funciona con `check`, `list`, `search`, `graph`, `shared`, `backlinks`, `show`, `rename` y `delete`; `new` y `edit` no la usan, y `serve` la acepta pero la ignora porque su salida ya es JSON. En `rename` y `delete` el objeto es el mismo que responde el protocolo: `rename` publica además `previous_path`, `rewritten` y `rewritten_paths`, y el aviso de enlaces rotos viaja dentro de `broken_links` en vez de por la salida de error. Sin la bandera, cada comando imprime exactamente lo mismo que antes, incluidos los avisos `Warning:` en la salida de error.
 
 Una nota se serializa como `{id, title, kind, path, tags}`: `id` vale `null` si el frontmatter no declara ninguno y `path` es la ruta relativa a la raíz de notas, con `/` como separador. Todas las respuestas llevan `warnings` en el nivel superior, así que un cliente ve los destinos que faltan o son ambiguos en un solo sitio. Con `--json` no se escribe ninguna línea `Warning:`; los errores de resolución siguen saliendo en la salida de error con el mismo código de salida que el modo de texto. Una raíz de notas ausente o que no es un directorio también es un fallo en este modo: no se imprime ningún objeto en la salida estándar, el mensaje sale en la salida de error y el código de salida no es cero.
 
@@ -68,7 +68,7 @@ Una nota se serializa como `{id, title, kind, path, tags}`: `id` vale `null` si 
 | `show` | los campos de la nota, `source` con el Markdown original, `links` con los destinos `[[...]]` del cuerpo y `frontmatter` con todas las claves del bloque, modeladas o no |
 | `graph` | `{edges, warnings}`, y cada arista es `{source, predicate, target}` con notas en los dos extremos |
 | `backlinks` | `{backlinks, warnings}`, y cada entrada es `{source, predicate}`: la nota que apunta y la relación con la que lo hace |
-| `rename` | la nota en la forma de `show` más `broken_links` con las notas cuyo enlace dejó de resolver |
+| `rename` | la nota en la forma de `show` más `previous_path` (la ruta que tenía), `rewritten` y `rewritten_paths` (las notas reescritas) y `broken_links` |
 | `delete` | `{path, trashed, warnings}`, con la ruta que tenía la nota y la de la papelera relativa al vault |
 
 ```sh
@@ -122,25 +122,32 @@ printf 'Cuerpo nuevo.\n' | ./target/debug/onyx -w /tmp/onyx-demo set-body "Mi pr
 
 ## Renombrar y borrar notas
 
-`rename` cambia el `title` del frontmatter y nada más: el archivo conserva su nombre, su `id` y todas las demás claves byte a byte, y la escritura es atómica. Imprime la ruta relativa que la nota conserva.
+`rename` hace lo que hace Obsidian: el archivo pasa a llamarse como el título nuevo, la clave `title` lo sigue si la nota tiene una, y **todos los enlaces que apuntaban a la nota se reescriben**. La escritura de cada archivo es atómica. Imprime la ruta relativa que la nota tiene ahora.
 
 ```sh
 ./target/debug/onyx -w /tmp/onyx-demo rename "Mi proyecto" "Mi primer proyecto"
+# mi-primer-proyecto.md
 ```
 
-Lo que **no** hace es reescribir los `[[enlaces]]` de las otras notas: eso es una función más grande, con sus propios riesgos, y fingir que existe rompería referencias en silencio. En su lugar cuenta las notas que tenían un enlace que resolvía antes del renombrado y ya no resuelve, y lo dice en la salida de error para que se pueda actuar:
+El nombre nuevo sigue la misma regla que `new`, y nunca pisa un archivo que ya exista: `kotlin-jvm.md` pasa a `kotlin-jvm-2.md` si el primero está ocupado. El nombre se resuelve dentro de la carpeta de la nota, así que un renombrado nunca la mueve de sitio. El `id` no cambia nunca: sigue siendo la referencia estable que el frontmatter guarda.
+
+Los enlaces que se reescriben son los que **resolvían a esta nota antes del renombrado**, en el cuerpo y en el `target` de las `relations` del frontmatter, en cualquiera de sus formas: `[[Kotlin]]`, `[[Kotlin|el lenguaje]]` (el alias se conserva), `[[Kotlin#Uso]]` y `[[Kotlin^bloque]]` (el sufijo se conserva), y también cuando el destino es una ruta o el nombre del archivo sin extensión (`[[tech/kotlin]]` pasa a `[[tech/kotlin-jvm]]`). Un `[[Kotlin]]` que apuntaba a otra nota, o que ya estaba roto, no se toca: solo cambia lo que resolvía aquí. Los enlaces se editan como texto, nunca reconstruyendo el documento, así que las claves que el motor no modela, los finales de línea (incluido CRLF) y el formato del cuerpo quedan byte a byte como estaban. Los `[[enlaces]]` dentro de un bloque de código o entre acentos graves tampoco se tocan, igual que en el grafo.
+
+El renombrado escribe primero el archivo movido y después las notas que lo enlazan. Si una escritura falla, se detiene y responde con la lista exacta de lo que sí cambió y lo que no, para que un renombrado a medias nunca sea silencioso:
 
 ```
-Warning: 2 notes now have a link that does not resolve.
+Error: Rename stopped: Permission denied (os error 13). The note is kotlin-jvm.md (was k1.md). Changed: kotlin-jvm.md; not changed: cortex.md, profile.md
 ```
 
-El recuento es de notas, no de enlaces, y solo incluye lo que este renombrado rompió. Un enlace puede seguir resolviendo por otra vía aunque el título cambie: el resolutor busca el título, el nombre del archivo sin extensión y la ruta, así que renombrar el título de `alpine.md` no rompe `[[Alpine]]`. Una nota sin `title` en el frontmatter recibe la clave al final de su bloque; una nota sin frontmatter recibe el bloque mínimo que puede contener el título y su texto no se toca. Un título vacío se rechaza con `Error: A note needs a title` y el archivo no se escribe.
+Una nota sin `title` en el frontmatter no recibe la clave: su título es el nombre del archivo, que es justo lo que el renombrado cambia, así que el archivo se mueve y su bloque queda intacto. Una nota nombrada con un uuid sigue funcionando sin tocarla y gana un nombre propio la primera vez que se renombra. Un título vacío se rechaza con `Error: A note needs a title`, y uno sin letras ni números con `Error: A note title needs a letter or a number`; en los dos casos no se escribe nada.
+
+`broken_links` sigue existiendo y cuenta las notas que tienen un enlace al nombre nuevo que aun así no resuelve —una ambigüedad con otra nota, por ejemplo—; cuando el renombrado puede reescribirlo todo vale `0`, y en la CLI el aviso `Warning: ...` solo aparece si no lo es.
 
 `delete` **nunca borra una nota**: mueve el archivo a `<vault>/.trash/<timestamp>-<ruta relativa>` y conserva sus bytes intactos. La ruta relativa se mantiene, así que dos notas con el mismo nombre de archivo en carpetas distintas no colisionan, y el sello de tiempo (UTC, `AAAA-MM-DDTHHMMSS`) separa dos borrados de la misma ruta. La papelera vive en el vault, no en la raíz de notas: con `--notes-root notes`, un borrado acaba en `<workspace>/.trash/...` y la raíz de notas no guarda copia. El movimiento es un `rename` del sistema de archivos, nunca una copia, así que si falla la nota original sigue donde estaba y el comando termina con error. `delete` imprime la ruta de la papelera relativa al vault:
 
 ```sh
 ./target/debug/onyx -w /tmp/onyx-demo delete "Mi primer proyecto"
-# .trash/2026-06-01T120000-<id>.md
+# .trash/2026-06-01T120000-mi-primer-proyecto.md
 ```
 
 Se rechazan las rutas que se salen de la raíz de notas y una raíz de notas que quede fuera del vault, porque mover una nota a un vault del que no salió no es un borrado. Con `--json`, los dos comandos publican el mismo objeto que el protocolo (ver más abajo).
@@ -155,13 +162,20 @@ El comando `set-body` también existe en el protocolo. Escribe el cuerpo y respo
 
 Tras guardar, la caché de esa nota se invalida antes de reindexar, así que una reescritura del mismo tamaño jamás devuelve el contenido que se acaba de sustituir. Si la nota no existe o falta `body`, la respuesta es `ok: false` con el motivo y el archivo no se toca.
 
-`rename` cambia el `title` del frontmatter y nada más, y responde con la nota en la misma forma que `show` más `broken_links`:
+`rename` mueve el archivo, actualiza su `title` y reescribe los enlaces que apuntaban a la nota, y responde con la nota en la misma forma que `show` más lo que cambió a su alrededor:
 
 ```json
 {"id": 9, "cmd": "rename", "note": "Mi proyecto", "title": "Mi primer proyecto"}
 ```
 
-La respuesta publica `id`, `title`, `kind`, `path`, `tags`, `source`, `links`, `frontmatter`, `broken_links` y `warnings`, leídos del archivo que se acaba de escribir. `broken_links` cuenta las notas que tenían un enlace que resolvía antes y ya no resuelve; no reescribe ningún enlace. Un título vacío o una nota que no existe responden `ok: false` y el archivo no se toca.
+```json
+{"id": 9, "ok": true, "result": {"id": "mi-proyecto", "title": "Mi primer proyecto", "kind": "Project",
+  "path": "mi-primer-proyecto.md", "previous_path": "mi-proyecto.md", "tags": ["backend"],
+  "source": "---\nid: mi-proyecto\n...", "links": [], "frontmatter": {},
+  "rewritten": 2, "rewritten_paths": ["cortex.md", "profile.md"], "broken_links": 0, "warnings": []}}
+```
+
+La respuesta publica `id`, `title`, `kind`, `path`, `tags`, `source`, `links`, `frontmatter`, `previous_path`, `rewritten`, `rewritten_paths`, `broken_links` y `warnings`, leídos del archivo que se acaba de escribir. `previous_path` es la ruta que la nota tenía, que es la que un cliente todavía tiene abierta en una pestaña; `rewritten` y `rewritten_paths` son las **otras** notas cuyo texto cambió para seguir al nombre nuevo, ordenadas por ruta; `broken_links` cuenta las notas con un enlace al nombre nuevo que aun así no resuelve. Un título vacío, una nota que no existe o una escritura que falló a medias responden `ok: false` con el motivo y, en el último caso, la lista de archivos cambiados y no cambiados.
 
 `delete` mueve la nota a `<vault>/.trash` y responde con lo que se movió:
 
@@ -181,7 +195,7 @@ El archivo conserva sus bytes; solo cambia de sitio. La nota desaparece del árb
 {"id": 8, "cmd": "create", "title": "Mi proyecto", "type": "Project", "tags": ["backend"], "body": "Prototipo local.\n"}
 ```
 
-Un título vacío, un `type` en blanco, unos `tags` que no son un array de cadenas o una petición sin `title` responden `ok: false` con el motivo y no crean ningún archivo. Un título repetido no es un problema: el motor nombra los archivos por su id, así que dos notas pueden llamarse igual y cada una conserva su propia ruta. La respuesta es el archivo que acaba de escribirse — `id`, `title`, `kind`, `path`, `tags`, `source`, `links`, `frontmatter` y `warnings` —, no una suposición de lo que contendrá.
+Un título vacío, un título que no deja nada con lo que nombrar el archivo, un `type` en blanco, unos `tags` que no son un array de cadenas o una petición sin `title` responden `ok: false` con el motivo y no crean ningún archivo. Un título repetido no es un problema: la segunda nota se llama `<nombre>-2.md` en vez de pisar a la primera, así que dos notas pueden llamarse igual y cada una conserva su propia ruta. La respuesta es el archivo que acaba de escribirse — `id`, `title`, `kind`, `path`, `tags`, `source`, `links`, `frontmatter` y `warnings` —, no una suposición de lo que contendrá.
 
 
 `onyx serve` atiende un cliente de escritorio sin volver a leer el espacio en cada consulta. El proceso vive hasta que se cierra su entrada estándar y entonces termina con código 0. El protocolo es JSON por líneas: cada línea de la entrada es una petición y genera exactamente una línea de respuesta, en el mismo orden. Por la salida estándar solo salen respuestas; los diagnósticos van a la salida de error.

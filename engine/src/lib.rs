@@ -6,6 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::error::Error;
 use std::fs;
 use std::io::Write;
+use std::ops::Range;
 use std::path::{Component, Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 use tempfile::NamedTempFile;
@@ -217,6 +218,11 @@ impl Graph {
         let target = wiki_target
             .map(|name| name.split('|').next().unwrap())
             .unwrap_or(reference);
+        // A wikilink may carry a heading or a block after `#` or `^`, and still names this note.
+        let target = match wiki_target {
+            Some(_) => link_name(target),
+            None => target,
+        };
         let key = normalize(target);
         // Wikilinks refer to note names or paths. Bare references may use explicit IDs.
         let matches = if wiki_target.is_some() {
@@ -234,7 +240,7 @@ impl Graph {
     }
 
     fn resolve_body_link(&self, name: &str) -> Result<usize> {
-        match self.references.get(&normalize(name)) {
+        match self.references.get(&normalize(link_name(name))) {
             Some(matches) if matches.len() == 1 => Ok(*matches.first().unwrap()),
             Some(matches) => {
                 Err(format!("Ambiguous note {name:?}: {}", self.paths(matches)).into())
@@ -458,41 +464,132 @@ impl Vault {
         Ok(())
     }
 
-    /// Change the `title` of one note and nothing else, and report the links that stopped working.
+    /// Rename one note the way Obsidian does: the file takes the new title's name, the `title` key
+    /// follows it, and every reference that resolved to the note is rewritten to the new name.
     ///
-    /// The file keeps its name, its id and every other byte: only the `title` entry of the block is
-    /// replaced (see [`set_title`]), so the keys the engine does not model survive the write. The
-    /// notes that link to the old title are **not** rewritten — that is a larger feature with its
-    /// own risks — so the answer counts the notes whose link resolved before this rename and does
-    /// not now, which is what the window needs to say plainly that some links broke.
+    /// The references are edited as text, never by re-serialising a document, so the keys the engine
+    /// does not model, the line endings and every other byte of the files it touches survive. Only a
+    /// reference that **resolved to this note before the rename** changes: one that pointed at
+    /// another note, or at nothing, is left exactly as it was. The note's `title` entry is updated
+    /// only when it has one — a note without one is named by its file name, which is what moved.
+    ///
+    /// A write that fails stops the rename and answers with the files already changed and the ones
+    /// that were not, so a partial rename is never silent.
     pub fn rename(&mut self, reference: &str, title: &str) -> Result<Renamed> {
         let title = title.trim();
         if title.is_empty() {
             return Err("A note needs a title".into());
         }
+        let slug = note_file_name(title)?;
         self.refresh()?;
-        let (relative_path, resolved_before) = {
+
+        // Everything the rename needs from the vault before it writes anything: which note it is,
+        // where its file goes, and the new text of every file whose references point at it.
+        let (previous_path, new_path, pending) = {
             let graph = self.graph();
             let index = graph.resolve(reference)?;
-            // Every (note, link) pair that resolves now, so the count afterwards is the links this
-            // rename broke rather than the ones the vault already had broken.
-            let resolved_before = graph
-                .notes
-                .iter()
-                .flat_map(|note| {
-                    note.links
-                        .iter()
-                        .filter(|link| graph.resolve_body_link(link).is_ok())
-                        .map(|link| (note.relative_path.clone(), link.clone()))
-                })
-                .collect::<BTreeSet<_>>();
-            (graph.notes[index].relative_path.clone(), resolved_before)
+            let previous_path = graph.notes[index].relative_path.clone();
+            let new_path = free_note_path(&self.root, graph, &previous_path, &slug)?;
+            let new_stem = stem_of(&new_path);
+            let mut pending: Vec<(String, String)> = Vec::new();
+            for (position, note) in graph.notes.iter().enumerate() {
+                let mut source = note.source.clone();
+                if position == index {
+                    if let Some(retitled) = retitle(&source, title)? {
+                        source = retitled;
+                    }
+                }
+                if let Some(rewritten) = rewrite_references(&source, |name| {
+                    if !graph
+                        .resolve_body_link(name)
+                        .is_ok_and(|found| found == index)
+                    {
+                        // It pointed somewhere else, or nowhere: this rename did not name it.
+                        return None;
+                    }
+                    let renamed = reference_after_rename(name, &new_stem);
+                    (normalize(&renamed) != normalize(name)).then_some(renamed)
+                }) {
+                    source = rewritten;
+                }
+                if source != note.source {
+                    pending.push((note.relative_path.clone(), source));
+                }
+            }
+            (previous_path, new_path, pending)
         };
 
-        set_title(&self.root.join(&relative_path), title)?;
-        self.invalidate(&relative_path);
-        self.refresh()?;
+        let ours = pending
+            .iter()
+            .find(|(path, _)| path == &previous_path)
+            .map(|(_, source)| source.clone());
+        let others: Vec<(String, String)> = pending
+            .into_iter()
+            .filter(|(path, _)| path != &previous_path)
+            .collect();
 
+        // The file moves first, so the name the other notes are being rewritten to exists before
+        // any of them says it. A failure from here on names what changed and what did not.
+        let root = self.root.clone();
+        let moved = previous_path != new_path;
+        let mut changed: Vec<String> = Vec::new();
+        let untouched = || -> Vec<String> { others.iter().map(|(path, _)| path.clone()).collect() };
+        if moved {
+            if let Err(error) = fs::rename(root.join(&previous_path), root.join(&new_path)) {
+                return Err(stop_rename(
+                    &error.to_string(),
+                    &previous_path,
+                    &new_path,
+                    false,
+                    &changed,
+                    &untouched(),
+                ));
+            }
+            changed.push(new_path.clone());
+        }
+        if let Some(source) = &ours {
+            if let Err(error) = write_atomically(&root.join(&new_path), source) {
+                return Err(stop_rename(
+                    &error.to_string(),
+                    &previous_path,
+                    &new_path,
+                    moved,
+                    &changed,
+                    &untouched(),
+                ));
+            }
+            if !moved {
+                changed.push(new_path.clone());
+            }
+        }
+        for (position, (path, source)) in others.iter().enumerate() {
+            if let Err(error) = write_atomically(&root.join(path), source) {
+                let untouched = others[position..]
+                    .iter()
+                    .map(|(path, _)| path.clone())
+                    .collect::<Vec<_>>();
+                return Err(stop_rename(
+                    &error.to_string(),
+                    &previous_path,
+                    &new_path,
+                    moved,
+                    &changed,
+                    &untouched,
+                ));
+            }
+            changed.push(path.clone());
+        }
+
+        self.invalidate(&previous_path);
+        self.invalidate(&new_path);
+        self.refresh()?;
+        let new_stem = stem_of(&new_path);
+        let names = [
+            normalize(title),
+            normalize(&new_stem),
+            normalize(&new_path),
+            normalize(new_path.trim_end_matches(".md")),
+        ];
         let broken_links = {
             let graph = self.graph();
             graph
@@ -500,14 +597,21 @@ impl Vault {
                 .iter()
                 .filter(|note| {
                     note.links.iter().any(|link| {
-                        resolved_before.contains(&(note.relative_path.clone(), link.clone()))
-                            && graph.resolve_body_link(link).is_err()
+                        let name = link_name(link);
+                        names.contains(&normalize(name)) && graph.resolve_body_link(name).is_err()
                     })
                 })
                 .count()
         };
         Ok(Renamed {
-            relative_path,
+            rewritten: changed
+                .iter()
+                .filter(|path| *path != &new_path)
+                .cloned()
+                .collect(),
+            relative_path: new_path,
+            previous_path,
+            title: title.to_owned(),
             broken_links,
         })
     }
@@ -536,12 +640,96 @@ impl Vault {
     }
 }
 
-/// What a [`Vault::rename`] changed, and what it left behind.
+/// What a [`Vault::rename`] changed.
 pub struct Renamed {
-    /// The path the note keeps: a rename never touches the file name.
+    /// The path the note has now, relative to the notes root.
     pub relative_path: String,
-    /// Notes that had a link resolve before the rename and do not now, each counted once.
+    /// The path it had before, which is what a tab or an editor used to name.
+    pub previous_path: String,
+    /// The title the note answers to now.
+    pub title: String,
+    /// Every other note whose references were rewritten, sorted, relative to the notes root.
+    pub rewritten: Vec<String>,
+    /// Notes that have a reference to the new name that still does not resolve, each counted once.
     pub broken_links: usize,
+}
+
+/// Where a note's file goes when it is renamed after [slug], and what an existing name wins.
+///
+/// The new name sits beside the old one, so a renamed note never changes folder. A name another
+/// note or another file already holds is not taken: the same `-2`, `-3` … numbering a create uses
+/// asks for the next free one, and a name that is already the note's own is left alone.
+fn free_note_path(
+    root: &Path,
+    graph: &Graph,
+    previous_path: &str,
+    slug: &str,
+) -> Result<String> {
+    let directory = match previous_path.rfind('/') {
+        Some(slash) => &previous_path[..=slash],
+        None => "",
+    };
+    for attempt in 0..MAX_NAME_ATTEMPTS {
+        let candidate = format!("{directory}{}", file_with_number(slug, attempt));
+        if candidate == previous_path {
+            return Ok(candidate);
+        }
+        let taken = graph
+            .notes
+            .iter()
+            .any(|note| note.relative_path == candidate)
+            || root.join(&candidate).exists();
+        if !taken {
+            return Ok(candidate);
+        }
+    }
+    Err(format!("Cannot find a free file name for {slug:?}").into())
+}
+
+/// The name [name] becomes after a note's file is renamed to [new_stem].
+///
+/// The reference keeps the shape it was written in: a bare name becomes the new stem, which is the
+/// shortest name that resolves, and a path keeps its folder and its `.md`.
+fn reference_after_rename(name: &str, new_stem: &str) -> String {
+    let Some(slash) = name.rfind('/') else {
+        return new_stem.to_owned();
+    };
+    let file = &name[slash + 1..];
+    let extension = if file.to_lowercase().ends_with(".md") {
+        ".md"
+    } else {
+        ""
+    };
+    format!("{}{new_stem}{extension}", &name[..=slash])
+}
+
+/// The failure of a write half-way through a rename, naming every file on both sides of it.
+fn stop_rename(
+    cause: &str,
+    previous_path: &str,
+    new_path: &str,
+    moved: bool,
+    changed: &[String],
+    untouched: &[String],
+) -> Box<dyn Error> {
+    let describe = |paths: &[String]| {
+        if paths.is_empty() {
+            "none".to_owned()
+        } else {
+            paths.join(", ")
+        }
+    };
+    let note = if moved {
+        format!("The note is {new_path} (was {previous_path}).")
+    } else {
+        format!("The note is still {previous_path}.")
+    };
+    format!(
+        "Rename stopped: {cause}. {note} Changed: {}; not changed: {}",
+        describe(changed),
+        describe(untouched)
+    )
+    .into()
 }
 
 /// What [`Vault::delete`] moved, and where it landed.
@@ -711,15 +899,16 @@ pub fn create_note_at(
     if nonempty(metadata.kind.as_deref()).is_none() {
         return Err("A note needs a type".into());
     }
+    // The title names the file, the way a note is named in Obsidian: the id is what the vault
+    // keeps in the frontmatter and refers to when a name changes.
+    let file_name = note_file_name(metadata.title.as_deref().unwrap_or_default())?;
 
-    let id = Uuid::new_v4().to_string();
-    metadata.id = Some(id.clone());
+    metadata.id = Some(Uuid::new_v4().to_string());
     let root = notes_path(workspace, notes_root);
     fs::create_dir_all(&root)?;
     if !root.symlink_metadata()?.is_dir() {
         return Err(format!("{} must be a directory", root.display()).into());
     }
-    let path = root.join(format!("{id}.md"));
     let mut temporary = NamedTempFile::new_in(&root)?;
     let yaml = serde_saphyr::to_string(&metadata)?;
     writeln!(
@@ -728,8 +917,136 @@ pub fn create_note_at(
         yaml.trim_end_matches('\n')
     )?;
     temporary.as_file().sync_all()?;
-    temporary.persist_noclobber(&path)?;
+    let (path, _) = persist_named(temporary, &root, &file_name)?;
     Ok(path)
+}
+
+/// Move [temporary] into [root] as `<file_name>.md`, adding a number until nothing is there.
+///
+/// A note never replaces another one: the first `file_name.md` wins, the next becomes
+/// `file_name-2.md`, then `file_name-3.md`, and so on. The write is still a rename of a synced
+/// temporary file, so a create is either on disk whole or not at all.
+fn persist_named(
+    mut temporary: NamedTempFile,
+    root: &Path,
+    file_name: &str,
+) -> Result<(PathBuf, fs::File)> {
+    for attempt in 0..MAX_NAME_ATTEMPTS {
+        let path = root.join(file_with_number(file_name, attempt));
+        match temporary.persist_noclobber(&path) {
+            Ok(file) => return Ok((path, file)),
+            // The name is taken: the same temporary file asks for the next free one.
+            Err(error) if error.error.kind() == std::io::ErrorKind::AlreadyExists => {
+                temporary = error.file;
+            }
+            Err(error) => return Err(error.error.into()),
+        }
+    }
+    Err(format!("Cannot find a free file name for {file_name:?}").into())
+}
+
+/// How many numbered spellings of one name a create or a rename will try before giving up.
+const MAX_NAME_ATTEMPTS: u32 = 10_000;
+
+/// `<name>.md` for the first attempt, `<name>-2.md`, `<name>-3.md` … for the ones after it.
+fn file_with_number(name: &str, attempt: u32) -> String {
+    match attempt {
+        0 => format!("{name}.md"),
+        number => format!("{name}-{}.md", number + 1),
+    }
+}
+
+/// The file name a title asks for, or the refusal that says why no file can carry it.
+fn note_file_name(title: &str) -> Result<String> {
+    slug(title).ok_or_else(|| "A note title needs a letter or a number".into())
+}
+
+/// The longest file name, in characters, that a title becomes.
+const SLUG_MAX_CHARS: usize = 64;
+
+/// The file name a title becomes: lowercase, accents folded, everything that is not a letter or a
+/// digit collapsed into a single `-` and trimmed, capped at [`SLUG_MAX_CHARS`].
+///
+/// `None` when the title holds nothing a file name can be made of, so an empty or all-punctuation
+/// title is refused instead of becoming a meaningless `-.md`.
+pub fn slug(title: &str) -> Option<String> {
+    let mut slug = String::with_capacity(title.len());
+    let mut separator = false;
+    for character in title.chars() {
+        let folded = match character {
+            'æ' | 'Æ' => "ae".to_owned(),
+            'œ' | 'Œ' => "oe".to_owned(),
+            'ß' => "ss".to_owned(),
+            'þ' | 'Þ' => "th".to_owned(),
+            other => fold_accent(other).unwrap_or(other).to_lowercase().collect(),
+        };
+        for character in folded.chars() {
+            if character.is_alphanumeric() {
+                if separator && !slug.is_empty() {
+                    slug.push('-');
+                }
+                separator = false;
+                slug.push(character);
+            } else {
+                separator = true;
+            }
+        }
+    }
+    if slug.chars().count() > SLUG_MAX_CHARS {
+        slug = slug.chars().take(SLUG_MAX_CHARS).collect();
+        while slug.ends_with('-') {
+            slug.pop();
+        }
+    }
+    (!slug.is_empty()).then_some(slug)
+}
+
+/// The ASCII spelling of an accented Latin letter, or `None` for every other character.
+///
+/// Latin-1 Supplement and Latin Extended-A cover the names a note realistically carries, and a
+/// table keeps the engine free of a Unicode normalisation dependency for one file name.
+fn fold_accent(character: char) -> Option<char> {
+    Some(match character {
+        'à' | 'á' | 'â' | 'ã' | 'ä' | 'å' | 'ā' | 'ă' | 'ą' => 'a',
+        'À' | 'Á' | 'Â' | 'Ã' | 'Ä' | 'Å' | 'Ā' | 'Ă' | 'Ą' => 'a',
+        'ç' | 'ć' | 'ĉ' | 'ċ' | 'č' => 'c',
+        'Ç' | 'Ć' | 'Ĉ' | 'Ċ' | 'Č' => 'c',
+        'ď' | 'đ' | 'ð' => 'd',
+        'Ď' | 'Đ' | 'Ð' => 'd',
+        'è' | 'é' | 'ê' | 'ë' | 'ē' | 'ĕ' | 'ė' | 'ę' | 'ě' => 'e',
+        'È' | 'É' | 'Ê' | 'Ë' | 'Ē' | 'Ĕ' | 'Ė' | 'Ę' | 'Ě' => 'e',
+        'ĝ' | 'ğ' | 'ġ' | 'ģ' => 'g',
+        'Ĝ' | 'Ğ' | 'Ġ' | 'Ģ' => 'g',
+        'ĥ' | 'ħ' => 'h',
+        'Ĥ' | 'Ħ' => 'h',
+        'ì' | 'í' | 'î' | 'ï' | 'ĩ' | 'ī' | 'ĭ' | 'į' | 'ı' => 'i',
+        'Ì' | 'Í' | 'Î' | 'Ï' | 'Ĩ' | 'Ī' | 'Ĭ' | 'Į' | 'İ' => 'i',
+        'ĵ' => 'j',
+        'Ĵ' => 'j',
+        'ķ' => 'k',
+        'Ķ' => 'k',
+        'ĺ' | 'ļ' | 'ľ' | 'ł' => 'l',
+        'Ĺ' | 'Ļ' | 'Ľ' | 'Ł' => 'l',
+        'ñ' | 'ń' | 'ņ' | 'ň' | 'ŉ' => 'n',
+        'Ñ' | 'Ń' | 'Ņ' | 'Ň' => 'n',
+        'ò' | 'ó' | 'ô' | 'õ' | 'ö' | 'ø' | 'ō' | 'ŏ' | 'ő' => 'o',
+        'Ò' | 'Ó' | 'Ô' | 'Õ' | 'Ö' | 'Ø' | 'Ō' | 'Ŏ' | 'Ő' => 'o',
+        'ŕ' | 'ŗ' | 'ř' => 'r',
+        'Ŕ' | 'Ŗ' | 'Ř' => 'r',
+        'ś' | 'ŝ' | 'ş' | 'š' | 'ſ' => 's',
+        'Ś' | 'Ŝ' | 'Ş' | 'Š' => 's',
+        'ţ' | 'ť' | 'ŧ' => 't',
+        'Ţ' | 'Ť' | 'Ŧ' => 't',
+        'ù' | 'ú' | 'û' | 'ü' | 'ũ' | 'ū' | 'ŭ' | 'ů' | 'ű' | 'ų' => 'u',
+        'Ù' | 'Ú' | 'Û' | 'Ü' | 'Ũ' | 'Ū' | 'Ŭ' | 'Ů' | 'Ű' | 'Ų' => 'u',
+        'ŵ' => 'w',
+        'Ŵ' => 'w',
+        'ý' | 'ÿ' | 'ŷ' => 'y',
+        'Ý' | 'Ÿ' | 'Ŷ' => 'y',
+        'ź' | 'ż' | 'ž' => 'z',
+        'Ź' | 'Ż' | 'Ž' => 'z',
+        _ => return None,
+    })
 }
 
 pub fn normalize(text: &str) -> String {
@@ -742,6 +1059,21 @@ pub fn matches_filter(value: &str, filter: Option<&str>) -> bool {
 
 fn nonempty(value: Option<&str>) -> Option<&str> {
     value.map(str::trim).filter(|text| !text.is_empty())
+}
+
+/// The note name a link target carries, without the `#heading` or `^block` that may follow it.
+fn link_name(target: &str) -> &str {
+    let end = target.find(['#', '^']).unwrap_or(target.len());
+    target[..end].trim()
+}
+
+/// The file name a relative path ends with, without its `.md`.
+fn stem_of(relative_path: &str) -> String {
+    Path::new(relative_path)
+        .file_stem()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .into_owned()
 }
 
 struct Split {
@@ -837,15 +1169,21 @@ pub fn set_body(note_path: &Path, body: &str) -> Result<()> {
 }
 
 /// Replace the `title` of an existing note, preserving every other byte of the file.
+pub fn set_title(note_path: &Path, title: &str) -> Result<()> {
+    let original = fs::read_to_string(note_path)?;
+    let rewritten = set_title_source(&original, title)?;
+    write_atomically(note_path, &rewritten)
+}
+
+/// [original] with its `title` entry replaced, or added at the end of its block when it has none.
 ///
 /// The block is edited as text instead of being rebuilt from the model: the keys the engine does
 /// not model keep their order and their spelling, and so does the line ending the file was written
-/// with. A note without a `title` entry gains one at the end of its block; a note without a block
-/// gains the smallest one that can hold the title, and its text follows untouched.
-pub fn set_title(note_path: &Path, title: &str) -> Result<()> {
-    let original = fs::read_to_string(note_path)?;
+/// with. A note without a block gains the smallest one that can hold the title, and its text
+/// follows untouched.
+pub fn set_title_source(original: &str, title: &str) -> Result<String> {
     let entry = yaml_title(title)?;
-    let rewritten = match split_frontmatter(&original)? {
+    Ok(match split_frontmatter(original)? {
         Some(split) => {
             let block = &original[split.yaml.0..split.yaml.1];
             let line_ending = if block.contains("\r\n") { "\r\n" } else { "\n" };
@@ -865,8 +1203,33 @@ pub fn set_title(note_path: &Path, title: &str) -> Result<()> {
             let entry = entry.replace('\n', line_ending);
             format!("---{line_ending}{entry}{line_ending}---{line_ending}{line_ending}{original}")
         }
+    })
+}
+
+/// [source] with its `title` entry set to [title], and `None` when it has no such entry.
+///
+/// A note without a `title` key is named by its file name, which is exactly what a rename moves: a
+/// key it never had is not invented for it.
+fn retitle(source: &str, title: &str) -> Result<Option<String>> {
+    let has_title = match split_frontmatter(source)? {
+        Some(split) => block_has_title(&source[split.yaml.0..split.yaml.1]),
+        None => false,
     };
-    write_atomically(note_path, &rewritten)
+    if !has_title {
+        return Ok(None);
+    }
+    set_title_source(source, title).map(Some)
+}
+
+/// Whether a frontmatter block carries a top-level `title` key.
+fn block_has_title(block: &str) -> bool {
+    block.split_inclusive('\n').any(|line| {
+        let text = line.trim_end_matches(['\r', '\n']);
+        !text.is_empty()
+            && !text.starts_with(' ')
+            && !text.starts_with('\t')
+            && is_title_key(text)
+    })
 }
 
 /// The `title: ...` entry for [title], as YAML writes it, without its final line ending.
@@ -953,14 +1316,183 @@ fn write_atomically(note_path: &Path, contents: &str) -> Result<()> {
     Ok(())
 }
 
-/// The payload of a `rename`: the note as it now reads, with the count of links the rename broke.
-pub fn rename_payload<'a>(graph: &'a Graph, note: &'a Note, broken_links: usize) -> Payload<'a> {
+/// [source] with the name of every `[[...]]` reference [rewrite] answers for, and nothing else
+/// touched.
+///
+/// What is replaced is the name inside the brackets, so an alias (`[[a|b]]`), a heading (`[[a#b]]`),
+/// a block (`[[a^b]]`) and every other byte of the file — frontmatter keys, line endings, body
+/// formatting — stay exactly as they were. References are found in the body, skipping the code
+/// fences and the inline code the graph itself skips, and in the `relations` targets of the
+/// frontmatter. `None` when no reference changed, so an untouched note is never rewritten.
+fn rewrite_references(
+    source: &str,
+    mut rewrite: impl FnMut(&str) -> Option<String>,
+) -> Option<String> {
+    let split = split_frontmatter(source).ok().flatten();
+    let mut edits: Vec<(Range<usize>, String)> = Vec::new();
+    if let Some(split) = &split {
+        if let Some(relations) = relations_span(source, split) {
+            for span in wikilink_name_spans(&source[relations.clone()]) {
+                let start = relations.start + span.start;
+                if let Some(name) = rewrite(&source[start..relations.start + span.end]) {
+                    edits.push((start..relations.start + span.end, name));
+                }
+            }
+        }
+    }
+    let body = split.as_ref().map_or(0, |split| split.body);
+    for span in body_link_spans(&source[body..]) {
+        let start = body + span.start;
+        if let Some(name) = rewrite(&source[start..body + span.end]) {
+            edits.push((start..body + span.end, name));
+        }
+    }
+    if edits.is_empty() {
+        return None;
+    }
+    Some(apply_edits(source, edits))
+}
+
+/// [source] with [edits] applied in order, every byte they do not cover kept as it was.
+fn apply_edits(source: &str, mut edits: Vec<(Range<usize>, String)>) -> String {
+    edits.sort_by_key(|(range, _)| range.start);
+    let mut rewritten = String::with_capacity(source.len());
+    let mut cursor = 0;
+    for (range, replacement) in edits {
+        if range.start < cursor || range.end > source.len() {
+            continue;
+        }
+        rewritten.push_str(&source[cursor..range.start]);
+        rewritten.push_str(&replacement);
+        cursor = range.end;
+    }
+    rewritten.push_str(&source[cursor..]);
+    rewritten
+}
+
+/// The byte range of the `relations` value inside the block [split] describes.
+///
+/// The value starts at the key's own line, so a flow sequence on that line is included, and runs to
+/// the next top-level key. Keys are read as `key:` at column zero, quoted or not.
+fn relations_span(source: &str, split: &Split) -> Option<Range<usize>> {
+    let block = &source[split.yaml.0..split.yaml.1];
+    let mut offset = 0;
+    let mut start = None;
+    for line in block.split_inclusive('\n') {
+        let text = line.trim_end_matches(['\r', '\n']);
+        let top_level = !text.starts_with(' ') && !text.starts_with('\t');
+        match start {
+            Some(start) => {
+                if top_level && top_level_key(text).is_some() {
+                    return Some(start..split.yaml.0 + offset);
+                }
+            }
+            None => {
+                if top_level && top_level_key(text) == Some("relations") {
+                    start = Some(split.yaml.0 + offset);
+                }
+            }
+        }
+        offset += line.len();
+    }
+    start.map(|start| start..split.yaml.1)
+}
+
+/// The name a top-level frontmatter line names, quoted or not, or `None` for a line that is not one.
+fn top_level_key(line: &str) -> Option<&str> {
+    let (key, _) = line.split_once(':')?;
+    let key = key.trim();
+    if key.is_empty() || key.contains(['[', ']', '{', '}']) {
+        return None;
+    }
+    Some(key.trim_matches(['\'', '"']))
+}
+
+/// Where the name of each `[[...]]` sits in [text], alias, heading and block left out.
+fn wikilink_name_spans(text: &str) -> Vec<Range<usize>> {
+    let mut spans = Vec::new();
+    let mut cursor = 0;
+    while let Some(found) = text[cursor..].find("[[") {
+        let after = cursor + found + 2;
+        let Some(close) = text[after..].find("]]") else {
+            break;
+        };
+        let inner = &text[after..after + close];
+        let end = inner.find(['|', '#', '^']).unwrap_or(inner.len());
+        let name = inner[..end].trim();
+        if !name.is_empty() && !name.contains(['[', ']']) {
+            let lead = inner[..end].len() - inner[..end].trim_start().len();
+            spans.push(after + lead..after + lead + name.len());
+        }
+        cursor = after + close + 2;
+    }
+    spans
+}
+
+/// Where the name of each `[[...]]` in [body] sits, skipping the code the graph skips.
+///
+/// The fences and the inline code excluded here are the same ones [`body_links`] excludes, so a
+/// reference inside a code sample is never rewritten.
+fn body_link_spans(body: &str) -> Vec<Range<usize>> {
+    let mut spans = Vec::new();
+    let mut fenced = false;
+    let mut offset = 0;
+    for line in body.split_inclusive('\n') {
+        let trimmed = line.trim_start();
+        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
+            fenced = !fenced;
+            offset += line.len();
+            continue;
+        }
+        if !fenced {
+            for segment in code_free_segments(line) {
+                for span in wikilink_name_spans(&line[segment.clone()]) {
+                    spans.push(offset + segment.start + span.start..offset + segment.start + span.end);
+                }
+            }
+        }
+        offset += line.len();
+    }
+    spans
+}
+
+/// The ranges of [line] that are not inline code, as `split('`')` writes them.
+fn code_free_segments(line: &str) -> Vec<Range<usize>> {
+    let mut segments = Vec::new();
+    let mut start = 0;
+    let mut code = false;
+    for (index, byte) in line.bytes().enumerate() {
+        if byte != b'`' {
+            continue;
+        }
+        if code {
+            code = false;
+            start = index + 1;
+        } else {
+            if index > start {
+                segments.push(start..index);
+            }
+            code = true;
+        }
+    }
+    if !code && line.len() > start {
+        segments.push(start..line.len());
+    }
+    segments
+}
+
+/// The payload of a `rename`: the note as it now reads, where its file moved from, and every note
+/// whose references were rewritten to the new name.
+pub fn rename_payload<'a>(graph: &'a Graph, note: &'a Note, renamed: &'a Renamed) -> Payload<'a> {
     Payload::Rename(RenameResponse {
         note: NoteJson::of(note),
         source: &note.source,
         links: &note.links,
         frontmatter: &note.frontmatter,
-        broken_links,
+        previous_path: &renamed.previous_path,
+        rewritten: renamed.rewritten.len(),
+        rewritten_paths: &renamed.rewritten,
+        broken_links: renamed.broken_links,
         warnings: &graph.warnings,
     })
 }
@@ -1206,8 +1738,8 @@ pub struct BacklinksResponse<'a> {
     warnings: &'a [String],
 }
 
-/// The answer to `rename`: the note as it now reads, in the `show` shape, plus the count of notes
-/// whose links this rename stopped resolving.
+/// The answer to `rename`: the note as it now reads, in the `show` shape, plus where its file moved
+/// from and the notes whose references were rewritten to follow it.
 #[derive(Serialize)]
 pub struct RenameResponse<'a> {
     #[serde(flatten)]
@@ -1215,6 +1747,13 @@ pub struct RenameResponse<'a> {
     source: &'a str,
     links: &'a [String],
     frontmatter: &'a BTreeMap<String, Value>,
+    /// The path the note had before the rename, which is what a tab or an editor still names.
+    previous_path: &'a str,
+    /// How many other notes had their references rewritten.
+    rewritten: usize,
+    /// Their paths, relative to the notes root, sorted.
+    rewritten_paths: &'a [String],
+    /// How many notes still have a reference to the new name that does not resolve.
     broken_links: usize,
     warnings: &'a [String],
 }
@@ -1409,7 +1948,7 @@ fn create(vault: &mut Vault, request: &Value, id: &Value) -> Result<String> {
 }
 
 /// Rename one note through the same path the CLI uses and answer with the note as it now reads,
-/// in the `show` shape plus the count of notes whose links the rename stopped resolving.
+/// in the `show` shape plus where its file moved from and the notes that followed it.
 fn rename(vault: &mut Vault, request: &Value, id: &Value) -> Result<String> {
     let note = required(request, "rename", "note")?;
     let title = required(request, "rename", "title")?;
@@ -1428,7 +1967,7 @@ fn rename(vault: &mut Vault, request: &Value, id: &Value) -> Result<String> {
         result: Some(rename_payload(
             vault.graph(),
             &vault.graph().notes[index],
-            renamed.broken_links,
+            &renamed,
         )),
         error: None,
     };
@@ -1714,5 +2253,59 @@ Proyecto SaaS renovado.
             body_links(body),
             vec!["Kotlin", "Spring Boot", "kotlin"]
         );
+    }
+
+    #[test]
+    fn a_title_becomes_a_file_name_and_punctuation_alone_does_not() {
+        assert_eq!(slug("Kotlin JVM").as_deref(), Some("kotlin-jvm"));
+        assert_eq!(
+            slug("  Diseño Ágil: café & código / 2024  ").as_deref(),
+            Some("diseno-agil-cafe-codigo-2024")
+        );
+        assert_eq!(slug("A--b___c").as_deref(), Some("a-b-c"));
+        assert_eq!(slug("Ring of Æsir").as_deref(), Some("ring-of-aesir"));
+        // Nothing a file name can be made of is refused, not slugged into `-.md`.
+        assert_eq!(slug(""), None);
+        assert_eq!(slug("   "), None);
+        assert_eq!(slug("!!! ?? --"), None);
+        // The cap keeps a file name usable and never ends it on the separator.
+        let capped = slug(&format!("{}-tail", "a".repeat(200))).unwrap();
+        assert_eq!(capped.chars().count(), SLUG_MAX_CHARS);
+        // A cap that lands on a separator trims it instead of ending the name with `-`.
+        let split = slug(&format!("{}-b", "a".repeat(SLUG_MAX_CHARS - 1))).unwrap();
+        assert_eq!(split.chars().count(), SLUG_MAX_CHARS - 1);
+    }
+
+    #[test]
+    fn references_are_rewritten_where_the_graph_reads_them_and_nowhere_else() {
+        let source = "---\ntitle: Cortex\nrelations:\n  - predicate: USES\n    target: \"[[Old]]\"\n---\n\n\
+                      Usa [[Old]] y \u{60}[[Old]]\u{60} y [[Old|alias]] y [[Old#H]] y [[Old^b]].\n\n\
+                      \u{60}\u{60}\u{60}md\n[[Old]]\n\u{60}\u{60}\u{60}\n";
+        let rewritten = rewrite_references(source, |name| {
+            (name == "Old").then(|| "new".to_owned())
+        })
+        .unwrap();
+        assert_eq!(
+            rewritten,
+            "---\ntitle: Cortex\nrelations:\n  - predicate: USES\n    target: \"[[new]]\"\n---\n\n\
+             Usa [[new]] y \u{60}[[Old]]\u{60} y [[new|alias]] y [[new#H]] y [[new^b]].\n\n\
+             \u{60}\u{60}\u{60}md\n[[Old]]\n\u{60}\u{60}\u{60}\n"
+        );
+        // A note with nothing to rewrite is not rewritten at all.
+        assert!(rewrite_references("Sin enlaces.\n", |_| Some("x".to_owned())).is_none());
+    }
+
+    #[test]
+    fn a_reference_keeps_the_shape_it_was_written_in() {
+        assert_eq!(reference_after_rename("Old", "new-name"), "new-name");
+        assert_eq!(
+            reference_after_rename("notes/old", "new-name"),
+            "notes/new-name"
+        );
+        assert_eq!(
+            reference_after_rename("notes/old.md", "new-name"),
+            "notes/new-name.md"
+        );
+        assert_eq!(reference_after_rename("a/b/old.md", "n"), "a/b/n.md");
     }
 }

@@ -803,14 +803,15 @@ fn create_writes_the_note_in_the_notes_root_and_answers_like_show() {
     assert_eq!(result["tags"], json!(["backend", "local"]));
     assert_eq!(result["links"], json!([]));
 
-    // The engine names the file by the id it generated, so `path` is that id and nothing else.
+    // The file is named after the title; the id lives in the frontmatter and names nothing.
     let id = result["id"].as_str().unwrap();
     let path = result["path"].as_str().unwrap();
-    assert_eq!(path, format!("{id}.md"), "{result}");
+    assert_eq!(path, "mi-proyecto.md", "{result}");
     assert!(
         notes.join(path).is_file(),
         "a created note belongs in the notes root, not the workspace root"
     );
+    assert_eq!(fs::read_dir(&notes).unwrap().count(), 1, "one file, not a temp file beside it");
     assert_eq!(
         fs::read_dir(workspace.path()).unwrap().count(),
         1,
@@ -851,11 +852,13 @@ fn create_accepts_a_duplicate_title_and_defaults_the_type() {
     assert_eq!(first["result"]["kind"], "Note", "an omitted type is Note");
     assert_eq!(first["result"]["tags"], json!([]));
 
-    // Two notes share a title on purpose: the engine names files by id, so this is not an error.
+    // Two notes share a title on purpose: the second file gets a number instead of replacing the
+    // first, so nothing is ever overwritten.
+    assert_eq!(first["result"]["path"], "kicker.md", "{first}");
     let second = server.request(json!({"id": 2, "cmd": "create", "title": "Kicker"}));
     assert_eq!(second["ok"], json!(true), "{second}");
-    assert_ne!(
-        first["result"]["path"], second["result"]["path"],
+    assert_eq!(
+        second["result"]["path"], "kicker-2.md",
         "a duplicate title must still be a distinct note"
     );
     assert_eq!(
@@ -906,10 +909,37 @@ fn create_rejects_a_request_it_cannot_honour_without_writing_a_file() {
         "{bad_tags}"
     );
 
+    // A title with nothing a file name can be made of is refused, not slugged into `-.md`.
+    let punctuation = server.request(json!({"id": 5, "cmd": "create", "title": "!!! ??"}));
+    assert_eq!(punctuation["ok"], json!(false), "{punctuation}");
+    assert!(
+        punctuation["error"].as_str().unwrap().contains("letter or a number"),
+        "{punctuation}"
+    );
+
     // None of the refused requests left anything behind, and the session still answers.
     assert_eq!(fs::read_dir(workspace.path()).unwrap().count(), empty);
     let listed = server.request(json!({"id": 4, "cmd": "list"}));
     assert_eq!(listed["result"]["notes"], json!([]));
+
+    let (status, _, _) = server.close();
+    assert!(status.success());
+}
+
+#[test]
+fn create_folds_accents_and_unsafe_characters_into_the_file_name() {
+    let workspace = tempdir().unwrap();
+    let mut server = Server::open(workspace.path());
+
+    let created = server.request(json!({
+        "id": 1, "cmd": "create", "title": "  Diseño Ágil: café & código / 2024  "
+    }));
+    assert_eq!(created["ok"], json!(true), "{created}");
+    assert_eq!(
+        created["result"]["path"], "diseno-agil-cafe-codigo-2024.md",
+        "lowercase, accents folded, runs of unsafe characters collapsed into one -"
+    );
+    assert_eq!(created["result"]["title"], "Diseño Ágil: café & código / 2024");
 
     let (status, _, _) = server.close();
     assert!(status.success());
@@ -1084,19 +1114,26 @@ fn delete_refuses_a_notes_root_that_escapes_the_vault() {
     assert!(status.success());
 }
 
+
 #[test]
-fn rename_changes_only_the_title_and_reports_the_links_it_broke() {
+fn rename_moves_the_file_and_rewrites_the_references_that_pointed_at_it() {
     let workspace = tempdir().unwrap();
     let root = workspace.path();
-    // The file name is not the title, so renaming the title really does take the name away from
-    // `[[Kotlin]]`: a link to a file-stem title would keep resolving and prove nothing.
-    let original = "---\nid: kotlin\ntitle: Kotlin\nstatus: active\ntags: [language]\n---\n\nLenguaje tipado.\n";
-    note_file(root, "k1.md", original);
-    note_file(root, "cortex.md", "---\ntitle: Cortex\n---\n\nUsa [[Kotlin]].\n");
+    // The file name is not the title, so every reference below really does resolve through it.
+    note_file(
+        root,
+        "k1.md",
+        "---\nid: kotlin\ntitle: Kotlin\nstatus: active\ntags: [language]\n---\n\nLenguaje tipado.\n",
+    );
+    note_file(
+        root,
+        "cortex.md",
+        "---\ntitle: Cortex\n---\n\nUsa [[Kotlin]], [[Kotlin|el lenguaje]] y [[Kotlin#Uso]].\n",
+    );
     note_file(
         root,
         "profile.md",
-        "---\ntitle: Profile\n---\n\nUsa [[Kotlin]] y [[Kotlin|el lenguaje]].\n",
+        "---\ntitle: Profile\nrelations:\n  - predicate: USES\n    target: \"[[Kotlin]]\"\n  - predicate: DOCUMENTS\n    target: \"[[Kotlin#Uso]]\"\n---\n\nCuerpo.\n",
     );
 
     let mut server = Server::open(root);
@@ -1106,51 +1143,180 @@ fn rename_changes_only_the_title_and_reports_the_links_it_broke() {
     assert_eq!(response["ok"], json!(true), "{response}");
     assert_eq!(response["result"]["title"], "Kotlin JVM");
     assert_eq!(response["result"]["id"], "kotlin", "the id is not rewritten");
-    assert_eq!(response["result"]["path"], "k1.md", "the file name is not rewritten");
+    assert_eq!(
+        response["result"]["path"], "kotlin-jvm.md",
+        "the file is named after its title"
+    );
+    assert_eq!(response["result"]["previous_path"], "k1.md");
     assert_eq!(response["result"]["kind"], "Note");
-    // Both notes that linked to the old title count once each, whatever the number of links.
-    assert_eq!(response["result"]["broken_links"], 2, "{response}");
+    assert_eq!(response["result"]["rewritten"], 2, "{response}");
+    assert_eq!(
+        response["result"]["rewritten_paths"],
+        json!(["cortex.md", "profile.md"])
+    );
+    assert_eq!(response["result"]["broken_links"], 0, "{response}");
 
-    // The file is the same file, with one value changed and every other byte kept.
+    // The file moved, keeps every byte it did not have to change, and its title followed.
+    assert!(!root.join("k1.md").exists(), "the old file is gone");
     let renamed = "---\nid: kotlin\ntitle: Kotlin JVM\nstatus: active\ntags: [language]\n---\n\nLenguaje tipado.\n";
-    assert_eq!(fs::read_to_string(root.join("k1.md")).unwrap(), renamed);
+    assert_eq!(fs::read_to_string(root.join("kotlin-jvm.md")).unwrap(), renamed);
     assert_eq!(response["result"]["source"], renamed);
+
+    // Every reference that resolved to the note names the file now, alias and suffix kept.
     assert_eq!(
         fs::read_to_string(root.join("cortex.md")).unwrap(),
-        "---\ntitle: Cortex\n---\n\nUsa [[Kotlin]].\n",
-        "a rename never rewrites the notes that link to the renamed one"
+        "---\ntitle: Cortex\n---\n\nUsa [[kotlin-jvm]], [[kotlin-jvm|el lenguaje]] y [[kotlin-jvm#Uso]].\n"
+    );
+    assert_eq!(
+        fs::read_to_string(root.join("profile.md")).unwrap(),
+        "---\ntitle: Profile\nrelations:\n  - predicate: USES\n    target: \"[[kotlin-jvm]]\"\n  - predicate: DOCUMENTS\n    target: \"[[kotlin-jvm#Uso]]\"\n---\n\nCuerpo.\n"
     );
 
-    // Renaming again breaks nothing new: the links were already broken.
-    let again = server.request(json!({
-        "id": 2, "cmd": "rename", "note": "Kotlin JVM", "title": "Kotlin VM"
-    }));
-    assert_eq!(again["ok"], json!(true), "{again}");
-    assert_eq!(again["result"]["broken_links"], 0, "{again}");
-
-    // The tree lists the note under its new title and the links it left behind are warnings.
-    let listed = server.request(json!({"id": 3, "cmd": "list"}));
-    let titles = listed["result"]["notes"]
+    // Nothing is left dangling: the rewritten references resolve to the note under its new name.
+    let check = server.request(json!({"id": 2, "cmd": "check"}));
+    assert_eq!(check["result"]["warnings"], json!([]), "{check}");
+    let backlinks = server.request(json!({"id": 3, "cmd": "backlinks", "note": "kotlin-jvm"}));
+    let mut sources = backlinks["result"]["backlinks"]
         .as_array()
         .unwrap()
         .iter()
-        .map(|note| note["title"].as_str().unwrap())
+        .map(|edge| edge["source"]["path"].as_str().unwrap().to_owned())
         .collect::<Vec<_>>();
-    assert!(titles.contains(&"Kotlin VM"), "{listed}");
-    let check = server.request(json!({"id": 4, "cmd": "check"}));
-    let warnings = check["result"]["warnings"].as_array().unwrap();
-    assert_eq!(warnings.len(), 3, "two notes, three links left behind: {check}");
-    assert!(
-        warnings
-            .iter()
-            .all(|warning| warning.as_str().unwrap().contains("\"Kotlin\"")),
-        "{check}"
+    sources.sort();
+    sources.dedup();
+    assert_eq!(sources, vec!["cortex.md", "profile.md"], "{backlinks}");
+
+    // Renaming again moves the file again and rewrites the references the first rename wrote.
+    let again = server.request(json!({
+        "id": 4, "cmd": "rename", "note": "kotlin-jvm", "title": "Kotlin VM"
+    }));
+    assert_eq!(again["ok"], json!(true), "{again}");
+    assert_eq!(again["result"]["path"], "kotlin-vm.md", "{again}");
+    assert_eq!(again["result"]["previous_path"], "kotlin-jvm.md");
+    assert_eq!(again["result"]["rewritten"], 2, "{again}");
+    assert_eq!(
+        fs::read_to_string(root.join("cortex.md")).unwrap(),
+        "---\ntitle: Cortex\n---\n\nUsa [[kotlin-vm]], [[kotlin-vm|el lenguaje]] y [[kotlin-vm#Uso]].\n"
     );
 
     let (status, stderr, stray) = server.close();
     assert!(status.success());
     assert_eq!(stderr, "");
     assert_eq!(stray, "");
+}
+
+#[test]
+fn rename_leaves_a_reference_that_pointed_somewhere_else_alone() {
+    let workspace = tempdir().unwrap();
+    let root = workspace.path();
+    // `[[Kotlin]]` points at this note, which is not the one being renamed.
+    note_file(root, "kotlin.md", "---\nid: kotlin\ntitle: Kotlin\n---\n\nLenguaje.\n");
+    note_file(root, "a1.md", "---\nid: alpine\ntitle: Alpine\n---\n\nCuerpo.\n");
+    note_file(
+        root,
+        "cortex.md",
+        "---\ntitle: Cortex\n---\n\nUsa [[Kotlin]], [[Alpine]] y [[Missing]].\n",
+    );
+
+    let mut server = Server::open(root);
+    let response = server.request(json!({
+        "id": 1, "cmd": "rename", "note": "Alpine", "title": "Kotlin"
+    }));
+    assert_eq!(response["ok"], json!(true), "{response}");
+    assert_eq!(
+        response["result"]["path"], "kotlin-2.md",
+        "a rename never overwrites the file that already has that name"
+    );
+    assert_eq!(response["result"]["title"], "Kotlin");
+
+    // Only the reference that pointed at this note changed: the same-name one that pointed at
+    // another note, and the one that was already dangling, are byte for byte what they were.
+    assert_eq!(
+        fs::read_to_string(root.join("cortex.md")).unwrap(),
+        "---\ntitle: Cortex\n---\n\nUsa [[Kotlin]], [[kotlin-2]] y [[Missing]].\n"
+    );
+    assert_eq!(
+        fs::read_to_string(root.join("kotlin.md")).unwrap(),
+        "---\nid: kotlin\ntitle: Kotlin\n---\n\nLenguaje.\n"
+    );
+
+    let (status, _, _) = server.close();
+    assert!(status.success());
+}
+
+#[test]
+fn rename_preserves_crlf_and_the_frontmatter_keys_it_does_not_touch() {
+    let workspace = tempdir().unwrap();
+    let root = workspace.path();
+    note_file(
+        root,
+        "kotlin.md",
+        "---\r\nid: kotlin\r\ntitle: Kotlin\r\nstatus: active\r\n---\r\n\r\nCuerpo.\r\n",
+    );
+    note_file(
+        root,
+        "cortex.md",
+        "---\r\ntitle: Cortex\r\n---\r\n\r\nUsa [[Kotlin]].\r\n",
+    );
+
+    let mut server = Server::open(root);
+    let response = server.request(json!({
+        "id": 1, "cmd": "rename", "note": "Kotlin", "title": "Kotlin JVM"
+    }));
+    assert_eq!(response["ok"], json!(true), "{response}");
+    assert_eq!(
+        fs::read_to_string(root.join("kotlin-jvm.md")).unwrap(),
+        "---\r\nid: kotlin\r\ntitle: Kotlin JVM\r\nstatus: active\r\n---\r\n\r\nCuerpo.\r\n",
+        "the line endings of the block are not rewritten"
+    );
+    assert_eq!(
+        fs::read_to_string(root.join("cortex.md")).unwrap(),
+        "---\r\ntitle: Cortex\r\n---\r\n\r\nUsa [[kotlin-jvm]].\r\n",
+        "the note that links here keeps its own line endings and every other byte"
+    );
+
+    let (status, _, _) = server.close();
+    assert!(status.success());
+}
+
+#[test]
+fn a_legacy_uuid_named_note_gains_a_name_when_it_is_renamed() {
+    let workspace = tempdir().unwrap();
+    let root = workspace.path();
+    let legacy = "6c1f8d0e-8f4c-4d2b-9d39-0b6a8f2f1c11.md";
+    note_file(
+        root,
+        legacy,
+        "---\nid: 6c1f8d0e-8f4c-4d2b-9d39-0b6a8f2f1c11\ntitle: Alpine\n---\n\nCuerpo.\n",
+    );
+    note_file(root, "cortex.md", "---\ntitle: Cortex\n---\n\nUsa [[Alpine]].\n");
+
+    let mut server = Server::open(root);
+    // The uuid-named note is indexed and reachable exactly as before.
+    let listed = server.request(json!({"id": 1, "cmd": "list"}));
+    assert_eq!(listed["result"]["notes"][0]["path"], legacy, "{listed}");
+
+    let response = server.request(json!({
+        "id": 2, "cmd": "rename", "note": "Alpine", "title": "Alpine Ridge"
+    }));
+    assert_eq!(response["ok"], json!(true), "{response}");
+    assert_eq!(response["result"]["path"], "alpine-ridge.md", "{response}");
+    assert_eq!(
+        response["result"]["id"],
+        "6c1f8d0e-8f4c-4d2b-9d39-0b6a8f2f1c11",
+        "the id stays the stable reference"
+    );
+    assert_eq!(
+        fs::read_to_string(root.join("alpine-ridge.md")).unwrap(),
+        "---\nid: 6c1f8d0e-8f4c-4d2b-9d39-0b6a8f2f1c11\ntitle: Alpine Ridge\n---\n\nCuerpo.\n"
+    );
+    assert_eq!(
+        fs::read_to_string(root.join("cortex.md")).unwrap(),
+        "---\ntitle: Cortex\n---\n\nUsa [[alpine-ridge]].\n"
+    );
+
+    let (status, _, _) = server.close();
+    assert!(status.success());
 }
 
 #[test]
@@ -1171,15 +1337,26 @@ fn rename_rejects_an_empty_title_and_leaves_the_file_alone() {
     assert_eq!(missing["ok"], json!(false), "{missing}");
     assert!(missing["error"].as_str().unwrap().contains("title"), "{missing}");
 
+    // A title nothing can be made of is refused, not turned into `-.md`.
+    let punctuation = server.request(json!({
+        "id": 3, "cmd": "rename", "note": "Alpine", "title": "!!!"
+    }));
+    assert_eq!(punctuation["ok"], json!(false), "{punctuation}");
+    assert!(
+        punctuation["error"].as_str().unwrap().contains("letter or a number"),
+        "{punctuation}"
+    );
+
     let unknown = server.request(json!({
-        "id": 3, "cmd": "rename", "note": "Missing", "title": "Otro"
+        "id": 4, "cmd": "rename", "note": "Missing", "title": "Otro"
     }));
     assert_eq!(unknown["ok"], json!(false), "{unknown}");
     assert!(unknown["error"].as_str().unwrap().contains("not found"), "{unknown}");
 
     assert_eq!(fs::read_to_string(root.join("alpine.md")).unwrap(), original);
+    assert_eq!(fs::read_dir(root).unwrap().count(), 1, "nothing else was left behind");
     // The session still answers after the refusals.
-    let shown = server.request(json!({"id": 4, "cmd": "show", "note": "Alpine"}));
+    let shown = server.request(json!({"id": 5, "cmd": "show", "note": "Alpine"}));
     assert_eq!(shown["ok"], json!(true), "{shown}");
 
     let (status, _, _) = server.close();
@@ -1187,7 +1364,7 @@ fn rename_rejects_an_empty_title_and_leaves_the_file_alone() {
 }
 
 #[test]
-fn rename_gives_a_title_to_a_note_that_had_none() {
+fn rename_of_a_note_without_a_title_key_only_moves_the_file() {
     let workspace = tempdir().unwrap();
     let root = workspace.path();
     note_file(root, "loose.md", "Sin frontmatter.\n");
@@ -1198,12 +1375,16 @@ fn rename_gives_a_title_to_a_note_that_had_none() {
         "id": 1, "cmd": "rename", "note": "loose", "title": "Loose note"
     }));
     assert_eq!(loose["ok"], json!(true), "{loose}");
-    assert_eq!(loose["result"]["title"], "Loose note");
     assert_eq!(loose["result"]["id"], Value::Null, "no id is invented");
+    assert_eq!(loose["result"]["path"], "loose-note.md");
     assert_eq!(
-        fs::read_to_string(root.join("loose.md")).unwrap(),
-        "---\ntitle: Loose note\n---\n\nSin frontmatter.\n",
-        "the body keeps its bytes and the block holds only the new title"
+        loose["result"]["title"], "loose-note",
+        "a note without a title key is titled by its file name, which is what now names it"
+    );
+    assert_eq!(
+        fs::read_to_string(root.join("loose-note.md")).unwrap(),
+        "Sin frontmatter.\n",
+        "the file name is the title, so nothing is added to a note that has none"
     );
 
     let bare = server.request(json!({
@@ -1211,34 +1392,9 @@ fn rename_gives_a_title_to_a_note_that_had_none() {
     }));
     assert_eq!(bare["ok"], json!(true), "{bare}");
     assert_eq!(
-        fs::read_to_string(root.join("bare.md")).unwrap(),
-        "---\nid: bare\nstatus: draft\ntitle: Bare note\n---\n\nCuerpo.\n",
-        "a note without a title key gains one after the keys it already had"
-    );
-
-    let (status, _, _) = server.close();
-    assert!(status.success());
-}
-
-#[test]
-fn rename_preserves_crlf_and_the_keys_it_does_not_touch() {
-    let workspace = tempdir().unwrap();
-    let root = workspace.path();
-    note_file(
-        root,
-        "kotlin.md",
-        "---\r\nid: kotlin\r\ntitle: Kotlin\r\nstatus: active\r\n---\r\n\r\nCuerpo.\r\n",
-    );
-
-    let mut server = Server::open(root);
-    let response = server.request(json!({
-        "id": 1, "cmd": "rename", "note": "Kotlin", "title": "Kotlin JVM"
-    }));
-    assert_eq!(response["ok"], json!(true), "{response}");
-    assert_eq!(
-        fs::read_to_string(root.join("kotlin.md")).unwrap(),
-        "---\r\nid: kotlin\r\ntitle: Kotlin JVM\r\nstatus: active\r\n---\r\n\r\nCuerpo.\r\n",
-        "the line endings of the block are not rewritten"
+        fs::read_to_string(root.join("bare-note.md")).unwrap(),
+        "---\nid: bare\nstatus: draft\n---\n\nCuerpo.\n",
+        "a note without a title key keeps the block it had, byte for byte"
     );
 
     let (status, _, _) = server.close();
@@ -1257,6 +1413,7 @@ fn a_title_that_needs_yaml_quoting_is_written_as_yaml() {
     }));
     assert_eq!(response["ok"], json!(true), "{response}");
     assert_eq!(response["result"]["title"], "Estado: activo #1");
+    assert_eq!(response["result"]["path"], "estado-activo-1.md", "{response}");
     assert_eq!(
         response["result"]["frontmatter"]["title"],
         "Estado: activo #1",
@@ -1264,28 +1421,6 @@ fn a_title_that_needs_yaml_quoting_is_written_as_yaml() {
     );
     let check = server.request(json!({"id": 2, "cmd": "check"}));
     assert_eq!(check["result"]["warnings"], json!([]), "{check}");
-
-    let (status, _, _) = server.close();
-    assert!(status.success());
-}
-
-#[test]
-fn a_link_to_the_old_title_survives_when_the_file_name_is_that_title() {
-    // The resolver matches a body link against the title, the file stem and the path, so renaming
-    // the title of `alpine.md` takes nothing away from `[[Alpine]]`. The count must say so: a
-    // rename breaks a link only when it really does.
-    let workspace = tempdir().unwrap();
-    let root = workspace.path();
-    note_file(root, "alpine.md", "---\nid: alpine\ntitle: Alpine\n---\n\nCuerpo.\n");
-    note_file(root, "cortex.md", "---\ntitle: Cortex\n---\n\nUsa [[Alpine]].\n");
-
-    let mut server = Server::open(root);
-    let response = server.request(json!({
-        "id": 1, "cmd": "rename", "note": "Alpine", "title": "Alpine ridge"
-    }));
-    assert_eq!(response["ok"], json!(true), "{response}");
-    assert_eq!(response["result"]["broken_links"], 0, "{response}");
-    assert_eq!(response["result"]["warnings"], json!([]), "{response}");
 
     let (status, _, _) = server.close();
     assert!(status.success());
@@ -1307,7 +1442,7 @@ fn rename_keeps_every_line_around_the_title_untouched() {
     }));
     assert_eq!(response["ok"], json!(true), "{response}");
     assert_eq!(
-        fs::read_to_string(root.join("note.md")).unwrap(),
+        fs::read_to_string(root.join("alpine-ridge.md")).unwrap(),
         "---\nid: n\ndescription: |\n  First line.\n  Second line.\ntitle: Alpine ridge\n\n# Why it exists\ntype: Note\n---\n\nCuerpo.\n",
         "only the title line changed: a block value and a comment are other lines, not its value"
     );

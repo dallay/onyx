@@ -110,17 +110,18 @@ class OnyxClient(private val transport: EngineTransport) : AutoCloseable {
     /**
      * Creates a note with [title], an optional [type], optional [tags] and an optional [body].
      *
-     * The engine writes the file through the same path its `new` command uses: named by a fresh id
-     * inside the notes root, written atomically, with the id, title, type and tags in its
-     * frontmatter. A title another note already has is not an error, because the file name is the
-     * id rather than the title.
+     * The engine writes the file through the same path its `new` command uses: named after the
+     * title (lowercase, accents folded, unsafe characters collapsed into `-`) inside the notes root,
+     * written atomically, with the id, title, type and tags in its frontmatter. A title another note
+     * already has is not an error: the second note becomes `<name>-2.md` instead of replacing the
+     * first, so nothing is ever overwritten.
      *
      * The answer is the created note in the same shape [show] returns, read from the file that was
      * just written, so the caller can open it without a second query. A missing `type` becomes
      * `Note`, exactly as the command line spells it.
      *
-     * @throws EngineRequestException when the title is blank or the engine refuses the request; no
-     *   file is created in that case.
+     * @throws EngineRequestException when the title is blank, holds nothing a file name can be made
+     *   of, or the engine refuses the request; no file is created in that case.
      */
     @Throws(EngineException::class)
     fun create(
@@ -138,16 +139,17 @@ class OnyxClient(private val transport: EngineTransport) : AutoCloseable {
     }
 
     /**
-     * Changes the title of [note] in its frontmatter and nothing else.
+     * Renames [note] to [title] the way Obsidian does: the file takes the new name, the `title` key
+     * follows it, and every reference that pointed at the note is rewritten.
      *
-     * The file keeps its name, its id and every other frontmatter byte; the notes that link to the
-     * old title are **not** rewritten, because that is a larger feature with its own risks. The
-     * answer is the note as it now reads, in the same shape [show] returns, and its
-     * [ShowResult.brokenLinks] counts the notes whose link resolved before this rename and does
-     * not now, so the window can say so instead of guessing.
+     * The engine edits references as text, so the keys it does not model, the line endings and every
+     * other byte of the files it touches survive; a reference that pointed at another note, or at
+     * nothing, is left exactly as it was. The answer is the note as it now reads, in the same shape
+     * [show] returns, with the path it moved from ([ShowResult.previousPath]) and the notes that
+     * followed it ([ShowResult.rewritten] and [ShowResult.rewrittenPaths]).
      *
-     * @throws EngineRequestException when the note does not exist or the title is blank; the file
-     *   is untouched in that case.
+     * @throws EngineRequestException when the note does not exist or the title is blank or holds
+     *   nothing a file name can be made of; nothing is written in that case.
      */
     @Throws(EngineException::class)
     fun rename(note: String, title: String): ShowResult = call("rename", buildJsonObject {

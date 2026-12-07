@@ -28,14 +28,14 @@ import androidx.compose.ui.unit.dp
  * The rename dialog: one field, seeded with the title the note has now.
  *
  * The field holds only the text the user is typing. Everything done with it — refusing a blank
- * title, sending the request, closing on success and leaving the count of broken links as a quiet
+ * title, sending the request, closing on success and leaving the count of updated notes as a quiet
  * notice — is [OnyxDesktopState.renameNote], so the window cannot rename a note in a way the tests
  * do not cover. A failure keeps the dialog on screen with the engine's own message, so the title is
  * not retyped because the engine said no.
  *
- * Renaming changes the `title` of the frontmatter and nothing else: the file name, the id and the
- * notes that link to the old title stay exactly as they are. The field is the title, not the file
- * name, and the hint says so.
+ * Renaming names the file after the new title, updates the `title` key if the note has one, and
+ * rewrites every note that linked here; the id stays the stable reference. The field is the title,
+ * and the hint says what happens to the file and to the links.
  */
 @Composable
 internal fun RenameNoteDialog(state: OnyxDesktopState) {
@@ -85,8 +85,8 @@ internal fun RenameNoteDialog(state: OnyxDesktopState) {
                 )
                 Spacer(Modifier.height(Onyx.space.sm))
                 Text(
-                    text = "Changes the title only. The file name, the id and the notes that link " +
-                        "to the old title stay as they are.",
+                    text = "Names the file after the title and rewrites the notes that link here. " +
+                        "The id stays as it is.",
                     style = Onyx.type.caption,
                     color = colors.textSecondary,
                 )

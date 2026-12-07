@@ -89,11 +89,29 @@ data class ShowResult(
      * How many notes had a link that resolved before the rename and does not now.
      *
      * Only a `rename` answer publishes it; every other payload leaves it at zero, which is why it
-     * defaults. A rename never rewrites the notes that link to the renamed one, so this is how the
-     * window can say plainly that some references stopped working.
+     * defaults. A rename rewrites every reference that resolved to the note, so this stays at zero
+     * unless the new name cannot be resolved — an ambiguity with another note, for instance.
      */
     @SerialName("broken_links")
     val brokenLinks: Int = 0,
+    /**
+     * The path the note had before a rename, or `null` for every other payload.
+     *
+     * A rename moves the file, so this is what an open tab or a link used to name: without it a
+     * caller cannot find the row it is holding to move it to [path].
+     */
+    @SerialName("previous_path")
+    val previousPath: String? = null,
+    /**
+     * How many **other** notes had their references rewritten to the note's new name.
+     *
+     * Only a `rename` answer publishes it; every other payload leaves it at zero, which is why it
+     * defaults. It is what the window turns into "Renamed Kotlin JVM; 3 notes updated."
+     */
+    val rewritten: Int = 0,
+    /** Their paths, relative to `notes/`, sorted. Empty for every payload but a rename. */
+    @SerialName("rewritten_paths")
+    val rewrittenPaths: List<String> = emptyList(),
     override val warnings: List<String> = emptyList(),
 ) : WithWarnings {
     val note: NoteRef get() = NoteRef(id = id, title = title, kind = kind, path = path, tags = tags)

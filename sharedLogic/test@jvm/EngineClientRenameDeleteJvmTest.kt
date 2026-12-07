@@ -19,17 +19,26 @@ class EngineClientRenameDeleteJvmTest {
     fun `rename sends the note and its new title and maps the answered note`() {
         val transport = RenameDeleteRecordingTransport(
             "{\"id\":1,\"ok\":true,\"result\":{\"id\":\"a\",\"title\":\"Alpine ridge\",\"kind\":\"Note\"," +
-                "\"path\":\"a.md\",\"tags\":[],\"source\":\"---\\nid: a\\ntitle: Alpine ridge\\n---\\n\\nBody.\\n\"," +
+                "\"path\":\"alpine-ridge.md\",\"tags\":[]," +
+                "\"source\":\"---\\nid: a\\ntitle: Alpine ridge\\n---\\n\\nBody.\\n\"," +
                 "\"links\":[],\"frontmatter\":{\"id\":\"a\",\"title\":\"Alpine ridge\"}," +
-                "\"broken_links\":2,\"warnings\":[]}}",
+                "\"previous_path\":\"a.md\",\"rewritten\":2," +
+                "\"rewritten_paths\":[\"cortex.md\",\"profile.md\"]," +
+                "\"broken_links\":0,\"warnings\":[]}}",
         )
 
         OnyxClient(transport).use { client ->
             val renamed = client.rename("Alpine", "Alpine ridge")
 
-            assertEquals(NoteRef("a", "Alpine ridge", "Note", "a.md"), renamed.note)
+            assertEquals(
+                NoteRef("a", "Alpine ridge", "Note", "alpine-ridge.md"),
+                renamed.note,
+            )
             assertEquals("---\nid: a\ntitle: Alpine ridge\n---\n\nBody.\n", renamed.source)
-            assertEquals(2, renamed.brokenLinks)
+            assertEquals("a.md", renamed.previousPath)
+            assertEquals(2, renamed.rewritten)
+            assertEquals(listOf("cortex.md", "profile.md"), renamed.rewrittenPaths)
+            assertEquals(0, renamed.brokenLinks)
             assertTrue(renamed.warnings.isEmpty())
         }
 
@@ -40,15 +49,19 @@ class EngineClientRenameDeleteJvmTest {
     }
 
     @Test
-    fun `a payload that predates broken_links still decodes`() {
-        // A `show` answer carries no count at all: an older engine must not break the client.
+    fun `a payload that predates the rename fields still decodes`() {
+        // A `show` answer carries none of the rename fields: an older engine must not break the client.
         val transport = RenameDeleteRecordingTransport(
             "{\"id\":1,\"ok\":true,\"result\":{\"title\":\"Alpine\",\"kind\":\"Note\"," +
                 "\"path\":\"a.md\",\"tags\":[],\"source\":\"Body.\\n\",\"links\":[],\"warnings\":[]}}",
         )
 
         OnyxClient(transport).use { client ->
-            assertEquals(0, client.show("Alpine").brokenLinks)
+            val shown = client.show("Alpine")
+            assertEquals(0, shown.brokenLinks)
+            assertEquals(null, shown.previousPath)
+            assertEquals(0, shown.rewritten)
+            assertTrue(shown.rewrittenPaths.isEmpty())
         }
     }
 

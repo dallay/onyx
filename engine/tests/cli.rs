@@ -585,11 +585,12 @@ fn delete_moves_the_note_into_the_vault_trash_and_prints_where() {
     assert_eq!(fs::read_to_string(root.join(trashed)).unwrap(), body);
 }
 
+
 #[test]
-fn rename_changes_the_title_and_warns_about_the_links_it_broke() {
+fn rename_names_the_file_after_the_title_and_rewrites_the_links_to_it() {
     let workspace = tempdir().unwrap();
     let root = workspace.path();
-    // The file name is not the title, so `[[Kotlin]]` really stops resolving.
+    // The file name is not the title, so `[[Kotlin]]` really does resolve through the title.
     fs::write(
         root.join("k1.md"),
         "---\nid: kotlin\ntitle: Kotlin\nstatus: active\n---\n\nCuerpo.\n",
@@ -598,28 +599,41 @@ fn rename_changes_the_title_and_warns_about_the_links_it_broke() {
     fs::write(root.join("cortex.md"), "---\ntitle: Cortex\n---\n\nUsa [[Kotlin]].\n").unwrap();
 
     let output = run(root, &["rename", "Kotlin", "Kotlin JVM"]);
-    let stderr = String::from_utf8(output.stderr.clone()).unwrap();
-    assert_eq!(successful(output).trim(), "k1.md");
     assert_eq!(
-        stderr,
-        "Warning: 1 note now has a link that does not resolve.\n"
+        String::from_utf8(output.stderr.clone()).unwrap(),
+        "",
+        "a rename that fixes every link has nothing to warn about"
     );
+    assert_eq!(successful(output).trim(), "kotlin-jvm.md");
+    assert!(!root.join("k1.md").exists(), "the file is named after the title");
     assert_eq!(
-        fs::read_to_string(root.join("k1.md")).unwrap(),
+        fs::read_to_string(root.join("kotlin-jvm.md")).unwrap(),
         "---\nid: kotlin\ntitle: Kotlin JVM\nstatus: active\n---\n\nCuerpo.\n"
     );
+    assert_eq!(
+        fs::read_to_string(root.join("cortex.md")).unwrap(),
+        "---\ntitle: Cortex\n---\n\nUsa [[kotlin-jvm]].\n"
+    );
 
-    // `--json` publishes the same answer the protocol does, count included.
+    // `--json` publishes the same answer the protocol does, the rewritten notes included.
     let json = successful(run(root, &["--json", "rename", "Kotlin JVM", "Kotlin VM"]));
     let payload: serde_json::Value = serde_json::from_str(&json).unwrap();
     assert_eq!(payload["title"], "Kotlin VM");
+    assert_eq!(payload["path"], "kotlin-vm.md");
+    assert_eq!(payload["previous_path"], "kotlin-jvm.md");
+    assert_eq!(payload["rewritten"], 1);
+    assert_eq!(payload["rewritten_paths"], serde_json::json!(["cortex.md"]));
     assert_eq!(payload["broken_links"], 0);
+    assert_eq!(
+        fs::read_to_string(root.join("cortex.md")).unwrap(),
+        "---\ntitle: Cortex\n---\n\nUsa [[kotlin-vm]].\n"
+    );
 
     // An empty title is refused with a nonzero exit code and the file is untouched.
     let blank = run(root, &["rename", "Kotlin VM", "   "]);
     assert!(!blank.status.success());
     assert!(String::from_utf8_lossy(&blank.stderr).contains("A note needs a title"));
-    assert!(fs::read_to_string(root.join("k1.md"))
+    assert!(fs::read_to_string(root.join("kotlin-vm.md"))
         .unwrap()
         .contains("title: Kotlin VM"));
 }

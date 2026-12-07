@@ -195,8 +195,8 @@ private fun VaultScreen(state: OnyxDesktopState, chrome: OnyxChrome) {
             if (state.busy) LinearProgressIndicator(Modifier.fillMaxSize())
         }
         state.error?.let { ErrorBanner(it) }
-        // A rename never rewrites the notes that link to the renamed one, so when it leaves links
-        // behind the count is a strip that can be dismissed, not a dialog over the note.
+        // A rename moved the file and rewrote the notes that linked to it, so the strip says the new
+        // name and the count, quietly, over a note the user is already reading.
         state.renameNotice?.let { notice ->
             RenameNotice(notice, state::dismissRenameNotice)
         }
@@ -219,11 +219,11 @@ private fun VaultScreen(state: OnyxDesktopState, chrome: OnyxChrome) {
 }
 
 /**
- * The quiet strip a rename leaves behind when it stopped some links from resolving.
+ * The quiet strip a rename leaves behind: the new title and how many notes followed it.
  *
- * It is a notice and not a dialog on purpose: the rename already happened, the notes that link to
- * the old title were deliberately left untouched, and the reader is the one who decides what to do
- * about them. Its own control dismisses it, and the next rename or delete replaces it.
+ * It is a notice and not a dialog on purpose: the rename already happened and the notes that link
+ * here were rewritten, so the reader only needs to be told what changed while they are looking at
+ * the note. Its own control dismisses it, and the next rename or delete replaces it.
  */
 @Composable
 private fun RenameNotice(message: String, onDismiss: () -> Unit) {

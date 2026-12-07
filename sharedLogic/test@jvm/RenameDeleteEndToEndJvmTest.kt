@@ -13,9 +13,9 @@ import kotlin.test.assertTrue
 /**
  * `rename` and `delete` against a real `onyx serve` process and real files.
  *
- * The policy only holds if the disk agrees: a rename must change one frontmatter value and keep the
- * rest of the file, and a delete must leave the note's bytes in the vault's trash rather than
- * anywhere else.
+ * The policy only holds if the disk agrees: a rename must move the file, change one frontmatter
+ * value, rewrite the notes that linked here, and keep every other byte; a delete must leave the
+ * note's bytes in the vault's trash rather than anywhere else.
  */
 class RenameDeleteEndToEndJvmTest {
     private val scratch = mutableListOf<Path>()
@@ -26,7 +26,7 @@ class RenameDeleteEndToEndJvmTest {
     }
 
     @Test
-    fun `renaming changes the title and deleting moves the note into the vault trash`() {
+    fun `renaming moves the file, rewrites the links here, and deleting trashes it`() {
         val vault = Files.createTempDirectory("onyx-rename-delete").also { scratch.add(it) }
         val note = vault.resolve("a1.md")
         Files.writeString(note, FRONTMATTER + "\nBody text.\n")
@@ -39,22 +39,27 @@ class RenameDeleteEndToEndJvmTest {
 
                 assertEquals("Alpine ridge", renamed.title)
                 assertEquals("alpine", renamed.id, "the id is not rewritten")
-                assertEquals("a1.md", renamed.path, "the file name is not rewritten")
-                assertEquals(1, renamed.brokenLinks, "Other links to the old title")
+                assertEquals("alpine-ridge.md", renamed.path, "the file is named after the title")
+                assertEquals("a1.md", renamed.previousPath)
+                assertEquals(1, renamed.rewritten, "the one note that linked here")
+                assertEquals(listOf("other.md"), renamed.rewrittenPaths)
+                assertEquals(0, renamed.brokenLinks, "every reference was rewritten")
                 // Only the title line moved: the id, the type, the status and the body are kept.
-                val onDisk = Files.readString(note)
+                val renamedFile = vault.resolve("alpine-ridge.md")
+                assertFalse(Files.exists(note), "the old file is gone")
+                val onDisk = Files.readString(renamedFile)
                 assertEquals(FRONTMATTER_RENAMED + "\nBody text.\n", onDisk)
                 assertTrue(onDisk.contains("status: active"), onDisk)
-                // The note that links to the renamed one is never rewritten.
-                assertEquals(OTHER, Files.readString(other))
+                // The note that linked here names the new file now, and nothing else changed.
+                assertEquals(OTHER_RENAMED, Files.readString(other))
                 assertEquals("Alpine ridge", client.show("Alpine ridge").title)
 
                 val deleted = client.delete("Alpine ridge")
 
-                assertEquals("a1.md", deleted.path)
+                assertEquals("alpine-ridge.md", deleted.path)
                 assertTrue(deleted.trashed.startsWith(".trash/"), deleted.trashed)
-                assertTrue(deleted.trashed.endsWith("-a1.md"), deleted.trashed)
-                assertFalse(Files.exists(note), "the note left the notes root")
+                assertTrue(deleted.trashed.endsWith("-alpine-ridge.md"), deleted.trashed)
+                assertFalse(Files.exists(renamedFile), "the note left the notes root")
                 // The bytes are untouched, in a dot-directory the indexer never reads.
                 val trashed = vault.resolve(deleted.trashed)
                 assertEquals(FRONTMATTER_RENAMED + "\nBody text.\n", Files.readString(trashed))
@@ -69,6 +74,41 @@ class RenameDeleteEndToEndJvmTest {
                 val refused = assertFailsWith<EngineRequestException> { client.delete("Alpine ridge") }
                 assertEquals("Note not found: \"Alpine ridge\"", refused.engineMessage)
                 assertTrue(Files.exists(trashed))
+            }
+        }
+    }
+
+    @Test
+    fun `a created note is named after its title and the second one is numbered`() {
+        val vault = Files.createTempDirectory("onyx-create-names").also { scratch.add(it) }
+        Files.createDirectories(vault.resolve("notes"))
+
+        ProcessEngineTransport.start(
+            listOf(locateOnyxBinary().toString(), "-w", vault.toString(), "--notes-root", "notes", "serve"),
+        ).use { transport ->
+            OnyxClient(transport).use { client ->
+                val first = client.create("Kotlin JVM")
+                assertEquals("kotlin-jvm.md", first.path, "the file is named after the title")
+                assertEquals("Kotlin JVM", first.title)
+                assertTrue(Files.exists(vault.resolve("notes/kotlin-jvm.md")))
+
+                // The title is taken, so the next file is numbered instead of replacing the first.
+                val second = client.create("Kotlin JVM")
+                assertEquals("kotlin-jvm-2.md", second.path)
+                assertEquals("Kotlin JVM", second.title)
+                assertEquals(
+                    listOf("kotlin-jvm-2.md", "kotlin-jvm.md"),
+                    client.list().notes.map { it.path }.sorted(),
+                )
+                assertTrue(
+                    Files.readString(vault.resolve("notes/kotlin-jvm.md")).contains("title: Kotlin JVM"),
+                    "the first note is still there",
+                )
+
+                // A title with nothing a file name can be made of is refused, and writes nothing.
+                val failure = assertFailsWith<EngineRequestException> { client.create("!!!") }
+                assertTrue(failure.engineMessage.contains("letter or a number"), failure.engineMessage)
+                assertEquals(2, client.list().notes.size)
             }
         }
     }
@@ -109,6 +149,15 @@ class RenameDeleteEndToEndJvmTest {
             ---
 
             Links [[Alpine]].
+        """.trimIndent() + "\n"
+
+        val OTHER_RENAMED = """
+            ---
+            id: other
+            title: Other
+            ---
+
+            Links [[alpine-ridge]].
         """.trimIndent() + "\n"
     }
 }

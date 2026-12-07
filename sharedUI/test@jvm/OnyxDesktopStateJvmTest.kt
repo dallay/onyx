@@ -1543,7 +1543,7 @@ class OnyxDesktopStateJvmTest {
     }
 
     @Test
-    fun `renaming updates the open tab and the tree from the answer`() {
+    fun `renaming moves the file, the tab follows it and the tree shows the new name`() {
         val transport = editingTransport()
         val state = state(transport, newVaultDir())
         state.openVault()
@@ -1551,12 +1551,19 @@ class OnyxDesktopStateJvmTest {
         state.select(ALPINE)
         awaitIdle(state)
 
-        val renamed = ALPINE.copy(title = "Alpine ridge")
+        val renamed = ALPINE.copy(title = "Alpine ridge", path = "alpine-ridge.md")
         val source = FRONTMATTER.replace("title: Alpine", "title: Alpine ridge") + "\nBody text.\n"
-        transport.results["rename"] = renamedPayload(note = renamed, source = source, broken = 0)
-        // The tree is ordered by title, so the answer is the re-listed vault, not the old list.
+        transport.results["rename"] = renamedPayload(
+            note = renamed,
+            source = source,
+            previousPath = "alpine.md",
+            rewritten = 1,
+            rewrittenPaths = listOf("cortex.md"),
+            broken = 0,
+        )
+        // The tree is ordered by title and the row's path changed, so the answer is the new listing.
         transport.results["list"] = notesPayload(renamed)
-        // The notes that linked to the old title no longer do, so the panel is re-read.
+        // The notes that linked here now name the new file, so the panel is re-read.
         transport.results["backlinks"] = backlinksPayload()
 
         state.beginRename()
@@ -1567,19 +1574,21 @@ class OnyxDesktopStateJvmTest {
         val request = transport.sent.last { it.getValue("cmd").jsonPrimitive.content == "rename" }
         assertEquals("Alpine", request.getValue("note").jsonPrimitive.content)
         assertEquals("Alpine ridge", request.getValue("title").jsonPrimitive.content)
-        assertEquals(listOf(renamed), state.notes)
-        assertEquals(listOf(renamed), state.tabs, "the open tab follows the new title")
+        assertEquals(listOf(renamed), state.notes, "the tree row shows the new name and path")
+        // The tab was opened for `alpine.md`, and only `previous_path` says where it went.
+        assertEquals(listOf(renamed), state.tabs, "the open tab follows the file it was holding")
+        assertEquals(1, state.tabs.size, "the tab moved instead of opening a second one")
         assertEquals(renamed, state.selected)
         assertEquals(source, state.note?.source, "the pane shows the note the engine wrote")
-        assertEquals(emptyList(), state.backlinks, "the links to the old title are gone")
+        assertEquals(emptyList(), state.backlinks, "the old path is gone from the panel")
+        assertEquals("Renamed Alpine ridge; 1 note updated.", state.renameNotice)
         assertFalse(state.renaming)
         assertNull(state.renameTarget)
-        assertNull(state.renameNotice)
         assertNull(state.error)
     }
 
     @Test
-    fun `a rename that breaks links leaves a quiet notice with the count`() {
+    fun `a rename leaves a quiet notice with the number of notes it updated`() {
         val transport = editingTransport()
         val state = state(transport, newVaultDir())
         state.openVault()
@@ -1587,11 +1596,14 @@ class OnyxDesktopStateJvmTest {
         state.select(ALPINE)
         awaitIdle(state)
 
-        val renamed = ALPINE.copy(title = "Alpine ridge")
+        val renamed = ALPINE.copy(title = "Alpine ridge", path = "alpine-ridge.md")
         transport.results["rename"] = renamedPayload(
             note = renamed,
             source = FRONTMATTER.replace("title: Alpine", "title: Alpine ridge") + "\nBody text.\n",
-            broken = 2,
+            previousPath = "alpine.md",
+            rewritten = 3,
+            rewrittenPaths = listOf("cortex.md", "profile.md", "sources.md"),
+            broken = 0,
         )
         transport.results["list"] = notesPayload(renamed)
 
@@ -1599,10 +1611,18 @@ class OnyxDesktopStateJvmTest {
         state.renameNote("Alpine ridge")
         awaitIdle(state)
 
-        assertEquals("2 notes now have a link that no longer resolves.", state.renameNotice)
+        assertEquals("Renamed Alpine ridge; 3 notes updated.", state.renameNotice)
         // The count is a notice, never a dialog, and it is the only thing the rename says.
         assertNull(state.error)
-        assertEquals("1 note now has a link that no longer resolves.", brokenLinksNotice(1))
+        assertEquals("Renamed Alpine ridge.", renamedNotice("Alpine ridge", 0, brokenLinks = 0))
+        assertEquals(
+            "Renamed Alpine ridge; 1 note updated.",
+            renamedNotice("Alpine ridge", 1, brokenLinks = 0),
+        )
+        assertEquals(
+            "Renamed Alpine ridge. 1 note now has a link that no longer resolves.",
+            renamedNotice("Alpine ridge", 0, brokenLinks = 1),
+        )
 
         state.dismissRenameNotice()
         assertNull(state.renameNotice)
@@ -1885,8 +1905,15 @@ private fun deletePayload(
     putJsonArray("warnings") {}
 }
 
-/** One `rename` answer: the `show` payload plus how many notes it left with a broken link. */
-private fun renamedPayload(note: NoteRef, source: String, broken: Int): JsonObject = buildJsonObject {
+/** One `rename` answer: the `show` payload plus where the file moved from and what followed it. */
+private fun renamedPayload(
+    note: NoteRef,
+    source: String,
+    previousPath: String,
+    rewritten: Int,
+    rewrittenPaths: List<String> = emptyList(),
+    broken: Int = 0,
+): JsonObject = buildJsonObject {
     note.id?.let { put("id", it) }
     put("title", note.title)
     put("kind", note.kind)
@@ -1895,6 +1922,9 @@ private fun renamedPayload(note: NoteRef, source: String, broken: Int): JsonObje
     put("source", source)
     putJsonArray("links") {}
     put("frontmatter", JsonObject(emptyMap()))
+    put("previous_path", previousPath)
+    put("rewritten", rewritten)
+    putJsonArray("rewritten_paths") { rewrittenPaths.forEach { add(it) } }
     put("broken_links", broken)
     putJsonArray("warnings") {}
 }

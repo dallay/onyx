@@ -50,7 +50,7 @@ enum Action {
     },
     /// Replace a note body read from stdin, preserving its frontmatter byte for byte.
     SetBody { note: String },
-    /// Change a note's title in the frontmatter, keeping its file name, its id and its links.
+    /// Change a note's title: its file takes the new name and the notes that link here follow.
     Rename { note: String, title: String },
     /// Move a note to <vault>/.trash, keeping the file's bytes; never deletes it permanently.
     Delete { note: String },
@@ -237,11 +237,11 @@ fn run_query(graph: &Graph, query: Query, json: bool) -> Result<()> {
     Ok(())
 }
 
-/// Rename one note and answer with the note as it now reads, plus the links the rename broke.
+/// Rename one note and answer with the note as it now reads, where its file went and what followed.
 ///
-/// The count goes to the error stream as a `Warning:` line, like every other diagnostic, so a
-/// caller reading standard output sees exactly the path the note keeps; `--json` publishes the
-/// same payload the protocol does and prints no warning line, as it does for every command.
+/// The command prints the path the note has now, which is the new file name, so a caller reading
+/// standard output sees exactly where the note is; `--json` publishes the same payload the protocol
+/// does, with `previous_path`, `rewritten`, `rewritten_paths` and `broken_links`.
 fn rename_at(workspace: &Path, notes_root: &Path, note: &str, title: &str, json: bool) -> Result<()> {
     let mut vault = Vault::at(workspace, notes_root);
     let renamed = vault.rename(note, title)?;
@@ -261,7 +261,7 @@ fn rename_at(workspace: &Path, notes_root: &Path, note: &str, title: &str, json:
         return emit(&rename_payload(
             vault.graph(),
             &vault.graph().notes[index],
-            renamed.broken_links,
+            &renamed,
         ));
     }
     println!("{}", renamed.relative_path);
