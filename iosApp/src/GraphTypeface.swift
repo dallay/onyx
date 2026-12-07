@@ -76,3 +76,13 @@ extension GraphTypeface {
         return MeasuredPredicate(drawn: drawn, textSize: textSize, chipSize: chipSize)
     }
 }
+
+/// The chips of one rest position: the shared model's placement, and the words this pane's own
+/// typeface measured for each predicate.
+///
+/// The placement is `GraphChipPlan` from `graphModel` — the same plan the Compose canvas draws — so
+/// only the measurement is kept beside it, keyed by the predicate it belongs to.
+struct ChipPlan {
+    let plan: GraphChipPlan
+    let words: [String: MeasuredPredicate]
+}

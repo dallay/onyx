@@ -1,5 +1,6 @@
 import Combine
 import Foundation
+import KotlinModules
 import SwiftUI
 
 /// Which of the note screen's two views is on screen.
@@ -49,7 +50,11 @@ final class OnyxModel: ObservableObject {
     @Published private(set) var notePaneMode: NotePaneMode = .document
 
     /// The note in the middle of its neighbourhood, or `nil` while it loads or could not be read.
-    @Published private(set) var graph: GraphPicture?
+    ///
+    /// It is `graphModel`'s own picture — the one the desktop pane draws — so what a note's
+    /// neighbourhood is, where each note sits and which side its label takes are decided by the
+    /// shared layout, not by this app.
+    @Published private(set) var graph: LocalNoteGraph?
 
     /// Whether a `graph` query of the current generation is still running.
     @Published private(set) var graphBusy = false
@@ -250,7 +255,11 @@ final class OnyxModel: ObservableObject {
             graphError = message
         case let .value(edges):
             // The vault's own listing is what makes a neighbour outside it visibly unknown.
-            graph = GraphPictureLayout.build(focus: target, edges: edges, known: notes)
+            graph = LocalNoteGraphKt.localNoteGraph(
+                focus: target.reference,
+                edges: edges,
+                knownNotes: notes.map(\.reference),
+                cap: LocalNoteGraphKt.LOCAL_GRAPH_NEIGHBOUR_CAP)
         }
         graphBusy = false
     }

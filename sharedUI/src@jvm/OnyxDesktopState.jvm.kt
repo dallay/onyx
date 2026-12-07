@@ -13,6 +13,8 @@ import com.dallay.onyx.engine.ProcessEngineTransport
 import com.dallay.onyx.engine.ShowResult
 import com.dallay.onyx.engine.locateOnyxBinary
 import com.dallay.onyx.engine.notesInPaneOrder
+import com.dallay.onyx.graphmodel.LocalNoteGraph
+import com.dallay.onyx.graphmodel.localNoteGraph
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers

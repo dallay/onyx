@@ -1,6 +1,6 @@
-package com.dallay.onyx
+package com.dallay.onyx.graphmodel
 
-import com.dallay.onyx.engine.GraphEdge
+import com.dallay.onyx.engine.GraphEdge as EngineGraphEdge
 import com.dallay.onyx.engine.NoteRef
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -16,14 +16,18 @@ import kotlin.test.assertTrue
  * says which direction a link points by which end it puts the focus on. Positions are asserted as
  * whole numbers of the graph's own space, which is the contract the drawing layer scales; a layout
  * change is therefore a visible test change rather than a silent drift in the pane.
+ *
+ * It lives beside the layout because the layout is all this module does with it: the desktop pane
+ * and the iOS canvas both call `localNoteGraph`, so one test covers one implementation for all three
+ * hosts.
  */
-class OnyxNoteGraphJvmTest {
+class LocalNoteGraphTest {
     @Test
     fun `a note with no relationships is the whole graph`() {
         val graph = localNoteGraph(ALPINE, emptyList())
 
         assertEquals(listOf(ALPINE), graph.nodes.map { it.note })
-        assertEquals(NoteGraphPoint.Centre, graph.nodes.single().position)
+        assertEquals(GraphPoint.Centre, graph.nodes.single().position)
         assertTrue(graph.nodes.single().focused)
         assertEquals(emptyList(), graph.edges)
         assertEquals(0, graph.neighbourCount)
@@ -57,7 +61,7 @@ class OnyxNoteGraphJvmTest {
         val graph = localNoteGraph(ALPINE, listOf(edge(BOREAL, "LINKS", ALPINE)))
 
         assertEquals(listOf(ALPINE, BOREAL), graph.nodes.map { it.note })
-        assertTrue(graph.nodes[1].position != NoteGraphPoint.Centre, "a neighbour is never the centre")
+        assertTrue(graph.nodes[1].position != GraphPoint.Centre, "a neighbour is never the centre")
         assertEquals(listOf(LocalGraphEdge(BOREAL, "LINKS", ALPINE)), graph.edges)
     }
 
@@ -85,7 +89,7 @@ class OnyxNoteGraphJvmTest {
     }
 
     @Test
-    fun `a self-link is a loop on the focused note, never a second node`() {
+    fun `a self-link is a loop on the focused note and never a second node`() {
         val graph = localNoteGraph(
             ALPINE,
             listOf(
@@ -214,7 +218,7 @@ class OnyxNoteGraphJvmTest {
     fun `one neighbour sits above the note and four fill the ring`() {
         val one = localNoteGraph(ALPINE, listOf(edge(ALPINE, "LINKS", BOREAL)))
         assertPoint(0.5f, 0.5f - LOCAL_GRAPH_RING_Y, one.nodes[1].position)
-        assertEquals(NoteGraphLabelSide.Above, one.nodes[1].labelSide)
+        assertEquals(GraphLabelSide.Above, one.nodes[1].labelSide)
 
         val four = localNoteGraph(
             ALPINE,
@@ -233,10 +237,10 @@ class OnyxNoteGraphJvmTest {
         assertPoint(0.5f - LOCAL_GRAPH_RING_X, 0.5f, ring[3])
         assertEquals(
             listOf(
-                NoteGraphLabelSide.Above,
-                NoteGraphLabelSide.Right,
-                NoteGraphLabelSide.Below,
-                NoteGraphLabelSide.Left,
+                GraphLabelSide.Above,
+                GraphLabelSide.Right,
+                GraphLabelSide.Below,
+                GraphLabelSide.Left,
             ),
             four.nodes.drop(1).map { it.labelSide },
         )
@@ -257,7 +261,7 @@ class OnyxNoteGraphJvmTest {
             ) + squared((point.y - 0.5f) / LOCAL_GRAPH_RING_Y)
             assertEquals(1.0f, onEllipse, 0.0005f, "$point is on the ring")
         }
-        assertEquals(NoteGraphPoint.Centre, graph.nodes.first().position)
+        assertEquals(GraphPoint.Centre, graph.nodes.first().position)
     }
 
     @Test
@@ -281,7 +285,7 @@ class OnyxNoteGraphJvmTest {
     }
 
     @Test
-    fun `notes are identified by path, so two notes with one title are two nodes`() {
+    fun `notes are identified by path so two notes with one title are two nodes`() {
         val graph = localNoteGraph(
             ALPINE,
             listOf(
@@ -345,13 +349,13 @@ class OnyxNoteGraphJvmTest {
     }
 
     private fun edge(source: NoteRef, predicate: String, target: NoteRef) =
-        GraphEdge(source = source, predicate = predicate, target = target)
+        EngineGraphEdge(source = source, predicate = predicate, target = target)
 
     private fun note(title: String, path: String) =
         NoteRef(id = title.lowercase(), title = title, kind = "Note", path = path)
 
     /** A position, compared at the precision a drawing area a few hundred pixels wide has. */
-    private fun assertPoint(expectedX: Float, expectedY: Float, actual: NoteGraphPoint) {
+    private fun assertPoint(expectedX: Float, expectedY: Float, actual: GraphPoint) {
         assertEquals(expectedX, actual.x, 0.0001f, "x of $actual")
         assertEquals(expectedY, actual.y, 0.0001f, "y of $actual")
     }

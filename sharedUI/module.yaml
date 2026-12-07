@@ -7,6 +7,10 @@ product:
 # instead, so it never links this one.
 dependencies:
   - //sharedLogic
+  # The neighbourhood layout and the predicate-chip plan: `localNoteGraph` and the chip half that
+  # needs only a text measurement, so a host lays a graph out by calling `graphModel` rather than by
+  # repeating the rule.
+  - //graphModel
   - $libs.kotlinx.coroutines.core
   - $compose.runtime
   - $compose.foundation

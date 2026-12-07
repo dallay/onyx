@@ -9,21 +9,17 @@ import androidx.compose.ui.text.TextMeasurer
 import androidx.compose.ui.text.drawText
 import androidx.compose.ui.unit.dp
 import com.dallay.onyx.graphmodel.GRAPH_CHIP_LIMIT
-import com.dallay.onyx.graphmodel.GRAPH_CHIP_POSITION
 import com.dallay.onyx.graphmodel.GraphEdge
 import com.dallay.onyx.graphmodel.GraphFrame
 import com.dallay.onyx.graphmodel.GraphMetrics
 import com.dallay.onyx.graphmodel.GraphNode
 import com.dallay.onyx.graphmodel.GraphNodeLookup
 import com.dallay.onyx.graphmodel.GraphOffset
-import com.dallay.onyx.graphmodel.GraphPredicateChip
 import com.dallay.onyx.graphmodel.GraphPredicatePlacement
-import com.dallay.onyx.graphmodel.GraphRect
 import com.dallay.onyx.graphmodel.GraphScene
 import com.dallay.onyx.graphmodel.GraphSize
 import com.dallay.onyx.graphmodel.GraphViewport
-import com.dallay.onyx.graphmodel.placePredicateChips
-import com.dallay.onyx.graphmodel.visiblePredicateChips
+import com.dallay.onyx.graphmodel.planPredicateChips as sharedChipPlan
 
 /** The corner of a predicate chip: a rectangle with the corners taken off, never a pill. */
 private val CHIP_CORNER = 2.dp
@@ -41,16 +37,16 @@ internal class PlacedChip(val placement: GraphPredicatePlacement, val layout: Te
  * moves the whole picture, so a plan made a moment ago still holds if the view only slid; a zoom does
  * not, and the chips wait out the zoom instead of being drawn in the wrong places.
  */
-internal class GraphChipPlan(val viewport: GraphViewport, val chips: List<PlacedChip>)
+internal class ChipPlan(val viewport: GraphViewport, val chips: List<PlacedChip>)
 
 /**
  * Places the predicate chips a [viewport] of the picture shows, and measures the words of each.
  *
- * Called when the view comes to rest, on the composition thread and off the frame path. Only the
- * chips of visible edges are built at all — an edge panned out of the pane has no line to name — and
- * at most [GRAPH_CHIP_LIMIT] of them, so what this costs does not grow with the size of the picture.
- * The obstacles are the visible nodes and their labels: a chip may not cover a dot or a name that is
- * not on screen in the first place.
+ * The placement is the shared model's (`planPredicateChips`): which edges are candidates, where a
+ * chip starts on its line, what it may not cover and the corner it is given are all
+ * `graphModel`'s, so a SwiftUI host runs the same code. What is left here is the one thing Compose
+ * has and Kotlin cannot: a `TextMeasurer` that turns a predicate into laid-out words and the box
+ * they need. Each predicate is measured once per plan, and the layouts are kept for the drawing.
  *
  * [scratch] is the scene this fills to find what is visible; it is the caller's, so a plan does not
  * allocate a picture, and it must not be the scene the drawing is reading.
@@ -66,78 +62,28 @@ internal fun planPredicateChips(
     style: GraphStyle,
     measurer: TextMeasurer,
     scratch: GraphScene,
-): GraphChipPlan {
-    scratch.plot(nodes, lookup, edges, frame, viewport, pane, metrics)
-
-    val obstacles = ArrayList<GraphRect>(scratch.nodeCount * 2)
-    for (slot in 0 until scratch.nodeCount) {
-        val x = scratch.nodeX[slot]
-        val y = scratch.nodeY[slot]
-        obstacles += GraphRect(center = GraphOffset(x, y), radius = scratch.nodeRadius[slot] + metrics.chipGap)
-        // A name that is not drawn is not in the way: the placement reserves the space of the labels
-        // the pane actually shows, not of the ones it would have shown on an empty one.
-        if (!scratch.labelVisible[slot]) continue
-        obstacles += GraphRect(
-            GraphOffset(scratch.labelLeft[slot], scratch.labelTop[slot]),
-            GraphSize(metrics.labelWidth, metrics.labelHeight),
-        )
-    }
-    val bounds = GraphRect(GraphOffset.Zero, pane).deflate(metrics.hairline)
-
-    // An edge's chip starts at the same point of its line the drawing uses, and only an edge whose
-    // chip would land on the pane is worth the measurement.
-    val candidates = ArrayList<GraphPredicateChip>(GRAPH_CHIP_LIMIT)
-    val texts = HashMap<GraphPredicateChip, TextLayoutResult>(GRAPH_CHIP_LIMIT)
-    for (index in edges.indices) {
-        if (candidates.size >= GRAPH_CHIP_LIMIT) break
-        val edge = edges[index]
-        // An edge from a node to itself is a loop above it; there is no line to write on.
-        if (edge.sourceId == edge.targetId) continue
-        val text = edge.label?.takeIf { it.isNotBlank() } ?: continue
-        val fromIndex = lookup.indexOf(edge.sourceId)
-        val toIndex = lookup.indexOf(edge.targetId)
-        if (fromIndex < 0 || toIndex < 0) continue
-        val from = frame.place(nodes[fromIndex].position, viewport)
-        val span = frame.place(nodes[toIndex].position, viewport) - from
-        val length = span.getDistance()
-        if (length <= 0f) continue
-        val anchor = from + span * GRAPH_CHIP_POSITION
-        // The measurement is the expensive part of a chip, so an edge whose anchor is clear of the
-        // pane is dropped before it, not after it.
-        if (!bounds.inflate(metrics.chipMaxWidth.toFloat() + metrics.chipPadX * 2f).contains(anchor)) continue
-        val words = predicateText(text, style, metrics, measurer)
-        val chip = GraphPredicateChip(
-            sourceId = edge.sourceId,
-            targetId = edge.targetId,
-            text = text,
-            anchor = anchor,
-            direction = span / length,
-            size = words.size,
-        )
-        candidates += chip
-        texts[chip] = words.layout
-    }
-
-    val visible = visiblePredicateChips(candidates, bounds)
-    val tallest = visible.maxOfOrNull { it.size.height } ?: 0f
-    val placements = placePredicateChips(
-        chips = visible,
-        obstacles = obstacles,
-        bounds = bounds,
-        // Half a chip apart, so a chip slides into a gap narrower than a whole chip — the usual
-        // case between the centre node and a neighbour close to it — instead of being thrown a
-        // full chip off its line.
-        step = (tallest + metrics.chipGap) / 2f,
-        gap = metrics.chipGap,
-        limit = GRAPH_CHIP_LIMIT,
+): ChipPlan {
+    val texts = HashMap<String, PredicateText>(GRAPH_CHIP_LIMIT)
+    val plan = sharedChipPlan(
+        nodes = nodes,
+        lookup = lookup,
+        edges = edges,
+        frame = frame,
+        viewport = viewport,
+        pane = pane,
+        metrics = metrics,
+        scratch = scratch,
+        // The measurement is what a chip costs, so it is taken once per predicate and kept: the
+        // chip is drawn from these words, not from a second measurement.
+        measure = { text -> texts.getOrPut(text) { predicateText(text, style, metrics, measurer) }.size },
     )
-    val chips = ArrayList<PlacedChip>(placements.size)
-    for (index in placements.indices) {
-        val placement = placements[index]
-        val layout = texts[placement.chip] ?: continue
-        chips += PlacedChip(placement, layout)
+    val chips = ArrayList<PlacedChip>(plan.chips.size)
+    for (index in plan.chips.indices) {
+        val placement = plan.chips[index]
+        val words = texts[placement.chip.text] ?: continue
+        chips += PlacedChip(placement, words.layout)
     }
-    return GraphChipPlan(viewport, chips)
+    return ChipPlan(plan.viewport, chips)
 }
 
 /**
@@ -150,7 +96,7 @@ internal fun planPredicateChips(
  * in it, are laid out at one size.
  */
 internal fun DrawScope.drawChips(
-    plan: GraphChipPlan?,
+    plan: ChipPlan?,
     viewport: GraphViewport,
     pane: GraphSize,
     style: GraphStyle,
@@ -189,7 +135,7 @@ internal fun DrawScope.drawChips(
  * The whole predicate under [point], if a chip is there: what a resting pointer is offered when a
  * chip has been shortened by the pane's own width.
  */
-internal fun chipTextAt(plan: GraphChipPlan?, viewport: GraphViewport, point: GraphOffset): String? {
+internal fun chipTextAt(plan: ChipPlan?, viewport: GraphViewport, point: GraphOffset): String? {
     if (plan == null || plan.chips.isEmpty()) return null
     if (plan.viewport.scale != viewport.scale) return null
     val shiftX = viewport.offset.x - plan.viewport.offset.x

@@ -2,7 +2,14 @@ product:
   type: kmp/lib
   platforms: [android, iosArm64, iosSimulatorArm64, jvm]
 
+dependencies:
+  # The note's own vocabulary — `NoteRef`, the engine's `GraphEdge` and the one pane order — so the
+  # neighbourhood layout can live here instead of being transcribed by every host. sharedLogic is
+  # Compose-free and linked by iOS too, so this costs no UI runtime.
+  - //sharedLogic
+
 # The graph's model and its geometry: nodes, edges, the viewport transform, hit testing, predicate
-# chip placement and the drawing's own sizes. Deliberately Compose-free and dependency-free, so the
-# iOS app can link it over Kotlin/Native and a consumer can compute positions, hit test and place
-# labels on any platform without pulling in a UI runtime.
+# chip placement, the drawing's own sizes and the note pane's neighbourhood layout. Deliberately
+# Compose-free (and free of everything but the note model), so the iOS app can link it over
+# Kotlin/Native and a consumer can compute positions, hit test, place labels and lay out a
+# neighbourhood on any platform without pulling in a UI runtime.

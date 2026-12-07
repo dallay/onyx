@@ -38,6 +38,15 @@ data class GraphPredicateChip(
 data class GraphPredicatePlacement(val chip: GraphPredicateChip, val topLeft: GraphOffset)
 
 /**
+ * The predicate chips of one rest position, and the viewport they were placed for.
+ *
+ * A plan carries its viewport because a placement is only right for the one it was made for: a pan
+ * moves the whole picture, so a plan made a moment ago still holds if the view only slid, while a
+ * zoom does not — the chips wait the zoom out instead of being drawn in the wrong places.
+ */
+data class GraphChipPlan(val viewport: GraphViewport, val chips: List<GraphPredicatePlacement>)
+
+/**
  * Every corner a chip tries, in the order it tries them: its own anchor first, then the rings around
  * it nearest first.
  *
@@ -233,6 +242,99 @@ fun placePredicateChips(
         placements += GraphPredicatePlacement(chip, topLeft)
     }
     return placements
+}
+
+/**
+ * Places the predicate chips a [viewport] of the picture shows, asking [measure] for the words of each.
+ *
+ * This is everything about a chip except its words: which edges are candidates, where on its line a
+ * chip starts, which nodes and labels it may not cover, and the placement itself. The words are the
+ * one part a platform has to measure — Compose has a `TextMeasurer` and SwiftUI a `UIFont` — so
+ * [measure] answers the box a predicate takes in the drawing's own pixels, and the caller keeps
+ * whatever it measured with it for drawing.
+ *
+ * Called when the view comes to rest, on the composition thread and off the frame path. Only the
+ * chips of visible edges are built at all — an edge panned out of the pane has no line to name — and
+ * at most [GRAPH_CHIP_LIMIT] of them, so what this costs does not grow with the size of the picture.
+ * The obstacles are the visible nodes and their labels: a chip may not cover a dot or a name that is
+ * not on screen in the first place.
+ *
+ * [scratch] is the scene this fills to find what is visible; it is the caller's, so a plan does not
+ * allocate a picture, and it must not be the scene the drawing is reading.
+ */
+fun planPredicateChips(
+    nodes: List<GraphNode>,
+    lookup: GraphNodeLookup,
+    edges: List<GraphEdge>,
+    frame: GraphFrame,
+    viewport: GraphViewport,
+    pane: GraphSize,
+    metrics: GraphMetrics,
+    scratch: GraphScene,
+    measure: (String) -> GraphSize,
+): GraphChipPlan {
+    scratch.plot(nodes, lookup, edges, frame, viewport, pane, metrics)
+
+    val obstacles = ArrayList<GraphRect>(scratch.nodeCount * 2)
+    for (slot in 0 until scratch.nodeCount) {
+        val x = scratch.nodeX[slot]
+        val y = scratch.nodeY[slot]
+        obstacles += GraphRect(center = GraphOffset(x, y), radius = scratch.nodeRadius[slot] + metrics.chipGap)
+        // A name that is not drawn is not in the way: the placement reserves the space of the labels
+        // the pane actually shows, not of the ones it would have shown on an empty one.
+        if (!scratch.labelVisible[slot]) continue
+        obstacles += GraphRect(
+            GraphOffset(scratch.labelLeft[slot], scratch.labelTop[slot]),
+            GraphSize(metrics.labelWidth, metrics.labelHeight),
+        )
+    }
+    val bounds = GraphRect(GraphOffset.Zero, pane).deflate(metrics.hairline)
+
+    // An edge's chip starts at the same point of its line the drawing uses, and only an edge whose
+    // chip would land on the pane is worth the measurement.
+    val window = bounds.inflate(metrics.chipMaxWidth.toFloat() + metrics.chipPadX * 2f)
+    val candidates = ArrayList<GraphPredicateChip>(GRAPH_CHIP_LIMIT)
+    for (index in edges.indices) {
+        if (candidates.size >= GRAPH_CHIP_LIMIT) break
+        val edge = edges[index]
+        // An edge from a node to itself is a loop above it; there is no line to write on.
+        if (edge.sourceId == edge.targetId) continue
+        val text = edge.label?.takeIf { it.isNotBlank() } ?: continue
+        val fromIndex = lookup.indexOf(edge.sourceId)
+        val toIndex = lookup.indexOf(edge.targetId)
+        if (fromIndex < 0 || toIndex < 0) continue
+        val from = frame.place(nodes[fromIndex].position, viewport)
+        val span = frame.place(nodes[toIndex].position, viewport) - from
+        val length = span.getDistance()
+        if (length <= 0f) continue
+        val anchor = from + span * GRAPH_CHIP_POSITION
+        // The measurement is the expensive part of a chip, so an edge whose anchor is clear of the
+        // pane is dropped before it, not after it.
+        if (!window.contains(anchor)) continue
+        candidates += GraphPredicateChip(
+            sourceId = edge.sourceId,
+            targetId = edge.targetId,
+            text = text,
+            anchor = anchor,
+            direction = span / length,
+            size = measure(text),
+        )
+    }
+
+    val visible = visiblePredicateChips(candidates, bounds)
+    val tallest = visible.maxOfOrNull { it.size.height } ?: 0f
+    val placements = placePredicateChips(
+        chips = visible,
+        obstacles = obstacles,
+        bounds = bounds,
+        // Half a chip apart, so a chip slides into a gap narrower than a whole chip — the usual
+        // case between the centre node and a neighbour close to it — instead of being thrown a
+        // full chip off its line.
+        step = (tallest + metrics.chipGap) / 2f,
+        gap = metrics.chipGap,
+        limit = GRAPH_CHIP_LIMIT,
+    )
+    return GraphChipPlan(viewport, placements)
 }
 
 /** The corner a chip of [chip]'s size takes when its middle is at [centre]. */

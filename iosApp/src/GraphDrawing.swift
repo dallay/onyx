@@ -5,10 +5,12 @@ import KotlinModules
 /// The picture as the shared renderer's own model: one Kotlin `GraphNode` per note and one
 /// `GraphEdge_` per relationship, built once when the picture changes.
 ///
-/// A scene is plotted from these on every frame, so they are made here rather than in the drawing
-/// closure: a frame of a pan reads arrays, and converts nothing.
+/// The neighbourhood itself — which notes are drawn, where they sit and which side their label takes
+/// — is `localNoteGraph` in `graphModel`, the same function the desktop pane calls; nothing about it
+/// is decided here. A scene is plotted from these on every frame, so they are made here rather than
+/// in the drawing closure: a frame of a pan reads arrays, and converts nothing.
 final class GraphDrawing {
-    let picture: GraphPicture
+    let picture: LocalNoteGraph
     /// The colours this picture's kinds are drawn in, built with it rather than per frame.
     let palette: GraphPalette
     let nodes: [GraphNode]
@@ -16,7 +18,7 @@ final class GraphDrawing {
     let edges: [GraphEdge_]
     let lookup: GraphNodeLookup
 
-    init(picture: GraphPicture) {
+    init(picture: LocalNoteGraph) {
         self.picture = picture
         palette = GraphPalette(kinds: picture.kinds)
         nodes = picture.nodes.map { node in
@@ -24,17 +26,15 @@ final class GraphDrawing {
                 id: node.key,
                 label: node.note.title,
                 styleKey: node.note.kind,
-                position: GraphPoint(
-                    x: Float(node.position.x),
-                    y: Float(node.position.y)),
-                labelSide: node.labelSide.kotlin,
+                position: node.position,
+                labelSide: node.labelSide,
                 focused: node.focused,
                 placeholder: node.unknown,
                 detail: node.unknown
                     ? "\(node.note.kind) \u{00B7} not in this vault"
                     : "\(node.note.kind) \u{00B7} \(node.note.path)")
         }
-        edges = picture.relations.map { relation in
+        edges = picture.edges.map { relation in
             GraphEdge_(
                 sourceId: relation.sourceKey,
                 targetId: relation.targetKey,
@@ -50,7 +50,7 @@ final class GraphDrawing {
         guard let node = picture.nodes.first(where: { $0.key == id }), !node.unknown else {
             return nil
         }
-        return node.note
+        return NoteSummary(node.note)
     }
 }
 
@@ -81,12 +81,12 @@ final class GraphLabelLayout {
 /// SwiftUI evaluates a view's body on every state change, so the conversion cannot live there: a pan
 /// changes the viewport sixty times a second and must not build fifteen thousand nodes with it.
 final class GraphDrawingCache {
-    private var picture: GraphPicture?
+    private var picture: LocalNoteGraph?
     private var drawing: GraphDrawing?
     private var labels: GraphLabelLayout?
 
     /// The render model and the names for `picture`, built at most once per distinct picture.
-    func contents(of picture: GraphPicture) -> (drawing: GraphDrawing, labels: GraphLabelLayout) {
+    func contents(of picture: LocalNoteGraph) -> (drawing: GraphDrawing, labels: GraphLabelLayout) {
         if let drawing, let labels, self.picture == picture {
             return (drawing, labels)
         }

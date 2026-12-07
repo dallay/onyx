@@ -120,6 +120,7 @@ region.
 | `launcher-engine-stale-notice.png` | the bottom strip that names an engine binary older than its sources |
 | `vault-graph-capped.png` | the graph view on a hub note: 10 neighbours drawn, the rest counted in the sentence above it |
 | `vault-graph-neighbourhood.png` | a note with eight neighbours at every angle: every predicate reads horizontally, arrowheads on the target end |
+| `vault-graph-neighbourhood-after-move.png` | the same eight-neighbour ring after the layout moved into `graphModel` — same positions, label sides, chips and legend, because the desktop pane and the iOS canvas now call one function (captured on a scratch vault with the same shape, since the original design vault is not on this machine) |
 | `vault-graph-crowded.png` | the crowded case: ten neighbours, eleven edges, predicates slid along or beside their own line, the long one ellipsised |
 | `vault-graph-canvas-paint.png` | the same picture after the drawing became one canvas pass: dots, rims, arrowheads, names and chips painted rather than composed — for comparison against the row above |
 | `vault-graph-node-opened.png` | the same graph after a click on a node: that note's tab is open and the ring re-centred on it |
@@ -183,11 +184,16 @@ while one note's answer is tens of edges. The query is always `graph <note> --di
 
 ### The model
 
-`sharedUI/src@jvm/OnyxNoteGraph.jvm.kt` holds the whole picture as data: `LocalNoteGraph` with
+`graphModel/src/LocalNoteGraph.kt` holds the whole picture as data: `LocalNoteGraph` with
 `LocalGraphNode`s (note, position, label side, focused, unknown) and `LocalGraphEdge`s (source,
 predicate, target). `localNoteGraph(focus, edges, knownNotes, cap)` assembles it and `OnyxDesktopState`
 owns the query, its own generation and the `NotePaneMode` switch. Nothing in the drawing layer
 decides what is in the graph.
+
+The file lives in `graphModel` rather than in `sharedUI` for one reason: `sharedUI` is Compose-only
+(`platforms: [android, jvm]`), and the iOS app draws this picture in SwiftUI over Kotlin/Native. With
+the layout in the shared model, the desktop pane and the iOS canvas call the same function — there is
+no transcription to keep in step, and the layout's tests run against the code both hosts link.
 * **One node per note, one edge per triple.** Identity is the note's path (its title only when the
   payload names it without one), so two spellings of the same note are one node. An edge is
   `source → predicate → target` compared without case, so a frontmatter relation and the same `[[…]]`
@@ -237,7 +243,7 @@ nodes, 0.8 → 51.7 at 5,000, 0.1 → 20.8 at 15,000.
 
 Why the boundary exists: the graph is going to change — forces, semantic zoom, larger data — and none
 of that should reach into the window. The renderer can be replaced behind `GraphCanvas`, and the
-layout can change behind `localNoteGraph`, without either knowing about the other.
+layout can change behind `localNoteGraph` in `graphModel`, without either knowing about the other.
 
 `desktopApp/src/NoteGraphPane.kt` is what is left on this side: a **thin adapter**. It keeps the
 pane's sentences (no note selected, a failed query, an empty neighbourhood), the legend and the zoom
@@ -300,13 +306,14 @@ The query is the same one: `graph <note> --direction both`.
 
 **What draws it.** `iosApp/module.yaml` links `//graphModel` over Kotlin/Native, and the SwiftUI canvas
 (`iosApp/src/GraphView.swift`) draws what that module computes. Nothing about the picture is decided
-in Swift: `graphMetrics(densityScale:)` (at density 1, because SwiftUI's points are already device
-independent), `graphFrame(size:metrics:)`, `GraphScene.plot` for the culled, projected scene — dot
-positions and radii, edge ends, the three corners of every arrowhead, label boxes and their
-visibility — `hitTest` and `labelHitTest` for a tap, `GraphViewport.pannedBy` / `zoomedAbout` /
-`zoomed` / `isMoved` for the view, and `visiblePredicateChips` + `placePredicateChips` for the
-chips. The node colours, the legend order and the six-colour palette are the app's own, derived from
-the system's semantic colours the way the desktop derives them from `OnyxColors`.
+in Swift: `localNoteGraph` for which notes are in it and where each sits, `graphMetrics(densityScale:)`
+(at density 1, because SwiftUI's points are already device independent), `graphFrame(size:metrics:)`,
+`GraphScene.plot` for the culled, projected scene — dot positions and radii, edge ends, the three
+corners of every arrowhead, label boxes and their visibility — `hitTest` and `labelHitTest` for a tap,
+`GraphViewport.pannedBy` / `zoomedAbout` / `zoomed` / `isMoved` for the view, and `planPredicateChips`
+for the predicates' boxes and corners. The node colours, the legend order and the six-colour palette
+are the app's own, derived from the system's semantic colours the way the desktop derives them from
+`OnyxColors`.
 
 **The frame path.** One `Canvas`, as on the desktop: dots batched into one path per kind, the quiet
 edges and the raised ones into one path each, names drawn as text in the same pass — no view and no
@@ -323,14 +330,14 @@ nothing to rest on it. The keyboard is the platform's own: `← ↑ → ↓` pan
 while the canvas has focus, and every note on the pane is a named VoiceOver action on the canvas
 rather than an element per node, which replaces the desktop's `Tab` cursor.
 
-**The one standing cost.** Two adapters the desktop has in Kotlin have no iOS-capable home, so they
-are written in Swift and must be kept in step: the neighbourhood itself — which notes are drawn, the
-ring they sit on, their label sides, the 10-neighbour cap — transcribed from
-`sharedUI/src@jvm/OnyxNoteGraph.jvm.kt` into `GraphPictureLayout`, and the chip half that needs text
-measurement, transcribed from `graphCanvas/src/GraphChips.kt` into `GraphChips` (the placement
-itself is the model's). Both modules are Compose-only (`platforms: [android, jvm]`); moving those two
-functions into `graphModel`, which is Compose-free and already linked here, would leave one
-implementation for all three hosts.
+**The one standing cost, removed.** Both adapters that used to be written twice are the model's now.
+The neighbourhood — which notes are drawn, the ring they sit on, their label sides, the 10-neighbour
+cap — is `localNoteGraph` in `graphModel/src/LocalNoteGraph.kt`, called here and by the desktop pane.
+The chip half that needs text measurement is split where the platform really is: `planPredicateChips`
+in `graphModel/src/PredicateChips.kt` chooses the candidates, anchors them at 60% along their lines,
+collects the obstacles and places the chips, and the host supplies one thing — a way to measure a
+predicate into a box (`UIFont` here, a Compose `TextMeasurer` on the desktop). What is left in Swift
+is the measurement and the paint, and both hosts draw exactly the chips the one plan placed.
 
 | File | What it shows |
 | --- | --- |
@@ -341,10 +348,11 @@ implementation for all three hosts.
 These were captured from the running app on an iPhone 18 Pro simulator. This environment has no way
 to inject touches (no Simulator window to click in, no touch automation installed), so the screens
 were reached through a developer entry point rather than by hand: launching with `--graph-screen`
-opens the first note's graph, and `--note-screen` opens the note. It is `GraphScreenshotRoute` — no
-menu item, no button, no flag in the model — and it takes the same path a person does (select the
-note, then switch the pane). Drag, pinch, tap on a node and the keyboard were therefore **not**
-verified by hand.
+opens the first note's graph, and `--note-screen` opens the note. It is `GraphScreenshotRoute`, no
+menu item, no button, no flag in the model, and it takes the same path a person does (select the
+note, then switch the pane). The whole route is inside `#if DEBUG`, so a release build compiles none
+of it and a launch argument cannot open a screen there. Drag, pinch, tap on a node and the keyboard
+were therefore **not** verified by hand.
 
 ## The vault bar
 

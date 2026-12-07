@@ -137,6 +137,16 @@ extension NoteSummary {
         self.init(
             title: document.title, kind: document.kind, path: document.path, tags: document.tags)
     }
+
+    /// The note as the shared model names it.
+    ///
+    /// The engine's `NoteRef` also carries the frontmatter `id`, which nothing the graph layout
+    /// reads depends on: a note is identified by its path, else its title. This is the one way back
+    /// from the screen's summary to the model's own note, for the calls that need the latter — the
+    /// vault's listing a graph marks its unknown neighbours against.
+    var reference: NoteRef {
+        NoteRef(id: nil, title: title, kind: kind, path: path, tags: tags)
+    }
 }
 
 /// One note whose relationships point at the open note.

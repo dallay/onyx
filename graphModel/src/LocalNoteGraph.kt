@@ -1,6 +1,6 @@
-package com.dallay.onyx
+package com.dallay.onyx.graphmodel
 
-import com.dallay.onyx.engine.GraphEdge
+import com.dallay.onyx.engine.GraphEdge as EngineGraphEdge
 import com.dallay.onyx.engine.NoteRef
 import com.dallay.onyx.engine.notesInPaneOrder
 import kotlin.math.PI
@@ -22,36 +22,22 @@ const val LOCAL_GRAPH_RING_X: Float = 0.36f
 /** How far a neighbour sits from the focused note, as a fraction of the drawing area's height. */
 const val LOCAL_GRAPH_RING_Y: Float = 0.30f
 
-/**
- * A point of the graph's own space: `0..1` on both axes, so the layout is computed once and the
- * pane only multiplies by the size it has. `(0.5, 0.5)` is the middle, where the focused note sits.
- *
- * Keeping the layout in this space is what makes it testable without Compose and independent of the
- * window's size: resizing the pane moves nothing in the model, it only scales the drawing.
- */
-data class NoteGraphPoint(val x: Float, val y: Float) {
-    companion object {
-        /** The middle of the drawing area, where the focused note always is. */
-        val Centre = NoteGraphPoint(0.5f, 0.5f)
-    }
-}
+/** How vertical a neighbour has to be before its label goes above or below instead of beside it. */
+private const val LABEL_VERTICAL_SHARE = 0.5
 
 /**
- * The side of its node a title is drawn on.
+ * One note the local graph draws, with where and how the pane draws it.
  *
- * Labels fan outwards from the focused note: a neighbour above it is labelled above, one to the
- * right is labelled to the right. Two neighbouring nodes therefore never push their labels into
- * each other, which is what keeps the small graph readable without a collision pass.
+ * The position is a [GraphPoint] of the graph's own space — `0..1` on both axes — so the layout is
+ * computed once and the pane only multiplies by the size it has, and the side is a [GraphLabelSide]
+ * because that is what the renderer draws a label by.
  */
-enum class NoteGraphLabelSide { Left, Right, Above, Below }
-
-/** One note the local graph draws, with where and how the pane draws it. */
 data class LocalGraphNode(
     val note: NoteRef,
-    /** Where the note sits in the graph's own space; see [NoteGraphPoint]. */
-    val position: NoteGraphPoint,
+    /** Where the note sits in the graph's own space; see [GraphPoint]. */
+    val position: GraphPoint,
     /** The side of the node its title is drawn on. */
-    val labelSide: NoteGraphLabelSide,
+    val labelSide: GraphLabelSide,
     /** Whether this is the note the graph is centred on. */
     val focused: Boolean,
     /**
@@ -153,15 +139,19 @@ fun noteGraphKey(note: NoteRef): String =
  * the pane has nothing to open. An empty listing means "unknown is not knowable here", and no
  * neighbour is marked.
  *
- * **The layout** is deterministic: the focus at [NoteGraphPoint.Centre], the neighbours on an
- * ellipse of [LOCAL_GRAPH_RING_X] by [LOCAL_GRAPH_RING_Y] around it, starting at the top and going
- * clockwise. Nothing is random and nothing depends on the previous frame, so recomposing the pane
- * cannot move a node — there is no simulation to settle and nothing to damp.
+ * **The layout** is deterministic: the focus at [GraphPoint.Centre], the neighbours on an ellipse of
+ * [LOCAL_GRAPH_RING_X] by [LOCAL_GRAPH_RING_Y] around it, starting at the top and going clockwise.
+ * Nothing is random and nothing depends on the previous frame, so recomposing the pane cannot move a
+ * node — there is no simulation to settle and nothing to damp.
+ *
+ * **One implementation.** This lives in `graphModel`, which is Compose-free and linked by every
+ * host, so the desktop pane and the iOS canvas both call it: a layout rule is an edit here, never a
+ * transcription to be kept in step.
  */
 fun localNoteGraph(
     focus: NoteRef,
-    edges: List<GraphEdge>,
-    knownNotes: Collection<NoteRef> = emptyList(),
+    edges: List<EngineGraphEdge>,
+    knownNotes: List<NoteRef> = emptyList(),
     cap: Int = LOCAL_GRAPH_NEIGHBOUR_CAP,
 ): LocalNoteGraph {
     val focusKey = noteGraphKey(focus)
@@ -203,8 +193,8 @@ fun localNoteGraph(
     val nodes = ArrayList<LocalGraphNode>(drawn.size + 1)
     nodes += LocalGraphNode(
         note = focus,
-        position = NoteGraphPoint.Centre,
-        labelSide = NoteGraphLabelSide.Below,
+        position = GraphPoint.Centre,
+        labelSide = GraphLabelSide.Below,
         focused = true,
     )
     drawn.forEachIndexed { index, note ->
@@ -215,7 +205,7 @@ fun localNoteGraph(
         val sine = sin(angle)
         nodes += LocalGraphNode(
             note = note,
-            position = NoteGraphPoint(
+            position = GraphPoint(
                 x = (0.5 + LOCAL_GRAPH_RING_X * cosine).toFloat(),
                 y = (0.5 + LOCAL_GRAPH_RING_Y * sine).toFloat(),
             ),
@@ -235,12 +225,9 @@ fun localNoteGraph(
 }
 
 /** Above or below a neighbour that is mostly over or under the focus; else to its right or left. */
-private fun labelSideOf(cosine: Double, sine: Double): NoteGraphLabelSide = when {
-    sine < -LABEL_VERTICAL_SHARE -> NoteGraphLabelSide.Above
-    sine > LABEL_VERTICAL_SHARE -> NoteGraphLabelSide.Below
-    cosine >= 0 -> NoteGraphLabelSide.Right
-    else -> NoteGraphLabelSide.Left
+private fun labelSideOf(cosine: Double, sine: Double): GraphLabelSide = when {
+    sine < -LABEL_VERTICAL_SHARE -> GraphLabelSide.Above
+    sine > LABEL_VERTICAL_SHARE -> GraphLabelSide.Below
+    cosine >= 0 -> GraphLabelSide.Right
+    else -> GraphLabelSide.Left
 }
-
-/** How vertical a neighbour has to be before its label goes above or below instead of beside it. */
-private const val LABEL_VERTICAL_SHARE = 0.5

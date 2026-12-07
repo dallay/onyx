@@ -41,7 +41,7 @@ struct GraphPane: View {
     @State private var scratch = GraphScene()
 
     @State private var drawings = GraphDrawingCache()
-    @State private var chipPlan: GraphChipPlan?
+    @State private var chipPlan: ChipPlan?
 
     /// The drawing area, in points, as the last layout measured it.
     @State private var paneSize = CGSize.zero
@@ -87,7 +87,7 @@ struct GraphPane: View {
     // MARK: - The picture
 
     @ViewBuilder
-    private func pictureBody(_ picture: GraphPicture) -> some View {
+    private func pictureBody(_ picture: LocalNoteGraph) -> some View {
         let drawing = drawings.contents(of: picture).drawing
         // One column: the legend and the controls, what the picture has to say, then the canvas.
         // The parts are siblings inside this stack rather than inside the screen's own stack, so the
@@ -121,7 +121,7 @@ struct GraphPane: View {
         }
     }
 
-    private func canvas(_ picture: GraphPicture, drawing: GraphDrawing) -> some View {
+    private func canvas(_ picture: LocalNoteGraph, drawing: GraphDrawing) -> some View {
         let contents = drawings.contents(of: picture)
         return Canvas { context, size in
             paint(
@@ -177,8 +177,8 @@ struct GraphPane: View {
         .accessibilityLabel("Graph of \(picture.focus.title) and the notes around it")
         .accessibilityHint("Drag to pan, pinch to zoom, and choose a note to open it.")
         .accessibilityActions {
-            ForEach(picture.nodes.filter { !$0.unknown }, id: \.key) { node in
-                Button(node.note.title) { open(node.note) }
+            ForEach(openable(picture), id: \.key) { node in
+                Button(node.note.title) { open(NoteSummary(node.note)) }
             }
         }
         // The chips are placed when the pane has a size, when it is resized, and when the picture is
@@ -197,6 +197,12 @@ struct GraphPane: View {
         paneSize = size
         guard size.width > 0, size.height > 0 else { return }
         settle(drawing: drawing, viewport: viewport)
+    }
+
+    /// The nodes of `picture` a reader can open, in picture order: what the canvas offers as its
+    /// accessibility actions. A neighbour the vault does not hold is drawn but has nothing to open.
+    private func openable(_ picture: LocalNoteGraph) -> [LocalGraphNode] {
+        picture.nodes.filter { !$0.unknown }
     }
 
     // MARK: - Gestures
@@ -284,15 +290,32 @@ struct GraphPane: View {
     // MARK: - View transitions
 
     /// Places the predicate chips for where the view is now.
+    ///
+    /// The plan is the shared model's (`planPredicateChips`): which edges are candidates, where each
+    /// chip starts, what it may not cover and the corner it is given are all `graphModel`'s, so this
+    /// canvas and the Compose one place chips by the same code. The one thing left here is the
+    /// platform's half — the words and the box they need — measured once per predicate and kept for
+    /// the drawing.
     private func settle(drawing: GraphDrawing, viewport: GraphViewport) {
         guard paneSize.width > 0, paneSize.height > 0 else { return }
-        chipPlan = GraphChips.plan(
-            drawing: drawing,
+        let pane = self.pane
+        let metrics = self.metrics
+        var words: [String: MeasuredPredicate] = [:]
+        let plan = PredicateChipsKt.planPredicateChips(
+            nodes: drawing.nodes,
+            lookup: drawing.lookup,
+            edges: drawing.edges,
             frame: frame,
             viewport: viewport,
             pane: pane,
             metrics: metrics,
-            scratch: scratch)
+            scratch: scratch,
+            measure: { text in
+                let measured = GraphTypeface.measure(text, metrics: metrics)
+                words[text] = measured
+                return measured.chipSize
+            })
+        chipPlan = ChipPlan(plan: plan, words: words)
     }
 
     private func zoom(by factor: Float, drawing: GraphDrawing) {
@@ -323,7 +346,7 @@ struct GraphPane: View {
     // MARK: - The messages
 
     /// The one sentence a note with nothing around it needs, worded as the desktop pane words it.
-    private func emptyMessage(_ picture: GraphPicture) -> String {
+    private func emptyMessage(_ picture: LocalNoteGraph) -> String {
         if picture.hasSelfLink {
             return "\(picture.focus.title) only links to itself, so there is no neighbourhood to draw."
         }
@@ -332,7 +355,7 @@ struct GraphPane: View {
 
     /// The one sentence a capped picture needs: the drawing is partial and the pane says so, rather
     /// than truncating the neighbourhood silently.
-    private func capNotice(_ picture: GraphPicture) -> String {
+    private func capNotice(_ picture: LocalNoteGraph) -> String {
         let hidden = picture.hiddenNeighbours
         let more = hidden == 1 ? "is" : "are"
         return "Showing \(picture.drawnNeighbours) of \(picture.neighbourCount) notes around "
@@ -579,10 +602,13 @@ extension GraphPane {
             let top = CGFloat(scene.labelTop.get(index: index))
             let textWidth = labels.width(at: nodeIndex)
             let x: CGFloat
-            switch node.labelSide {
-            case .left: x = left + width - textWidth
-            case .right: x = left
-            default: x = left + (width - textWidth) / 2
+            if node.labelSide == GraphLabelSide.left {
+                x = left + width - textWidth
+            } else if node.labelSide == GraphLabelSide.right {
+                x = left
+            } else {
+                // Above and below are centred on the box the placement kept for the name.
+                x = left + (width - textWidth) / 2
             }
             let raised = hovered != nil && node.id == hovered
             if raised {
@@ -617,20 +643,23 @@ extension GraphPane {
         palette: GraphPalette,
         pane: GraphSize
     ) {
-        guard let plan = chipPlan, plan.viewport.scale == viewport.scale else { return }
-        let shiftX = CGFloat(viewport.offset.x - plan.viewport.offset.x)
-        let shiftY = CGFloat(viewport.offset.y - plan.viewport.offset.y)
+        guard let plan = chipPlan, plan.plan.viewport.scale == viewport.scale else { return }
+        let shared = plan.plan
+        let shiftX = CGFloat(viewport.offset.x - shared.viewport.offset.x)
+        let shiftY = CGFloat(viewport.offset.y - shared.viewport.offset.y)
         let paneBox = CGRect(
             x: 0,
             y: 0,
             width: CGFloat(pane.width),
             height: CGFloat(pane.height))
-        for chip in plan.chips {
+        for placement in shared.chips {
+            guard let words = plan.words[placement.chip.text] else { continue }
+            let chip = placement.chip
             let box = CGRect(
-                x: chip.topLeft.x + shiftX,
-                y: chip.topLeft.y + shiftY,
-                width: chip.size.width,
-                height: chip.size.height)
+                x: CGFloat(placement.topLeft.x) + shiftX,
+                y: CGFloat(placement.topLeft.y) + shiftY,
+                width: CGFloat(chip.size.width),
+                height: CGFloat(chip.size.height))
             if !box.intersects(paneBox) { continue }
             // The chip's own background masks a little of the line it names, so the words read on
             // the picture rather than on top of it.
@@ -639,12 +668,12 @@ extension GraphPane {
                 with: .color(palette.background))
             let raised = hovered != nil && (chip.sourceId == hovered || chip.targetId == hovered)
             context.draw(
-                text: chip.drawn,
+                text: words.drawn,
                 font: GraphTypeface.chipFont,
                 colour: raised ? palette.chipTextRaised : palette.chipText,
                 at: CGPoint(
                     x: box.minX + CGFloat(metrics.chipPadX),
-                    y: box.minY + (box.height - chip.textSize.height) / 2))
+                    y: box.minY + (box.height - words.textSize.height) / 2))
         }
     }
 
@@ -701,7 +730,7 @@ extension GraphicsContext {
 /// pinch, and the reset control is disabled while the view is already where the layout put it — which
 /// the renderer's own viewport answers, so the two cannot disagree.
 private struct GraphToolbar: View {
-    let picture: GraphPicture
+    let picture: LocalNoteGraph
     let palette: GraphPalette
     let moved: Bool
     let zoom: (Float) -> Void

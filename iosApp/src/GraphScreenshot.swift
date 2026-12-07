@@ -12,7 +12,15 @@ import SwiftUI
 ///
 /// It takes the same path a person does — select the note, then switch the pane to its graph — so the
 /// picture it produces is the picture the switch produces, not a special case in the renderer.
+///
+/// **Debug only.** The trigger is inside `#if DEBUG`, so a release build compiles none of it: the
+/// arguments are not read, nothing is selected and no screen is opened from a launch argument. The
+/// `DEBUG` condition is what the app target's Debug configuration sets
+/// (`SWIFT_ACTIVE_COMPILATION_CONDITIONS = "DEBUG $(inherited)"` in `iosApp/module.xcodeproj`), so the
+/// screenshots this route takes are still reproducible from a Debug build while a Release build has
+/// no developer entry point at all.
 enum GraphScreenshotRoute {
+#if DEBUG
     /// The argument that asks for the graph on start.
     static let graphArgument = "--graph-screen"
 
@@ -34,4 +42,9 @@ enum GraphScreenshotRoute {
         guard ProcessInfo.processInfo.arguments.contains(graphArgument) else { return }
         await model.showGraph()
     }
+#else
+    /// In a release build the route is not compiled in: a launch argument cannot open a screen.
+    @MainActor
+    static func show(in model: OnyxModel, path: Binding<[NoteSummary]>) async {}
+#endif
 }

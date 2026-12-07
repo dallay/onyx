@@ -187,7 +187,7 @@ fun GraphCanvas(
     val typography = remember(nodes, style, metrics, measurer) { GraphTypography(nodes, style, metrics, measurer) }
     val ink = remember { GraphInk() }
     val scene = remember { GraphScene() }
-    val chipPlan = remember(focusId) { mutableStateOf<GraphChipPlan?>(null) }
+    val chipPlan = remember(focusId) { mutableStateOf<ChipPlan?>(null) }
     var hasFocus by remember { mutableStateOf(false) }
     val focusRequester = remember { FocusRequester() }
 

@@ -27,9 +27,10 @@ import com.dallay.onyx.graphcanvas.GraphCanvasState
 import com.dallay.onyx.graphcanvas.GraphStyle
 import com.dallay.onyx.graphmodel.GRAPH_ZOOM_STEP
 import com.dallay.onyx.graphmodel.GraphEdge
-import com.dallay.onyx.graphmodel.GraphLabelSide
 import com.dallay.onyx.graphmodel.GraphNode
 import com.dallay.onyx.graphmodel.GraphPoint
+import com.dallay.onyx.graphmodel.LocalGraphNode
+import com.dallay.onyx.graphmodel.LocalNoteGraph
 
 /**
  * The note pane's graph: the selected note in the middle, the notes it links to and the notes that
@@ -40,13 +41,14 @@ import com.dallay.onyx.graphmodel.GraphPoint
  * note's view. The whole vault is a different picture with different requirements, and is not
  * attempted here.
  *
- * This file is the adapter, and nothing else. The model is [LocalNoteGraph] in `sharedUI`, which
+ * This file is the adapter, and nothing else. The model is [LocalNoteGraph] in `graphModel`, which
  * decides what is in the picture and where each node sits; the renderer is the `graphCanvas` module
- * over `graphModel`, which knows only a node with an id, a label, a style key and a position. Between
- * them sit the two translations below — [LocalGraphNode.toGraphNode] and [graphStyle] — plus the
- * toolbar, whose legend and the palette behind it are Onyx's own vocabulary. The renderer can
- * therefore be replaced without touching the app, and the layout changed without touching the
- * renderer.
+ * over the same `graphModel`, which knows only a node with an id, a label, a style key and a
+ * position. Between them sit the two translations below — [LocalGraphNode.toGraphNode] and
+ * [graphStyle] — plus the toolbar, whose legend and the palette behind it are Onyx's own vocabulary.
+ * The renderer can therefore be replaced without touching the app, and the layout changed without
+ * touching the renderer — and the iOS canvas, which links the same module, gets the same layout for
+ * free.
  */
 @Composable
 internal fun NoteGraphPane(state: OnyxDesktopState, modifier: Modifier) {
@@ -209,12 +211,7 @@ private fun LocalGraphNode.toGraphNode(): GraphNode = GraphNode(
     label = note.title,
     styleKey = note.kind,
     position = GraphPoint(position.x, position.y),
-    labelSide = when (labelSide) {
-        NoteGraphLabelSide.Left -> GraphLabelSide.Left
-        NoteGraphLabelSide.Right -> GraphLabelSide.Right
-        NoteGraphLabelSide.Above -> GraphLabelSide.Above
-        NoteGraphLabelSide.Below -> GraphLabelSide.Below
-    },
+    labelSide = labelSide,
     focused = focused,
     placeholder = unknown,
     detail = if (unknown) {
