@@ -298,6 +298,10 @@ internal fun DrawScope.drawNodes(
  * the box's right edge, above or below it is centred — so a name that is shorter than its box sits
  * exactly where the box it replaces sat. The keyboard's cursor and the node under the pointer get the
  * background the label element used to draw itself.
+ *
+ * A name is drawn at the opacity the scene gives it (`labelAlpha`): fully opaque at the framing the
+ * layout chose, fading as the view zooms out, and not in the scene at all below the threshold. The
+ * hover background fades with its words, so a name never sits under an opaque box it no longer fills.
  */
 internal fun DrawScope.drawLabels(
     scene: GraphScene,
@@ -320,9 +324,10 @@ internal fun DrawScope.drawLabels(
         val top = scene.labelTop[slot]
         val raised = hoveredId != null && node.id == hoveredId
         val cursor = cursorId != null && node.id == cursorId
+        val alpha = scene.labelAlpha[slot]
         if (raised || cursor) {
             drawRoundRect(
-                color = style.labelHover,
+                color = style.labelHover.copy(alpha = style.labelHover.alpha * alpha),
                 topLeft = Offset(left, top),
                 size = box,
                 cornerRadius = corner,
@@ -330,7 +335,7 @@ internal fun DrawScope.drawLabels(
         }
         if (cursor) {
             drawRoundRect(
-                color = style.focusRing,
+                color = style.focusRing.copy(alpha = style.focusRing.alpha * alpha),
                 topLeft = Offset(left, top),
                 size = box,
                 cornerRadius = corner,
@@ -343,9 +348,10 @@ internal fun DrawScope.drawLabels(
             GraphLabelSide.Right -> left
             GraphLabelSide.Above, GraphLabelSide.Below -> left + (metrics.labelWidth - textWidth) / 2f
         }
+        val colour = if (raised) style.labelRaised else style.label
         drawText(
             textLayoutResult = layout,
-            color = if (raised) style.labelRaised else style.label,
+            color = colour.copy(alpha = colour.alpha * alpha),
             topLeft = Offset(x, top),
         )
     }

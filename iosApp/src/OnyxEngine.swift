@@ -123,8 +123,6 @@ struct NoteDocument: Identifiable, Equatable, Sendable {
     /// The body without its frontmatter, exactly as `noteBody` returns it; the editor is seeded
     /// from this, so the frontmatter can never reach the editor.
     let body: String
-    /// The blocks `parseMarkdown` produced from that body.
-    let blocks: [NoteBlock]
 
     var id: String { path }
 
@@ -196,6 +194,20 @@ final class VaultEngine: @unchecked Sendable {
     /// Replaces the body of `target` and answers the note as it now reads, or the engine's message.
     func saveBody(_ target: String, body: String) async -> EngineAnswer<NoteDocument> {
         await perform { $0.saveBody(target, body: body) }
+    }
+
+    /// The blocks of one note body, parsed on the engine's own queue.
+    ///
+    /// `parseMarkdown` is a Swift call into Kotlin that builds the whole block tree, so it belongs
+    /// where every other engine call belongs: off the main actor. It is a separate step from `show`
+    /// rather than part of it, so a long note's text is on screen while its blocks are still being
+    /// built — and so the parse of one note cannot hold up the engine's next query for a newer one.
+    func parseBlocks(_ body: String) async -> [NoteBlock] {
+        await perform { _ in
+            NoteBlock.blocks(
+                from: MarkdownKt.parseMarkdown(
+                    source: body.trimmingCharacters(in: .whitespacesAndNewlines)))
+        }
     }
 
     /// Closes the open session. The next `open` starts a fresh one.
@@ -304,8 +316,13 @@ private final class EngineCore: @unchecked Sendable {
 }
 
 extension NoteDocument {
-    /// The screen model of `show`'s answer: the fields, the body without its frontmatter, and the
-    /// document Kotlin's parser built from that body.
+    /// The screen model of `show`'s answer: its fields and the body without its frontmatter.
+    ///
+    /// The body's blocks are *not* parsed here. A note's text is what the screen can draw at once and
+    /// its blocks are what costs time, so the two are separate steps: this one fills in what the
+    /// engine already answered, and `VaultEngine.parseBlocks` builds the rest off the main actor (see
+    /// `OnyxModel.parseBody`). Obsidian refuses to parse more than 32 KB on its main thread for the
+    /// same reason, and pays a worker for the rest.
     init(_ shown: ShowResult) {
         title = shown.title
         kind = shown.kind
@@ -313,8 +330,5 @@ extension NoteDocument {
         tags = shown.tags
         links = shown.links
         body = NoteTextKt.noteBody(source: shown.source)
-        blocks = NoteBlock.blocks(
-            from: MarkdownKt.parseMarkdown(
-                source: body.trimmingCharacters(in: .whitespacesAndNewlines)))
     }
 }

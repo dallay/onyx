@@ -586,6 +586,10 @@ extension GraphPane {
     /// A label to the left of its dot ends at the box's right edge, one above or below is centred, and
     /// one to the right starts at the box's left edge — so a name shorter than its box sits exactly
     /// where the box it replaces sat.
+    ///
+    /// Each name is drawn at the opacity `graphModel` gives it (`labelAlpha`): fully opaque at the
+    /// framing the layout chose, fading as the picture is zoomed out, and absent from the scene below
+    /// the threshold — the same rule, at the same zoom, as the Compose canvas.
     private func paintLabels(
         _ context: inout GraphicsContext,
         drawing: GraphDrawing,
@@ -611,9 +615,10 @@ extension GraphPane {
                 x = left + (width - textWidth) / 2
             }
             let raised = hovered != nil && node.id == hovered
+            let alpha = Double(scene.labelAlpha.get(index: index))
             if raised {
                 // The box a name occupies is what the placement reserved, so the raised background
-                // is the box itself rather than the words drawn in it.
+                // is the box itself rather than the words drawn in it — and it fades with them.
                 context.fill(
                     Path(
                         roundedRect: CGRect(
@@ -622,12 +627,12 @@ extension GraphPane {
                             width: width,
                             height: CGFloat(metrics.labelHeight)),
                         cornerRadius: 4),
-                    with: .color(palette.labelHover))
+                    with: .color(palette.labelHover.opacity(alpha)))
             }
             context.draw(
                 text: labels.text(at: nodeIndex),
                 font: GraphTypeface.labelFont,
-                colour: raised ? palette.labelRaised : palette.label,
+                colour: (raised ? palette.labelRaised : palette.label).opacity(alpha),
                 at: CGPoint(x: x, y: top))
         }
     }

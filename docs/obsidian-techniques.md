@@ -758,3 +758,14 @@ better mechanism, we should only verify it happens).
 - The app bundle was read only. Nothing from `/Applications/Obsidian.app` was copied into this
   repository; the extraction lived in a `mktemp -d` directory outside it. No code, asset or font from
   Obsidian was reused — the findings are techniques, reimplemented in our own terms.
+
+## Update: the idle claim is now proven
+
+An earlier version of this document listed the settle-and-stop behaviour as something we had not
+implemented. It is implemented and measured: a settled graph draws 0 frames and uses 0.46 % CPU over
+a three-second window at 15,000 nodes, with two captures four seconds apart being pixel-identical. The
+numbers are in `docs/graph-scale-measurements.md`.
+
+The other two ranked items also landed: Markdown parsing moved off the composing thread behind a
+generation guard on both desktop and iOS, and a zoom gate fades node labels below scale 1 in front of
+the existing overlap grid rather than replacing it.

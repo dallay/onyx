@@ -16,6 +16,7 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Window
 import androidx.compose.ui.window.application
 import androidx.compose.ui.window.rememberWindowState
+import kotlinx.coroutines.delay
 import com.dallay.onyx.graphcanvas.GraphCanvas
 import com.dallay.onyx.graphcanvas.GraphCanvasState
 import com.dallay.onyx.graphcanvas.GraphStyle
@@ -37,6 +38,7 @@ import com.dallay.onyx.graphmodel.hitTest
 import com.dallay.onyx.graphmodel.placePredicateChips
 import com.dallay.onyx.graphmodel.titleRect
 import java.util.Locale
+import java.lang.management.ManagementFactory
 import kotlin.math.cos
 import kotlin.math.sin
 import kotlin.math.sqrt
@@ -88,18 +90,24 @@ private enum class Stage(val label: String) {
 }
 
 /**
- * What the renderer is asked to draw. The node layer is always drawn — the canvas composes a label
- * element per node whatever the caller passes — so the three variants subtract the layers below it
- * to show which one the cost comes from:
+ * What the renderer is asked to draw, and — in [Idle] — how it is asked to behave once the picture
+ * has stopped changing. The node layer is always drawn, so the three drawing variants subtract the
+ * layers below it to show which one the cost comes from:
  *
  * - [Full] draws the whole picture: dots, labels, lines, arrowheads and predicate chips.
  * - [NoChips] drops every edge *label*, so no chip is measured or placed; the lines are still drawn.
  * - [NoEdges] drops the edges, leaving the node layer on its own.
+ * - [Idle] draws the whole picture and then *stops*: no pan, no input, one quiet window, and the
+ *   frames the canvas draws during it. Obsidian halts its render loop after 60 idle frames and its
+ *   simulation at `alpha <= 0.001`; this row is the equivalent sentence for our renderer — a settled
+ *   graph, with no pointer, does not draw — stated as a measurement instead of a claim. It is not a
+ *   drawing variant: it is the one row that says idleness costs nothing.
  */
 private enum class Variant(val label: String) {
     Full("full"),
     NoChips("no-chips"),
     NoEdges("no-edges"),
+    Idle("idle"),
 }
 
 /** The benchmark's settings, with the defaults the recorded table was produced with. */
@@ -113,6 +121,14 @@ private data class BenchmarkOptions(
     val variant: Variant,
     /** The wall-clock budget for placing every predicate chip, the one quadratic measurement. */
     val chipBudgetSeconds: Int,
+    /**
+     * How long the idle variant watches a settled picture before it reports, in milliseconds.
+     *
+     * Long enough to be honest about a loop that waits for input rather than for a tick: the chip
+     * placement happens 90 ms after the last movement, so a window of a couple of seconds would catch
+     * a hidden timer waking up at any plausible interval.
+     */
+    val idleWindowMillis: Int,
     /** The halt that guarantees this process ends, whatever a stage is doing. */
     val deadlineSeconds: Int,
 ) {
@@ -130,8 +146,10 @@ private data class BenchmarkOptions(
                 variant = when (values["variant"]) {
                     "no-chips" -> Variant.NoChips
                     "no-edges" -> Variant.NoEdges
+                    "idle" -> Variant.Idle
                     else -> Variant.Full
                 },
+                idleWindowMillis = values["idle-window-ms"]?.toIntOrNull() ?: 2_000,
                 chipBudgetSeconds = values["chip-budget-seconds"]?.toIntOrNull() ?: 60,
                 deadlineSeconds = values["deadline-seconds"]?.toIntOrNull() ?: 180,
             )
@@ -145,6 +163,9 @@ private const val DENSITY = 2f
 /** The window the render stage draws into, in dp, so a model stage and a frame frame the same picture. */
 private const val WINDOW_WIDTH_DP = 1400f
 private const val WINDOW_HEIGHT_DP = 900f
+
+/** How long a settled picture waits before the idle row starts counting: past the chip placement. */
+private const val IDLE_SETTLE_MILLIS = 500L
 
 /** The seed every dataset is generated from, so two runs measure the same graph. */
 private const val SEED = 20_270_107L
@@ -401,6 +422,13 @@ private fun runRender(options: BenchmarkOptions) {
                             "${((firstDrawnAt - composedAt) / 1_000_000.0).round()}",
                     )
 
+                    // The idle row is the one that does not drive anything: it lets the picture
+                    // settle and then watches whether the canvas draws a frame at all.
+                    if (options.variant == Variant.Idle) {
+                        measureIdle(state, options, graph.nodes.size)
+                        Runtime.getRuntime().halt(0)
+                    }
+
                     val intervals = ArrayList<Long>(options.frames)
                     var previous = firstDrawnAt
                     val animationStart = previous
@@ -442,6 +470,9 @@ private fun runRender(options: BenchmarkOptions) {
                             "p50_ms=${(p50 / 1_000_000.0).round(2)} " +
                             "p95_ms=${(p95 / 1_000_000.0).round(2)} " +
                             "max_ms=${(sorted.last() / 1_000_000.0).round(2)} " +
+                            // The counter the idle row reads, shown here too so the two rows are
+                            // comparable: a pan draws, and this is the number that says so.
+                            "drawn=${state.framesDrawn} " +
                             "rss_mb=${residentMegabytes().let { if (it.isNaN()) "n/a" else it.round() }} " +
                             "heap_mb=${heapMegabytes().round()}",
                     )
@@ -467,6 +498,64 @@ private fun runRender(options: BenchmarkOptions) {
         )
         Runtime.getRuntime().halt(71)
     }
+}
+
+/**
+ * Watches a picture that nobody is touching and reports what it cost.
+ *
+ * The contract the renderer promises is the one Obsidian states in its own source — *a settled graph
+ * with no pointer does not draw* — and this is the row that makes it measurable instead of assumed:
+ *
+ * 1. Wait [IDLE_SETTLE_MILLIS] past the first frame. The last thing that changes on its own is the
+ *    predicate-chip placement, 90 ms after the view last moved, and that placement is one more
+ *    composition and one more draw; waiting well past it means the picture really is at rest before
+ *    the counting starts.
+ * 2. Remember the canvas's own frame counter ([GraphCanvasState.framesDrawn]) and the process's CPU
+ *    time.
+ * 3. Sleep for [BenchmarkOptions.idleWindowMillis] with nothing but `delay`, which uses the
+ *    dispatcher's timer and not the frame clock, so the measurement cannot keep the frame loop
+ *    alive by watching it.
+ * 4. Report the frames drawn and the CPU time spent in that window.
+ *
+ * Zero frames is the result the renderer is expected to give: there is no `withFrameNanos` loop, no
+ * repeating animation and no polling timer anywhere in [GraphCanvas] — the canvas is invalidated by
+ * a change of viewport, pointer, cursor or picture, and by nothing else — so an idle picture is
+ * event-driven and the next frame is the next input. A non-zero count here is a real finding: some
+ * part of the pane is scheduling work while nothing moves, and the number says how much.
+ */
+private suspend fun measureIdle(state: GraphCanvasState, options: BenchmarkOptions, nodes: Int) {
+    delay(IDLE_SETTLE_MILLIS)
+    val drawnBefore = state.framesDrawn
+    val cpuBefore = processCpuNanos()
+    val startedAt = System.nanoTime()
+    delay(options.idleWindowMillis.toLong())
+    val elapsedMillis = (System.nanoTime() - startedAt) / 1_000_000.0
+    val frames = state.framesDrawn - drawnBefore
+    val cpuNanos = processCpuNanos()?.let { current -> cpuBefore?.let { current - it } }
+    report(
+        "RESULT stage=render nodes=$nodes variant=${options.variant.label} measured=true " +
+            "idle_window_ms=${elapsedMillis.round()} idle_frames=$frames " +
+            "idle_ok=${frames == 0L} drawn_total=${state.framesDrawn} " +
+            "idle_cpu_ms=${cpuNanos?.let { (it / 1_000_000.0).round(2) } ?: "n/a"} " +
+            "idle_cpu_pct=" +
+            (cpuNanos?.let { (it / (elapsedMillis * 1_000_000.0) * 100.0).round(2) } ?: "n/a") +
+            " rss_mb=${residentMegabytes().let { if (it.isNaN()) "n/a" else it.round() }} " +
+            "heap_mb=${heapMegabytes().round()}",
+    )
+}
+
+/**
+ * This process's own CPU time in nanoseconds, if the host can report it.
+ *
+ * Resident memory alone cannot say "idle costs nothing": a process can hold 400 MB and burn no
+ * cycles, or hold the same 400 MB and re-draw sixty times a second. CPU time over the idle window is
+ * the honest second number, and the frame counter is the first.
+ */
+private fun processCpuNanos(): Long? = try {
+    (ManagementFactory.getOperatingSystemMXBean() as? com.sun.management.OperatingSystemMXBean)
+        ?.processCpuTime
+} catch (_: Throwable) {
+    null
 }
 
 /** This process's resident set in megabytes, if the host can report it. */
@@ -644,7 +733,7 @@ private object SyntheticGraph {
         val built = build(source(size))
         val nodes = layout(built.nodes)
         val edges = when (variant) {
-            Variant.Full -> built.edges
+            Variant.Full, Variant.Idle -> built.edges
             Variant.NoChips -> built.edges.map { edge -> edge.copy(label = null) }
             Variant.NoEdges -> emptyList()
         }

@@ -1,5 +1,6 @@
 package com.dallay.onyx.graphmodel
 
+import kotlin.math.log2
 import kotlin.math.max
 import kotlin.math.sqrt
 
@@ -33,6 +34,33 @@ private const val LABEL_CELL_DP: Float = 8f
 
 /** The most cells the label grid may take, so an outsized pane cannot ask for a huge array. */
 private const val LABEL_GRID_CELLS: Int = 1_000_000
+
+/**
+ * The zoom at which the label gate opens: below [GRAPH_LABEL_FADE_THRESHOLD] a name is not drawn at
+ * all, above it the name is fully opaque.
+ *
+ * It follows Obsidian's own rule, read out of its renderer: `alpha = clamp(log2(scale) + 1 −
+ * threshold, 0, 1)`, with the threshold at `0`. Because the view's zoom range is
+ * [GRAPH_MIN_SCALE]..[GRAPH_MAX_SCALE] — `0.5..2.5` — the effect is exactly theirs over exactly our
+ * range: names are fully opaque from the framing the layout chose (scale `1`) upwards, they fade
+ * linearly in log-zoom between `1` and `0.5`, and at the smallest zoom the picture is a set of dots
+ * and lines with no names on it at all.
+ *
+ * It lives here rather than in a renderer so the Compose canvas and the SwiftUI one fade the same
+ * picture at the same zoom, and it is a *gate in front of* the occupancy grid rather than a
+ * replacement for it: an invisible name never claims a cell, and a faded one still does.
+ */
+const val GRAPH_LABEL_FADE_THRESHOLD: Float = 0f
+
+/**
+ * How opaque a name is at [scale]: `0` when it is not drawn, `1` when it is fully drawn.
+ *
+ * The one function the three platforms share for this, so a name cannot be at one opacity on the
+ * desktop and another on iOS. A zoom that is not a positive number is no names rather than a
+ * nonsense alpha.
+ */
+fun labelZoomAlpha(scale: Float): Float =
+    if (!(scale > 0f)) 0f else (log2(scale) + 1f - GRAPH_LABEL_FADE_THRESHOLD).coerceIn(0f, 1f)
 
 /**
  * One picture's node ids resolved to their place in its node list, once.
@@ -111,6 +139,16 @@ class GraphScene {
     var labelVisible: BooleanArray = BooleanArray(0)
         private set
 
+    /**
+     * How opaque each visible name is drawn: `1` at the framing the layout chose, fading to `0` as
+     * the view zooms out, and `0` for a name the gate or the grid left out.
+     *
+     * It is a number per slot rather than a flag because the fade is worth having: a name that
+     * vanished in one frame reads as a glitch, and multiplying a colour's alpha costs nothing.
+     */
+    var labelAlpha: FloatArray = FloatArray(0)
+        private set
+
     /** The cells of the pane already taken by a name, and its shape. */
     private var labelGrid = BooleanArray(0)
     private var gridCell = 0f
@@ -187,6 +225,7 @@ class GraphScene {
         val scale = viewport.scale
         val shiftX = viewport.offset.x
         val shiftY = viewport.offset.y
+        val labelGate = labelZoomAlpha(scale)
 
         for (index in nodes.indices) {
             val node = nodes[index]
@@ -207,7 +246,12 @@ class GraphScene {
             nodeRadius[slot] = radius
             labelLeft[slot] = titleLeft(node, x, pane, metrics)
             labelTop[slot] = titleTop(node, y, pane, metrics)
-            labelVisible[slot] = claimLabel(labelLeft[slot], labelTop[slot], metrics)
+            labelAlpha[slot] = labelGate
+            // The gate comes first: a name too small to read never claims a cell, so the grid below
+            // only ever sees the candidates that could be legible. A faded name still claims one —
+            // it is on screen, and the grid is what keeps it off another name.
+            labelVisible[slot] = labelGate > 0f &&
+                claimLabel(labelLeft[slot], labelTop[slot], metrics)
             nodeCount = slot + 1
         }
 
@@ -324,6 +368,7 @@ class GraphScene {
         labelLeft = FloatArray(grown)
         labelTop = FloatArray(grown)
         labelVisible = BooleanArray(grown)
+        labelAlpha = FloatArray(grown)
     }
 
     private fun ensureEdges(capacity: Int) {

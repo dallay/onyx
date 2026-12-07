@@ -1,6 +1,10 @@
 import SwiftUI
 
-/// One note: its fields, its body drawn from `parseMarkdown`, its link targets and its backlinks.
+/// One note: its fields, its body drawn from the blocks `parseMarkdown` produced, its link targets
+/// and its backlinks.
+///
+/// Nothing here parses: the blocks arrive from `OnyxModel`, which builds them on the engine's queue,
+/// so opening a long note never puts its parse on the main actor.
 struct NoteDetailView: View {
     @ObservedObject var model: OnyxModel
 
@@ -72,7 +76,8 @@ struct NoteDetailView: View {
             })
     }
 
-    /// The note: its fields, its body drawn from `parseMarkdown`, its link targets and its backlinks.
+    /// The note: its fields, its body drawn from the model's parsed blocks, its link targets and its
+    /// backlinks.
     private var document: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 16) {
@@ -116,12 +121,24 @@ struct NoteDetailView: View {
         Divider()
 
         if document.hasBody {
-            MarkdownBodyView(
-                blocks: document.blocks,
-                isResolved: { model.resolve($0) != nil },
-                open: { target in
-                    if let resolved = model.resolve(target) { open(resolved) }
-                })
+            // The blocks are the model's, parsed on the engine's queue and published when they
+            // answer: this view never parses Markdown, so the main actor is never the parser's
+            // thread (see `OnyxModel.parseBody`). Until they arrive the pane keeps the previous
+            // note's blocks or says quietly that it is working, instead of showing an empty body.
+            if model.blocksPath == document.path {
+                MarkdownBodyView(
+                    blocks: model.blocks,
+                    isResolved: { model.resolve($0) != nil },
+                    open: { target in
+                        if let resolved = model.resolve(target) { open(resolved) }
+                    })
+            } else {
+                // A written sentence rather than a spinner: the pane has one thing to say while the
+                // blocks are built, and an indicator would animate for as long as the parse takes.
+                Text("Formatting the note\u{2026}")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+            }
         } else {
             Text("This note has no body.")
                 .font(.body)

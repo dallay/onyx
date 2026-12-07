@@ -99,6 +99,27 @@ class GraphCanvasState {
     /** Whether the view has been moved from the framing the caller's layout chose. */
     val isMoved: Boolean get() = viewport.isMoved
 
+    /**
+     * How many times this canvas has drawn since it was created.
+     *
+     * It answers the one question the rest of the renderer only promises: *a picture whose viewport
+     * and data have stopped changing draws no further frames*. Nothing here schedules a timer or a
+     * repeating animation — the canvas is invalidated by a change of the viewport, of the pointer,
+     * of the keyboard's cursor or of the picture, and by nothing else — so a settled graph costs
+     * nothing until the next input; this is the number that proves it rather than asserts it.
+     *
+     * A plain `Long` and not snapshot state, deliberately: it is written from the draw phase, and a
+     * state write there would invalidate the very thing it is counting. Reading it never recomposes
+     * anything either, so a host can watch it without waking the picture up.
+     */
+    var framesDrawn: Long = 0L
+        private set
+
+    /** Counts one draw of the canvas. Called by the canvas itself, once per frame it paints. */
+    internal fun countFrame() {
+        framesDrawn += 1
+    }
+
     /** Zooms by [factor] about the middle of the picture. */
     fun zoom(factor: Float) {
         viewport = viewport.zoomed(factor)
@@ -422,6 +443,7 @@ fun GraphCanvas(
                     // pan invalidates the drawing and nothing else, so a frame of a drag recomposes
                     // no part of this pane. The scene is filled again for that viewport into arrays
                     // it already has, so the frame allocates nothing either.
+                    state.countFrame()
                     val viewport = state.viewport
                     scene.plot(nodes, lookup, edges, frame, viewport, modelPane, metrics)
                     val hovered = pointers.hovered

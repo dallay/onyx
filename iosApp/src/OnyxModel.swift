@@ -40,6 +40,16 @@ final class OnyxModel: ObservableObject {
     /// The shown note, or `nil` while it loads or when it could not be read.
     @Published private(set) var note: NoteDocument?
 
+    /// The blocks of the shown note's body, drawn by the note screen.
+    ///
+    /// They are parsed on the engine's queue rather than on the main actor and published here when
+    /// the parse answers, which is why [blocksPath] exists: the screen draws these only for the note
+    /// they were parsed from.
+    @Published private(set) var blocks: [NoteBlock] = []
+
+    /// The path [blocks] belong to, or `nil` while no body has been parsed yet.
+    @Published private(set) var blocksPath: String?
+
     /// The notes whose relationships point at `selected`.
     @Published private(set) var backlinks: [BacklinkSummary] = []
 
@@ -88,6 +98,9 @@ final class OnyxModel: ObservableObject {
 
     /// Increases with every graph load, so an answer for a view that has moved on is dropped.
     private var graphGeneration = 0
+
+    /// Increases with every body parse, so a slow parse of one note cannot replace a newer one.
+    private var bodyGeneration = 0
 
     /// Whether the bundled vault has been installed and opened once already.
     private var opened = false
@@ -178,12 +191,14 @@ final class OnyxModel: ObservableObject {
 
         let shown = await engine.show(target.title)
         guard isCurrent(mine) else { return }
+        let shownDocument: NoteDocument
         switch shown {
         case let .failure(message):
             error = message
             return
         case let .value(document):
             note = document
+            shownDocument = document
         }
 
         let incoming = await engine.backlinks(target.title)
@@ -194,6 +209,10 @@ final class OnyxModel: ObservableObject {
         case let .value(listed):
             backlinks = listed
         }
+
+        // The note's text is on screen; its blocks are built away from the main actor and published
+        // when they answer, guarded by their own generation.
+        await parseBody(shownDocument)
 
         // The graph is the pane's other view of the same note, so it follows the same selection: a
         // click in the notes list — or on a node of the canvas — re-centres it on the note that is
@@ -321,7 +340,31 @@ final class OnyxModel: ObservableObject {
             note = document
             selected = notes.first { $0.path == document.path } ?? NoteSummary(document)
             clearEdit()
+            // A saved body is a new body: its blocks are re-parsed the same way they were first.
+            await parseBody(document)
         }
+    }
+
+    // MARK: - The body's blocks
+
+    /// Parses [document]'s body away from the main actor and publishes the blocks it answers with.
+    ///
+    /// The rule the desktop pane keeps is kept here too: parse off the frame, and let no earlier
+    /// answer replace a later one. [bodyGeneration] is the guard — a parse that was asked for before
+    /// another selection has a stale generation and drops its answer — so opening note A and then
+    /// note B can never end with A's blocks under B's title.
+    ///
+    /// The blocks of the note already on screen stay published until the new ones arrive, which is
+    /// what keeps a note switch from flashing an empty body. Nothing animates while they are on
+    /// their way: a spinner in the pane would be a frame source that never stops, and the one thing
+    /// the view has to know is whether it has blocks to draw.
+    private func parseBody(_ document: NoteDocument) async {
+        bodyGeneration += 1
+        let mine = bodyGeneration
+        let parsed = await engine.parseBlocks(document.body)
+        guard mine == bodyGeneration else { return }
+        blocks = parsed
+        blocksPath = document.path
     }
 
     // MARK: - Generations

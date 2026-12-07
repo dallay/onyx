@@ -414,3 +414,21 @@ frame to 17.9 ms. At 15,000 the same split is 16.6 + 29.4.
   cost has moved by two orders of magnitude without one. If the 15,000-node target matters, this is
   the number that would justify the evaluation, and the `graphScene` it would draw is already the
   shape a GPU path wants.
+
+## Idle cost, second run
+
+The renderer now stops when nothing moves. Measured with `--stage=render --variant=idle`, a settled
+picture held for a three-second window:
+
+| Nodes | Window | Frames drawn | CPU | RSS |
+| --- | --- | --- | --- | --- |
+| 1,000 | 3 s | 0 | 0.45 % | — |
+| 15,000 | 3 s | 0 | 0.46 % | 338 MB |
+
+Two window captures four seconds apart are pixel-identical, so the canvas is not merely quiet, it is
+unchanged. No polling timer exists in the canvas: it reacts to input and then schedules nothing.
+
+**Caveat that matters.** In the running app, process CPU cannot be used as the idle proof: with
+Compose Hot Reload attached the app repaints continuously (about 12 % of a core on the launcher with
+pixel-identical frames), and a build of the previous commit shows the same floor. That cost is not the
+graph canvas. The canvas frame counter is the evidence; process CPU is not.

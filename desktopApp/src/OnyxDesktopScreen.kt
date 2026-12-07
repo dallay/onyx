@@ -733,16 +733,28 @@ private fun NoteContent(shown: ShowResult, state: OnyxDesktopState, modifier: Mo
                 )
             }
         } else {
-            // The body is Markdown, so it is parsed once per note and drawn block by block. The
-            // selection container keeps every span selectable, links included.
-            val document = remember(body) { parseMarkdown(body) }
-            SelectionContainer {
-                MarkdownBody(
-                    document = document,
-                    exists = { target -> state.resolve(target) != null },
-                    onWikilink = { target -> state.resolve(target)?.let { state.select(it) } },
-                    modifier = Modifier.fillMaxWidth(),
-                )
+            // The body is Markdown, and parsing it is the one part of opening a note that is not
+            // free: a long note parsed in `remember(body)` is a stall in the frame that shows it,
+            // which is why Obsidian hands anything over 32 KB to a worker. The parse happens on a
+            // background dispatcher here and the blocks are published to the composition, so this
+            // frame draws the previous document — or the placeholder below — and the next one draws
+            // the note. Only the selection container waits, and it keeps every span selectable,
+            // links included.
+            val scope = rememberCoroutineScope()
+            val loader = remember { NoteBodyLoader(scope) }
+            LaunchedEffect(body) { loader.load(body) }
+            val document = loader.document
+            if (document == null) {
+                QuietPlaceholder("Formatting the note…")
+            } else {
+                SelectionContainer {
+                    MarkdownBody(
+                        document = document,
+                        exists = { target -> state.resolve(target) != null },
+                        onWikilink = { target -> state.resolve(target)?.let { state.select(it) } },
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                }
             }
         }
         Spacer(Modifier.height(28.dp))
@@ -1003,6 +1015,23 @@ internal fun PaneMessage(message: String) {
         text = message,
         modifier = Modifier.padding(horizontal = 20.dp, vertical = 16.dp),
         style = MaterialTheme.typography.bodyMedium,
+        color = MaterialTheme.colorScheme.onSurfaceVariant,
+    )
+}
+
+/**
+ * The body's placeholder while its blocks are being parsed.
+ *
+ * It reserves a line of the note's own height rather than animating or saying nothing, so the pane
+ * does not jump when the text replaces it — a shimmering skeleton would be another frame source on
+ * a pane whose whole point here is that the parse is not on the frame.
+ */
+@Composable
+private fun QuietPlaceholder(message: String) {
+    Text(
+        text = message,
+        style = MaterialTheme.typography.bodyMedium,
+        lineHeight = 26.sp,
         color = MaterialTheme.colorScheme.onSurfaceVariant,
     )
 }
