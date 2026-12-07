@@ -8,6 +8,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.unit.DpSize
 import androidx.compose.ui.unit.dp
@@ -20,10 +21,12 @@ import com.dallay.onyx.graphcanvas.GraphCanvasState
 import com.dallay.onyx.graphcanvas.GraphStyle
 import com.dallay.onyx.graphmodel.GRAPH_CHIP_POSITION
 import com.dallay.onyx.graphmodel.GraphEdge
+import com.dallay.onyx.graphmodel.GraphFrame
 import com.dallay.onyx.graphmodel.GraphLabelSide
+import com.dallay.onyx.graphmodel.GraphMetrics
 import com.dallay.onyx.graphmodel.GraphNode
-import com.dallay.onyx.graphmodel.GraphPoint
 import com.dallay.onyx.graphmodel.GraphOffset
+import com.dallay.onyx.graphmodel.GraphPoint
 import com.dallay.onyx.graphmodel.GraphPredicateChip
 import com.dallay.onyx.graphmodel.GraphRect
 import com.dallay.onyx.graphmodel.GraphSize
@@ -33,54 +36,85 @@ import com.dallay.onyx.graphmodel.graphMetrics
 import com.dallay.onyx.graphmodel.hitTest
 import com.dallay.onyx.graphmodel.placePredicateChips
 import com.dallay.onyx.graphmodel.titleRect
+import java.util.Locale
 import kotlin.math.cos
 import kotlin.math.sin
 import kotlin.math.sqrt
-import java.util.Locale
 import kotlin.random.Random
-import kotlin.system.exitProcess
 
 /**
- * The developer-only scale benchmark for the Compose graph renderer.
+ * The developer-only scale benchmark for the graph renderer.
  *
- * It is not part of the app: nothing in the window's flow reaches this file, no menu opens it and no
- * argument to `com.dallay.onyx.MainKt` starts it. It is a second entry point, run deliberately from
- * a shell while working on the renderer's performance:
+ * It is not reachable from the app: nothing in the window's flow calls this file, no menu opens it,
+ * and no argument to `com.dallay.onyx.MainKt` starts it. It is a second entry point, run
+ * deliberately from a shell:
  *
  * ```
- * ./kotlin run -m desktopApp -p jvm -v release \
- *     --main-class com.dallay.onyx.benchmark.GraphBenchmarkKt -- --nodes=1000 --stage=render
+ * ./kotlin run -m desktopApp -p jvm --no-compose-hot-reload \
+ *     --main-class com.dallay.onyx.benchmark.GraphBenchmarkKt -- --stage=model --nodes=1000
+ * ./kotlin run -m desktopApp -p jvm --no-compose-hot-reload \
+ *     --main-class com.dallay.onyx.benchmark.GraphBenchmarkKt -- --stage=render --nodes=1000
  * ```
  *
- * Two stages, because the picture can stall before it is ever drawn and a stall with two causes
+ * Two stages, because a picture can stall before it is ever drawn and a stall with two causes
  * measured as one number explains nothing:
  *
- * - `probe` measures the pure model on the same data — positions, hit testing and predicate chip
- *   placement — with no window at all.
- * - `render` draws the real [GraphCanvas] in a hidden-from-the-app window, reports the time to the
- *   first frame and then the frame intervals of three seconds of continuous panning.
+ * - `model` (the default) measures the pure model on the same data — building the model's values,
+ *   laying the positions out, projecting them into the pane, hit testing and placing the predicate
+ *   chips — in a plain JVM process with no window at all. It cannot hang: every measurement has a
+ *   fixed iteration count, the one unbounded-looking one (chip placement) runs on a worker with a
+ *   wall-clock deadline, and a watchdog halts the process if even that fails to answer.
+ * - `render` draws the real [GraphCanvas] in a window, reports the time to the first frame and then
+ *   the intervals of a **fixed number of frames** of continuous panning, within a wall-clock budget.
+ *   When the budget runs out first, that is the result: the run says how many frames it managed and
+ *   stops. Nothing here waits indefinitely for a frame that may never arrive, and the process always
+ *   exits on its own — the window cannot be left open.
  *
- * Every run is bounded by a watchdog: if a stage cannot produce its numbers within
- * `--watchdog-seconds`, the process prints what it was doing and halts with exit code 70 instead of
- * hanging a terminal. A size that stalls is a result, not a failure of the benchmark.
+ * Everything is printed as `RESULT key=value …` lines, flushed as they are printed, so a watchdog
+ * halt still leaves the numbers already measured on stdout.
  */
 fun main(args: Array<String>) {
     val options = BenchmarkOptions.parse(args)
     when (options.stage) {
-        Stage.Probe -> runProbe(options)
+        Stage.Model -> runModel(options)
         Stage.Render -> runRender(options)
     }
 }
 
 /** What the model can be asked, and what the renderer can be asked, kept apart on purpose. */
-private enum class Stage { Probe, Render }
+private enum class Stage(val label: String) {
+    Model("model"),
+    Render("render"),
+}
+
+/**
+ * What the renderer is asked to draw. The node layer is always drawn — the canvas composes a label
+ * element per node whatever the caller passes — so the three variants subtract the layers below it
+ * to show which one the cost comes from:
+ *
+ * - [Full] draws the whole picture: dots, labels, lines, arrowheads and predicate chips.
+ * - [NoChips] drops every edge *label*, so no chip is measured or placed; the lines are still drawn.
+ * - [NoEdges] drops the edges, leaving the node layer on its own.
+ */
+private enum class Variant(val label: String) {
+    Full("full"),
+    NoChips("no-chips"),
+    NoEdges("no-edges"),
+}
 
 /** The benchmark's settings, with the defaults the recorded table was produced with. */
 private data class BenchmarkOptions(
     val nodes: Int,
     val stage: Stage,
-    val animationSeconds: Double,
-    val watchdogSeconds: Int,
+    /** How many frames the render stage samples before it stops, whatever they cost. */
+    val frames: Int,
+    /** The wall-clock budget for those frames; past it the stage reports what it has and stops. */
+    val frameBudgetSeconds: Int,
+    val variant: Variant,
+    /** The wall-clock budget for placing every predicate chip, the one quadratic measurement. */
+    val chipBudgetSeconds: Int,
+    /** The halt that guarantees this process ends, whatever a stage is doing. */
+    val deadlineSeconds: Int,
 ) {
     companion object {
         fun parse(args: Array<String>): BenchmarkOptions {
@@ -90,18 +124,25 @@ private data class BenchmarkOptions(
             }.toMap()
             return BenchmarkOptions(
                 nodes = values["nodes"]?.toIntOrNull() ?: 1_000,
-                stage = if (values["stage"] == "probe") Stage.Probe else Stage.Render,
-                animationSeconds = values["animation-seconds"]?.toDoubleOrNull() ?: 3.0,
-                watchdogSeconds = values["watchdog-seconds"]?.toIntOrNull() ?: 120,
+                stage = if (values["stage"] == "render") Stage.Render else Stage.Model,
+                frames = values["frames"]?.toIntOrNull() ?: 120,
+                frameBudgetSeconds = values["frame-budget-seconds"]?.toIntOrNull() ?: 60,
+                variant = when (values["variant"]) {
+                    "no-chips" -> Variant.NoChips
+                    "no-edges" -> Variant.NoEdges
+                    else -> Variant.Full
+                },
+                chipBudgetSeconds = values["chip-budget-seconds"]?.toIntOrNull() ?: 60,
+                deadlineSeconds = values["deadline-seconds"]?.toIntOrNull() ?: 180,
             )
         }
     }
 }
 
-/** The screen density the probe assumes: the one this benchmark's window gets on a Mac. */
+/** The screen density the model stage assumes: the one this benchmark's window gets on a Mac. */
 private const val DENSITY = 2f
 
-/** The window the render stage draws into, in px, so a probe and a render frame the same picture. */
+/** The window the render stage draws into, in dp, so a model stage and a frame frame the same picture. */
 private const val WINDOW_WIDTH_DP = 1400f
 private const val WINDOW_HEIGHT_DP = 900f
 
@@ -115,192 +156,316 @@ private fun report(line: String) {
 }
 
 /**
- * Halts the process if [what] has not finished in [seconds] and says so, so a stall is attributed
- * instead of looking like a hung command.
+ * Halts the process if the stage is still running after [seconds] and says so, so a stall is
+ * attributed instead of looking like a hung command. This is the only guard that can interrupt work
+ * the stage itself cannot see the end of — a frame that never arrives, or a placement still running.
  */
-private fun startWatchdog(seconds: Int, what: String) {
+private fun startWatchdog(seconds: Int, stage: String, nodes: Int, variant: Variant) {
     Thread({
         try {
             Thread.sleep(seconds * 1_000L)
         } catch (_: InterruptedException) {
             return@Thread
         }
-        report("RESULT watchdog=tripped stage=$what after_seconds=$seconds")
+        report(
+            "RESULT stage=$stage nodes=$nodes variant=${variant.label} measured=false " +
+                "did_not_complete=watchdog timeout_s=$seconds",
+        )
         Runtime.getRuntime().halt(70)
     }, "graph-benchmark-watchdog").apply { isDaemon = true }.start()
 }
 
+// ---------------------------------------------------------------------------------------------
+// Model stage: no window, no Compose, fixed iteration counts.
+// ---------------------------------------------------------------------------------------------
+
 /**
- * The model side of one size: how long the pure functions take on this data, with no Compose in the
- * process at all.
- *
- * Chip placement is the part that can run for minutes, so it is measured twice: the first hundred
- * chips against every obstacle, which is affordable at every size, and then the whole set, which the
- * watchdog bounds. The prefix is what lets a stalled size still say how its cost grows.
+ * Every model-side cost of one size, measured separately because they are paid at different times:
+ * the build and the layout once when the picture is made; the projection, the obstacles and the
+ * chip boxes on every frame; the hit test on every pointer move; and the chip placement on every
+ * frame that has to place them again.
  */
-private fun runProbe(options: BenchmarkOptions) {
-    startWatchdog(options.watchdogSeconds, "probe")
-    val generatedAt = System.nanoTime()
-    val graph = SyntheticGraph.of(options.nodes)
-    val generatedMs = (System.nanoTime() - generatedAt) / 1_000_000.0
+private fun runModel(options: BenchmarkOptions) {
+    startWatchdog(options.deadlineSeconds, Stage.Model.label, options.nodes, options.variant)
+
+    val generated = measure(iterations = 1) { SyntheticGraph.source(options.nodes) }
     report(
-        "RESULT stage=probe nodes=${graph.nodes.size} edges=${graph.edges.size} " +
-            "generate_ms=${generatedMs.round()}",
+        "RESULT stage=model nodes=${options.nodes} generate_ms=${generated.milliseconds.round()} " +
+            "vault_notes=${generated.value.notes.size} vault_relations=${generated.value.relations.size}",
     )
+
+    val built = measure(iterations = 5, warmup = 1) {
+        SyntheticGraph.build(generated.value)
+    }
+    val graph = built.value
+    report(
+        "RESULT stage=model nodes=${graph.nodes.size} edges=${graph.edges.size} " +
+            "index=${graph.byId.size} build_ms=${built.milliseconds.round(2)}",
+    )
+
+    val layout = measure(iterations = 5, warmup = 1) { SyntheticGraph.layout(graph.nodes) }
+    val nodes = layout.value
+    report("RESULT stage=model nodes=${nodes.size} layout_ms=${layout.milliseconds.round(2)}")
 
     val metrics = graphMetrics(DENSITY)
     val pane = GraphSize(WINDOW_WIDTH_DP * DENSITY, WINDOW_HEIGHT_DP * DENSITY)
     val frame = graphFrame(pane, metrics)
     val viewport = GraphViewport()
 
-    // The same walk the drawing does in composition: every node, every frame.
+    // The same walk the drawing does on every frame: place every node from the frame's own box.
     var sink = 0f
-    val positionsAt = System.nanoTime()
-    repeat(3) {
-        for (node in graph.nodes) sink += frame.place(node.position, viewport).x
+    val placed = measure(iterations = 5, warmup = 1) {
+        for (node in nodes) sink += frame.place(node.position, viewport).x
     }
-    val positionsMs = (System.nanoTime() - positionsAt) / 3_000_000.0
-    report("RESULT stage=probe nodes=${options.nodes} positions_ms=${positionsMs.round()}")
-
-    // A pointer moving over the picture asks this on every move event.
-    val hitAt = System.nanoTime()
-    val hitRepeats = 20
-    repeat(hitRepeats) { index ->
-        val point = GraphOffset(
-            pane.width * (index % 10) / 10f + 0.5f,
-            pane.height * (index / 10) / 2f + 0.5f,
-        )
-        hitTest(graph.nodes, point, frame, viewport, metrics)?.let { sink += it.label.length }
-    }
-    val hitUs = (System.nanoTime() - hitAt) / 1_000.0 / hitRepeats
-    report("RESULT stage=probe nodes=${options.nodes} hit_test_us=${hitUs.round(2)}")
-
-    val obstacles = graph.nodes.flatMap { node ->
-        val at = frame.place(node.position, viewport)
-        val radius = if (node.focused) metrics.focusRadius else metrics.nodeRadius
-        listOf(
-            GraphRect(center = at, radius = radius + metrics.chipGap),
-            titleRect(node, at, pane, metrics),
-        )
-    }
-    val chips = graph.edges.mapNotNull { edge ->
-        val from = graph.byId.getValue(edge.sourceId)
-        val to = graph.byId.getValue(edge.targetId)
-        val fromAt = frame.place(from.position, viewport)
-        val toAt = frame.place(to.position, viewport)
-        val span = toAt - fromAt
-        val length = span.getDistance()
-        if (length <= 0f) return@mapNotNull null
-        val text = edge.label ?: return@mapNotNull null
-        // The drawing measures the text; here its width is estimated from the characters, which is
-        // close enough for a cost measurement and takes the text measurer out of the model's way.
-        GraphPredicateChip(
-            sourceId = edge.sourceId,
-            targetId = edge.targetId,
-            text = text,
-            anchor = fromAt + span * GRAPH_CHIP_POSITION,
-            direction = span / length,
-            size = GraphSize(
-                width = minOf(metrics.chipMaxWidth.toFloat(), text.length * 6.4f) + metrics.chipPadX * 2f,
-                height = 15f * DENSITY + metrics.chipPadY * 2f,
-            ),
-        )
-    }
-    val bounds = GraphRect(GraphOffset.Zero, pane).deflate(metrics.hairline)
-    val step = ((chips.maxOfOrNull { it.size.height } ?: 0f) + metrics.chipGap) / 2f
-
-    val sampleAt = System.nanoTime()
-    placePredicateChips(chips.take(100), obstacles, bounds, step, metrics.chipGap)
-    val sampleMs = (System.nanoTime() - sampleAt) / 1_000_000.0
     report(
-        "RESULT stage=probe nodes=${options.nodes} chips=${chips.size} obstacles=${obstacles.size} " +
-            "chip_placement_first_100_ms=${sampleMs.round()}",
+        "RESULT stage=model nodes=${nodes.size} frame_place_ms=${placed.milliseconds.round(3)}",
     )
 
-    val fullAt = System.nanoTime()
-    val placements = placePredicateChips(chips, obstacles, bounds, step, metrics.chipGap)
-    val fullMs = (System.nanoTime() - fullAt) / 1_000_000.0
+    // A pointer moving over the picture asks this on every move event.
+    val queries = 100
+    // Warmed up longer than the rest: the loop is a hundred walks over the whole picture, so one
+    // iteration of it at a thousand nodes is too short for the JIT to have compiled it, and an
+    // interpreted first answer would be a wrong one.
+    val hits = measure(iterations = 10, warmup = 5) {
+        repeat(queries) { index ->
+            val point = GraphOffset(
+                pane.width * (index % 10) / 10f + 0.5f,
+                pane.height * (index / 10) / (queries / 10) + 0.5f,
+            )
+            hitTest(nodes, point, frame, viewport, metrics)?.let { sink += it.label.length }
+        }
+    }
     report(
-        "RESULT stage=probe nodes=${options.nodes} chip_placement_full_ms=${fullMs.round()} " +
-            "placed=${placements.size} sink=${sink.toLong()}",
+        "RESULT stage=model nodes=${nodes.size} hit_test_us=" +
+            (hits.milliseconds * 1_000.0 / queries).round(2) +
+            " hit_test_min_us=" + (hits.minMilliseconds * 1_000.0 / queries).round(2),
+    )
+
+    // What the drawing needs before it can place a chip: a box per node and per label, and one chip
+    // per labelled edge with the text already measured.
+    val obstacles = measure(iterations = 5, warmup = 1) { obstaclesOf(nodes, frame, viewport, pane, metrics) }
+    report(
+        "RESULT stage=model nodes=${nodes.size} obstacles=${obstacles.value.size} " +
+            "obstacles_ms=${obstacles.milliseconds.round(3)}",
+    )
+
+    // The drawing resolves an edge's ends through the picture it was handed, which is the laid-out
+    // one: the position it places is the one on screen, not the raw layout input.
+    val placedById = nodes.associateBy { it.id }
+    val chips = measure(iterations = 5, warmup = 1) {
+        chipsOf(graph.edges, placedById, frame, viewport, metrics)
+    }
+    report(
+        "RESULT stage=model nodes=${nodes.size} chips=${chips.value.size} " +
+            "chips_ms=${chips.milliseconds.round(3)}",
+    )
+
+    val bounds = GraphRect(GraphOffset.Zero, pane).deflate(metrics.hairline)
+    val step = ((chips.value.maxOfOrNull { it.size.height } ?: 0f) + metrics.chipGap) / 2f
+    val chipList = chips.value
+
+    // The first hundred chips trip over every obstacle there is, so this is the affordable sample
+    // that lets a stalled size still say how its cost grows with the picture.
+    val sample = measure(iterations = 1) {
+        placePredicateChips(chipList.take(100), obstacles.value, bounds, step, metrics.chipGap)
+    }
+    report(
+        "RESULT stage=model nodes=${nodes.size} chip_placement_first_100_ms=" +
+            sample.milliseconds.round(),
+    )
+
+    // The whole set is the one measurement that can run for minutes — it compares every chip's
+    // candidate corners against every node, label and already-placed chip — so it runs on a worker
+    // with a deadline. A size that cannot finish is a result: it says so and the run ends here,
+    // because nothing else is left to measure.
+    val full = measureBounded(options.chipBudgetSeconds.toLong()) {
+        placePredicateChips(chipList, obstacles.value, bounds, step, metrics.chipGap)
+    }
+    if (full == null) {
+        report(
+            "RESULT stage=model nodes=${options.nodes} chip_placement_full_ms=not_measured " +
+                "did_not_complete_s=${options.chipBudgetSeconds} " +
+                "sink=${sink.toLong()}",
+        )
+    } else {
+        report(
+            "RESULT stage=model nodes=${options.nodes} " +
+                "chip_placement_full_ms=${full.milliseconds.round()} " +
+                "placed=${full.value.size} sink=${sink.toLong()}",
+        )
+    }
+    // The worker of a bounded measurement cannot be interrupted; leaving now is what stops it.
+    Runtime.getRuntime().halt(0)
+}
+
+/** The box every chip has to stay out of: each node's dot and each node's label. */
+private fun obstaclesOf(
+    nodes: List<GraphNode>,
+    frame: GraphFrame,
+    viewport: GraphViewport,
+    pane: GraphSize,
+    metrics: GraphMetrics,
+): List<GraphRect> = nodes.flatMap { node ->
+    val at = frame.place(node.position, viewport)
+    val radius = if (node.focused) metrics.focusRadius else metrics.nodeRadius
+    listOf(
+        GraphRect(center = at, radius = radius + metrics.chipGap),
+        titleRect(node, at, pane, metrics),
     )
 }
 
 /**
- * The render side: the real canvas, in a real window, with three seconds of continuous panning.
+ * One predicate chip per labelled edge, with the box its text needs.
+ *
+ * The drawing measures the text with the platform's measurer; here its width is estimated from the
+ * characters, which keeps the text measurer out of the model's way — it is the drawing's cost, and
+ * the render stage measures it. The estimate is deliberately generous, so the boxes reserved are at
+ * least as large as the drawn ones.
+ */
+private fun chipsOf(
+    edges: List<GraphEdge>,
+    byId: Map<String, GraphNode>,
+    frame: GraphFrame,
+    viewport: GraphViewport,
+    metrics: GraphMetrics,
+): List<GraphPredicateChip> = edges.mapNotNull { edge ->
+    if (edge.sourceId == edge.targetId) return@mapNotNull null
+    val text = edge.label?.takeIf { it.isNotBlank() } ?: return@mapNotNull null
+    val from = byId[edge.sourceId] ?: return@mapNotNull null
+    val to = byId[edge.targetId] ?: return@mapNotNull null
+    val fromAt = frame.place(from.position, viewport)
+    val span = frame.place(to.position, viewport) - fromAt
+    val length = span.getDistance()
+    if (length <= 0f) return@mapNotNull null
+    GraphPredicateChip(
+        sourceId = edge.sourceId,
+        targetId = edge.targetId,
+        text = text,
+        anchor = fromAt + span * GRAPH_CHIP_POSITION,
+        direction = span / length,
+        size = GraphSize(
+            width = minOf(metrics.chipMaxWidth.toFloat(), text.length * 6.4f) + metrics.chipPadX * 2f,
+            height = 15f * DENSITY + metrics.chipPadY * 2f,
+        ),
+    )
+}
+
+// ---------------------------------------------------------------------------------------------
+// Render stage: the real canvas, a fixed number of frames, and a deadline.
+// ---------------------------------------------------------------------------------------------
+
+/**
+ * The render side: the real canvas in a real window, sampled over a fixed number of frames.
  *
  * The pan is applied to the same [GraphCanvasState] the app's toolbar drives, so every frame does
- * the work a user's drag does: place every node, lay out every chip, compose every label and draw.
- * A frame interval is the wall clock between two `withFrameNanos` callbacks, so a frame that takes a
- * second shows up as one sample of a second, not as a dropped frame nobody notices.
+ * the work a user's drag does: place every node, build every obstacle, measure and place every chip,
+ * compose every label and draw. A frame interval is the wall clock between two `withFrameNanos`
+ * callbacks, so a frame that takes a second shows up as one sample of a second rather than as a
+ * dropped frame nobody notices.
+ *
+ * Two bounds, both wall-clock or counted, never open-ended: [BenchmarkOptions.frames] frames at
+ * most, and [BenchmarkOptions.frameBudgetSeconds] seconds at most. The first frame is bounded by the
+ * process watchdog alone — a frame that never arrives cannot be waited out politely.
  */
 private fun runRender(options: BenchmarkOptions) {
     val processStart = System.nanoTime()
-    val generatedAt = System.nanoTime()
-    val graph = SyntheticGraph.of(options.nodes)
-    val generatedMs = (System.nanoTime() - generatedAt) / 1_000_000.0
+    val graph = SyntheticGraph.drawable(options.nodes, options.variant)
     report(
         "RESULT stage=render nodes=${graph.nodes.size} edges=${graph.edges.size} " +
-            "generate_ms=${generatedMs.round()}",
+            "variant=${options.variant.label} " +
+            "generate_ms=${((System.nanoTime() - processStart) / 1_000_000.0).round()}",
     )
+    startWatchdog(options.deadlineSeconds, Stage.Render.label, options.nodes, options.variant)
 
     val state = GraphCanvasState()
-    startWatchdog(options.watchdogSeconds, "render")
-    application {
-        Window(
-            onCloseRequest = ::exitApplication,
-            state = rememberWindowState(size = DpSize(WINDOW_WIDTH_DP.dp, WINDOW_HEIGHT_DP.dp)),
-            title = "Onyx graph benchmark — ${graph.nodes.size} nodes",
-        ) {
-            val composedAt = remember { System.nanoTime() }
-            LaunchedEffect(Unit) {
-                var firstFrame = 0L
-                withFrameNanos { frameTime -> firstFrame = frameTime }
-                val firstDrawnAt = System.nanoTime()
-                report(
-                    "RESULT stage=render nodes=${graph.nodes.size} measured=true " +
-                        "first_draw_ms=${((firstDrawnAt - processStart) / 1_000_000.0).round()} " +
-                        "compose_to_first_draw_ms=${((firstDrawnAt - composedAt) / 1_000_000.0).round()}",
-                )
+    try {
+        application {
+            Window(
+                onCloseRequest = { Runtime.getRuntime().halt(0) },
+                state = rememberWindowState(size = DpSize(WINDOW_WIDTH_DP.dp, WINDOW_HEIGHT_DP.dp)),
+                title = "Onyx graph benchmark — ${graph.nodes.size} nodes",
+            ) {
+                val composedAt = remember { System.nanoTime() }
+                val density = LocalDensity.current.density
+                LaunchedEffect(Unit) {
+                    report("RESULT stage=render nodes=${graph.nodes.size} density=$density")
 
-                val intervals = ArrayList<Long>(512)
-                var previous = System.nanoTime()
-                val animationStart = previous
-                var step = 0
-                while (true) {
-                    withFrameNanos { }
-                    val now = System.nanoTime()
-                    intervals += now - previous
-                    previous = now
-                    if (now - animationStart >= (options.animationSeconds * 1_000_000_000.0).toLong()) break
-                    step++
-                    // A drag, as the pointer delivers one: the whole picture moves every frame.
-                    state.viewport = GraphViewport(offset = GraphOffset(sin(step * 0.05f) * 24f, 0f))
+                    var firstFrame = 0L
+                    withFrameNanos { frameTime -> firstFrame = frameTime }
+                    val firstDrawnAt = System.nanoTime()
+                    report(
+                        "RESULT stage=render nodes=${graph.nodes.size} variant=${options.variant.label} " +
+                            "first_draw=true " +
+                            "first_draw_ms=${((firstDrawnAt - processStart) / 1_000_000.0).round()} " +
+                            "compose_to_first_draw_ms=" +
+                            "${((firstDrawnAt - composedAt) / 1_000_000.0).round()}",
+                    )
+
+                    val intervals = ArrayList<Long>(options.frames)
+                    var previous = firstDrawnAt
+                    val animationStart = previous
+                    val budgetNanos = options.frameBudgetSeconds * 1_000_000_000L
+                    var step = 0
+                    // Bounded twice: by the frame count and by the clock. A `while (true)` here is
+                    // what hung the previous attempt — a frame that takes a minute never lets the
+                    // break condition be reached by counting alone.
+                    while (intervals.size < options.frames) {
+                        if (System.nanoTime() - animationStart >= budgetNanos) break
+                        withFrameNanos { }
+                        val now = System.nanoTime()
+                        intervals += now - previous
+                        previous = now
+                        step++
+                        // A drag, as the pointer delivers one: the whole picture moves every frame.
+                        state.viewport = GraphViewport(offset = GraphOffset(sin(step * 0.05f) * 24f, 0f))
+                    }
+
+                    val elapsedMs = (System.nanoTime() - animationStart) / 1_000_000.0
+                    if (intervals.isEmpty()) {
+                        report(
+                            "RESULT stage=render nodes=${graph.nodes.size} " +
+                                "variant=${options.variant.label} measured=false " +
+                                "did_not_complete=no_frame_after_first " +
+                                "budget_s=${options.frameBudgetSeconds}",
+                        )
+                        Runtime.getRuntime().halt(0)
+                    }
+                    val sorted = intervals.sorted()
+                    val p50 = sorted[(sorted.size * 0.50).toInt().coerceAtMost(sorted.lastIndex)]
+                    val p95 = sorted[(sorted.size * 0.95).toInt().coerceAtMost(sorted.lastIndex)]
+                    report(
+                        "RESULT stage=render nodes=${graph.nodes.size} variant=${options.variant.label} " +
+                            "measured=true frames=${intervals.size} " +
+                            "target_frames=${options.frames} " +
+                            "budget_hit=${intervals.size < options.frames} " +
+                            "elapsed_ms=${elapsedMs.round()} fps=${(intervals.size * 1_000.0 / elapsedMs).round(1)} " +
+                            "p50_ms=${(p50 / 1_000_000.0).round(2)} " +
+                            "p95_ms=${(p95 / 1_000_000.0).round(2)} " +
+                            "max_ms=${(sorted.last() / 1_000_000.0).round(2)} " +
+                            "rss_mb=${residentMegabytes().let { if (it.isNaN()) "n/a" else it.round() }} " +
+                            "heap_mb=${heapMegabytes().round()}",
+                    )
+                    // The window is closed by ending the application, and the process with it, so a
+                    // finished run can never leave one open.
+                    Runtime.getRuntime().halt(0)
                 }
-
-                val sorted = intervals.sorted()
-                val p50 = sorted[(sorted.size * 0.50).toInt().coerceAtMost(sorted.lastIndex)]
-                val p95 = sorted[(sorted.size * 0.95).toInt().coerceAtMost(sorted.lastIndex)]
-                report(
-                    "RESULT stage=render nodes=${graph.nodes.size} frames=${intervals.size} " +
-                        "p50_ms=${(p50 / 1_000_000.0).round(2)} " +
-                        "p95_ms=${(p95 / 1_000_000.0).round(2)} " +
-                        "max_ms=${(sorted.last() / 1_000_000.0).round(2)} " +
-                        "rss_mb=${residentMegabytes().let { if (it.isNaN()) "n/a" else it.round() }} " +
-                        "heap_mb=${heapMegabytes().round()}",
-                )
-                exitProcess(0)
-            }
-            Box(Modifier.fillMaxSize().background(BACKDROP)) {
-                GraphCanvas(
-                    nodes = graph.nodes,
-                    edges = graph.edges,
-                    style = BENCHMARK_STYLE,
-                    modifier = Modifier.fillMaxSize(),
-                    state = state,
-                )
+                Box(Modifier.fillMaxSize().background(BACKDROP)) {
+                    GraphCanvas(
+                        nodes = graph.nodes,
+                        edges = graph.edges,
+                        style = BENCHMARK_STYLE,
+                        modifier = Modifier.fillMaxSize(),
+                        state = state,
+                    )
+                }
             }
         }
+    } catch (failure: Throwable) {
+        report(
+            "RESULT stage=render nodes=${options.nodes} variant=${options.variant.label} " +
+                "measured=false failed=${failure::class.simpleName} message=${failure.message}",
+        )
+        Runtime.getRuntime().halt(71)
     }
 }
 
@@ -361,6 +526,22 @@ private val BENCHMARK_STYLE = GraphStyle(
     cardDetailStyle = TextStyle(fontSize = 11.sp),
 )
 
+// ---------------------------------------------------------------------------------------------
+// The dataset: a whole vault's shape, generated the same way on every run.
+// ---------------------------------------------------------------------------------------------
+
+/** One note as a vault hands it over: an identity and words, with no geometry yet. */
+private class RawNote(val id: String, val title: String, val kind: String, val detail: String)
+
+/** One relationship between two notes, named by its predicate. */
+private class RawRelation(val sourceId: String, val targetId: String, val predicate: String)
+
+/** What a generated size is: the vault's notes and relationships, before any model value exists. */
+private class Vault(val notes: List<RawNote>, val relations: List<RawRelation>)
+
+/** A graph ready to draw, and the id index the canvas and the chip placement both need. */
+private class DrawableGraph(val nodes: List<GraphNode>, val edges: List<GraphEdge>, val byId: Map<String, GraphNode>)
+
 /**
  * A whole-vault picture of [size] notes, generated the same way on every run.
  *
@@ -370,130 +551,225 @@ private val BENCHMARK_STYLE = GraphStyle(
  * benchmark that measures a `Node 4213` label measures a different text-layout cost from the one a
  * vault pays.
  */
-private class SyntheticGraph(val nodes: List<GraphNode>, val edges: List<GraphEdge>) {
-    val byId: Map<String, GraphNode> = nodes.associateBy { it.id }
-
-    companion object {
-        fun of(size: Int): SyntheticGraph {
-            val random = Random(SEED)
-            val nodes = ArrayList<GraphNode>(size)
-            for (index in 0 until size) {
-                val topic = TOPICS[index % TOPICS.size]
-                val title = "$topic ${index / TOPICS.size + 1}"
-                // A disc, filled outwards: a stable layout the benchmark does not have to compute,
-                // which is what the renderer sees in the app as well.
-                val angle = index * GOLDEN_ANGLE
-                val radius = if (size <= 1) 0f else sqrt(index.toFloat() / size)
-                val cosine = cos(angle)
-                val sine = sin(angle)
-                nodes += GraphNode(
-                    id = "path:notes/${slug(title)}.md",
-                    label = title,
-                    styleKey = KINDS[index % KINDS.size],
-                    position = GraphPoint(
-                        x = 0.5f + 0.46f * radius * cosine,
-                        y = 0.5f + 0.46f * radius * sine,
-                    ),
-                    labelSide = when {
-                        sine < -0.5f -> GraphLabelSide.Above
-                        sine > 0.5f -> GraphLabelSide.Below
-                        cosine >= 0 -> GraphLabelSide.Right
-                        else -> GraphLabelSide.Left
-                    },
-                    focused = index == 0,
-                    placeholder = index % 10 == 9,
-                    detail = "${KINDS[index % KINDS.size]} · notes/${slug(title)}.md",
-                )
-            }
-
-            val edges = ArrayList<GraphEdge>((size * 1.3f).toInt())
-            // One relationship per note to an earlier one, so the graph is connected the way a vault
-            // is; then the remaining 0.3 per note between arbitrary pairs.
-            for (index in 1 until size) {
-                edges += GraphEdge(
-                    sourceId = nodes[(index - 1) / 2].id,
-                    targetId = nodes[index].id,
-                    label = PREDICATES[random.nextInt(PREDICATES.size)],
-                )
-            }
-            repeat((size * 0.3f).toInt()) {
-                edges += GraphEdge(
-                    sourceId = nodes[random.nextInt(size)].id,
-                    targetId = nodes[random.nextInt(size)].id,
-                    label = PREDICATES[random.nextInt(PREDICATES.size)],
-                )
-            }
-            return SyntheticGraph(nodes, edges)
+private object SyntheticGraph {
+    /** The vault's raw material: what a real one would hand the model, timed on its own. */
+    fun source(size: Int): Vault {
+        val random = Random(SEED)
+        val notes = ArrayList<RawNote>(size)
+        for (index in 0 until size) {
+            val topic = TOPICS[index % TOPICS.size]
+            val title = "$topic ${index / TOPICS.size + 1}"
+            notes += RawNote(
+                id = "path:notes/${slug(title)}.md",
+                title = title,
+                kind = KINDS[index % KINDS.size],
+                detail = "${KINDS[index % KINDS.size]} · notes/${slug(title)}.md",
+            )
         }
 
-        private fun slug(title: String): String =
-            title.lowercase().replace(' ', '-').replace("/", "-")
-
-        /** The angle that spreads points evenly as the disc fills: a stable, unremarkable layout. */
-        private const val GOLDEN_ANGLE = 2.3999632f
-
-        private val KINDS = listOf("note", "index", "daily", "source", "project")
-
-        private val PREDICATES = listOf(
-            "links to",
-            "cites",
-            "supports",
-            "contradicts",
-            "expands on",
-            "follows",
-            "replaces",
-        )
-
-        /** Ordinary note topics: titles a vault of thirteen thousand notes actually contains. */
-        private val TOPICS = listOf(
-            "Zettelkasten method",
-            "Spaced repetition",
-            "Reading list",
-            "Knowledge graph",
-            "Meeting notes",
-            "Design review",
-            "Release checklist",
-            "Incident report",
-            "Vault structure",
-            "Linking strategy",
-            "Search behaviour",
-            "Graph rendering",
-            "Performance budget",
-            "Note properties",
-            "Backlink panel",
-            "Tag taxonomy",
-            "Daily journal",
-            "Project brief",
-            "Architecture notes",
-            "Engine protocol",
-            "Markdown parser",
-            "Keyboard shortcuts",
-            "Command palette",
-            "Window chrome",
-            "Theme tokens",
-            "Colour contrast",
-            "Type scale",
-            "Iconography",
-            "Onboarding flow",
-            "Sync conflict",
-            "Attachment handling",
-            "Import from Obsidian",
-            "Migration plan",
-            "Test strategy",
-            "Benchmark results",
-            "Accessibility audit",
-            "Screen reader",
-            "Focus order",
-            "Data model",
-            "Graph layout",
-            "Force simulation",
-            "Cluster detection",
-            "Local graph",
-            "Whole vault view",
-            "Filter chips",
-            "Predicate vocabulary",
-            "Note templates",
-            "Capture workflow",
-        )
+        val relations = ArrayList<RawRelation>((size * 1.3f).toInt())
+        // One relationship per note to an earlier one, so the graph is connected the way a vault is;
+        // then the remaining 0.3 per note between arbitrary pairs.
+        for (index in 1 until size) {
+            relations += RawRelation(
+                sourceId = notes[(index - 1) / 2].id,
+                targetId = notes[index].id,
+                predicate = PREDICATES[random.nextInt(PREDICATES.size)],
+            )
+        }
+        repeat((size * 0.3f).toInt()) {
+            if (size == 0) return@repeat
+            relations += RawRelation(
+                sourceId = notes[random.nextInt(size)].id,
+                targetId = notes[random.nextInt(size)].id,
+                predicate = PREDICATES[random.nextInt(PREDICATES.size)],
+            )
+        }
+        return Vault(notes, relations)
     }
+
+    /** The model's own values, as the app's adapter builds them from a vault's records. */
+    fun build(vault: Vault): DrawableGraph {
+        val nodes = ArrayList<GraphNode>(vault.notes.size)
+        for ((index, note) in vault.notes.withIndex()) {
+            nodes += GraphNode(
+                id = note.id,
+                label = note.title,
+                styleKey = note.kind,
+                position = GraphPoint.Centre,
+                focused = index == 0,
+                placeholder = index % 10 == 9,
+                detail = note.detail,
+            )
+        }
+        val edges = ArrayList<GraphEdge>(vault.relations.size)
+        for (relation in vault.relations) {
+            edges += GraphEdge(relation.sourceId, relation.targetId, relation.predicate)
+        }
+        return DrawableGraph(nodes, edges, nodes.associateBy { it.id })
+    }
+
+    /**
+     * Where each node sits: a disc filled outwards, deterministic in the node's index.
+     *
+     * The shape a real layout returns — points in the model's own `0..1` space, computed once and
+     * never per frame. The layout that produces these in the app is a ring around the focus in
+     * `sharedUI` (capped at a neighbourhood) and, for a whole vault, nothing yet: there is no
+     * simulation in the repository to time, so what is measured here is the model's own placement.
+     */
+    fun layout(nodes: List<GraphNode>): List<GraphNode> {
+        val size = nodes.size
+        if (size == 0) return nodes
+        val placed = ArrayList<GraphNode>(size)
+        for ((index, node) in nodes.withIndex()) {
+            val angle = index * GOLDEN_ANGLE
+            val radius = if (size <= 1) 0f else sqrt(index.toFloat() / size)
+            val cosine = cos(angle)
+            val sine = sin(angle)
+            placed += node.copy(
+                position = GraphPoint(0.5f + 0.46f * radius * cosine, 0.5f + 0.46f * radius * sine),
+                labelSide = when {
+                    sine < -0.5f -> GraphLabelSide.Above
+                    sine > 0.5f -> GraphLabelSide.Below
+                    cosine >= 0 -> GraphLabelSide.Right
+                    else -> GraphLabelSide.Left
+                },
+            )
+        }
+        return placed
+    }
+
+    /** The graph the render stage hands the canvas, with the layer [variant] asks to be left out. */
+    fun drawable(size: Int, variant: Variant): DrawableGraph {
+        val built = build(source(size))
+        val nodes = layout(built.nodes)
+        val edges = when (variant) {
+            Variant.Full -> built.edges
+            Variant.NoChips -> built.edges.map { edge -> edge.copy(label = null) }
+            Variant.NoEdges -> emptyList()
+        }
+        return DrawableGraph(nodes, edges, nodes.associateBy { it.id })
+    }
+
+    private fun slug(title: String): String =
+        title.lowercase().replace(' ', '-').replace("/", "-")
+
+    /** The angle that spreads points evenly as the disc fills: a stable, unremarkable layout. */
+    private const val GOLDEN_ANGLE = 2.3999632f
+
+    private val KINDS = listOf("note", "index", "daily", "source", "project")
+
+    private val PREDICATES = listOf(
+        "links to",
+        "cites",
+        "supports",
+        "contradicts",
+        "expands on",
+        "follows",
+        "replaces",
+    )
+
+    /** Ordinary note topics: titles a vault of thirteen thousand notes actually contains. */
+    private val TOPICS = listOf(
+        "Zettelkasten method",
+        "Spaced repetition",
+        "Reading list",
+        "Knowledge graph",
+        "Meeting notes",
+        "Design review",
+        "Release checklist",
+        "Incident report",
+        "Vault structure",
+        "Linking strategy",
+        "Search behaviour",
+        "Graph rendering",
+        "Performance budget",
+        "Note properties",
+        "Backlink panel",
+        "Tag taxonomy",
+        "Daily journal",
+        "Project brief",
+        "Architecture notes",
+        "Engine protocol",
+        "Markdown parser",
+        "Keyboard shortcuts",
+        "Command palette",
+        "Window chrome",
+        "Theme tokens",
+        "Colour contrast",
+        "Type scale",
+        "Iconography",
+        "Onboarding flow",
+        "Sync conflict",
+        "Attachment handling",
+        "Import from Obsidian",
+        "Migration plan",
+        "Test strategy",
+        "Benchmark results",
+        "Accessibility audit",
+        "Screen reader",
+        "Focus order",
+        "Data model",
+        "Graph layout",
+        "Force simulation",
+        "Cluster detection",
+        "Local graph",
+        "Whole vault view",
+        "Filter chips",
+        "Predicate vocabulary",
+        "Note templates",
+        "Capture workflow",
+    )
+}
+
+// ---------------------------------------------------------------------------------------------
+// Timing: counted, never open-ended, and with a grandfather clock for the one that could be.
+// ---------------------------------------------------------------------------------------------
+
+/** A measurement's value, the mean milliseconds one iteration took, and its fastest iteration. */
+private class Measurement<T>(val value: T, val milliseconds: Double, val minMilliseconds: Double)
+
+/**
+ * Runs [block] [iterations] times after [warmup] untimed ones and reports the mean and the fastest
+ * iteration, so a first iteration that pays for compilation does not become the answer and the
+ * spread between them says how much of the number is the measurement itself.
+ */
+private inline fun <T> measure(iterations: Int, warmup: Int = 0, block: () -> T): Measurement<T> {
+    repeat(warmup) { block() }
+    var value: T? = null
+    var total = 0L
+    var fastest = Long.MAX_VALUE
+    repeat(iterations) {
+        val started = System.nanoTime()
+        value = block()
+        val elapsed = System.nanoTime() - started
+        total += elapsed
+        fastest = minOf(fastest, elapsed)
+    }
+    @Suppress("UNCHECKED_CAST")
+    return Measurement(
+        value = value as T,
+        milliseconds = total / 1_000_000.0 / iterations,
+        minMilliseconds = fastest / 1_000_000.0,
+    )
+}
+
+/**
+ * Runs [block] on a worker and gives up on it after [seconds], returning `null` when it did not
+ * finish in time. The worker is a daemon thread that cannot be stopped, which is why the caller must
+ * leave the process as soon as it has reported: a measurement abandoned is a measurement that keeps
+ * burning a core, and nothing here pretends otherwise.
+ */
+private fun <T> measureBounded(seconds: Long, block: () -> T): Measurement<T>? {
+    var result: Measurement<T>? = null
+    val worker = Thread({
+        val started = System.nanoTime()
+        val value = block()
+        val elapsed = System.nanoTime() - started
+        result = Measurement(value, elapsed / 1_000_000.0, elapsed / 1_000_000.0)
+    }, "graph-benchmark-chip-placement").apply { isDaemon = true }
+    worker.start()
+    worker.join(seconds * 1_000L)
+    if (worker.isAlive) return null
+    return result
 }
