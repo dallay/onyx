@@ -29,10 +29,6 @@ private val THEME_MODE = OnyxThemeMode.System
 
 fun main() = application {
     val scope = rememberCoroutineScope()
-    // Measured once, at launch, before any session exists: the binary the vaults will be served
-    // by, and whether it predates the engine sources. It is the same resolution the session factory
-    // does, so the notice describes the binary the window actually runs.
-    val engineNotice = remember { engineBinaryNotice() }
     val state = remember {
         OnyxDesktopState(
             scope = scope,
@@ -40,6 +36,7 @@ fun main() = application {
             // The recent list is a properties file in the user's application-data directory (see
             // defaultRecentVaultsFile), so the next launch offers the same vaults again.
             recent = PropertiesRecentVaultsStore(defaultRecentVaultsFile()),
+            initialVaultPath = initialVaultPathFromEnvironment(),
         )
     }
     var confirmingClose by remember { mutableStateOf(false) }
@@ -62,10 +59,17 @@ fun main() = application {
         },
         // Tab shortcuts are read before anything inside the window sees them, so `Cmd+W` closes a
         // tab even while the body editor holds the keyboard focus.
-        onPreviewKeyEvent = state::handleAppShortcut,
+        // The same answer the host services give: this desktop spells its shortcuts with Command
+        // on macOS and with Control everywhere else.
+        onPreviewKeyEvent = { event -> state.handleAppShortcut(event, isMacPlatform) },
         state = rememberWindowState(size = DpSize(1180.dp, 760.dp)),
         title = "Onyx",
     ) {
+        // The screen is the shared one; what makes it a desktop window is this object — the frame
+        // its dialogs belong to, the insets of its title bar, Command as its shortcut modifier, the
+        // native folder chooser, and the notice about the engine binary this launch resolved. It is
+        // built here, inside the window, because a native dialog needs the frame to be parented to.
+        val host = remember { DesktopHostServices(window, engineBinaryNotice()) }
         LaunchedEffect(Unit) {
             window.minimumSize = Dimension(960, 620)
             // Before the first frame is shown, so macOS reads the properties when it builds the
@@ -77,7 +81,7 @@ fun main() = application {
             window.requestFocus()
         }
         OnyxTheme(THEME_MODE) {
-            OnyxDesktopScreen(state, window, engineNotice)
+            OnyxScreen(state, host)
             if (confirmingClose) {
                 val colors = Onyx.colors
                 AlertDialog(

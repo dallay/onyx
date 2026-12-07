@@ -49,7 +49,7 @@ private val SWITCHER_MENU_PATH_WIDTH = 360.dp
  * folder to the platform's file manager.
  */
 @Composable
-internal fun VaultBar(state: OnyxDesktopState, chrome: OnyxChrome) {
+internal fun VaultBar(state: OnyxDesktopState) {
     val colors = Onyx.colors
     val vault = state.openedVault ?: return
     val name = remember(vault, state.recentVaults) { displayNameOf(state, vault) }
@@ -89,7 +89,7 @@ internal fun VaultBar(state: OnyxDesktopState, chrome: OnyxChrome) {
                 )
             }
         }
-        VaultSwitcher(state = state, chrome = chrome, vault = vault, name = name)
+        VaultSwitcher(state = state, vault = vault, name = name)
     }
 }
 
@@ -115,7 +115,6 @@ private fun displayNameOf(state: OnyxDesktopState, vault: Path): String =
 @Composable
 private fun VaultSwitcher(
     state: OnyxDesktopState,
-    chrome: OnyxChrome,
     vault: Path,
     name: String,
 ) {
@@ -127,7 +126,6 @@ private fun VaultSwitcher(
         ) { tint -> DisclosureGlyph(size = 12.dp, expanded = true, color = tint) }
         VaultMenu(
             state = state,
-            chrome = chrome,
             vault = vault,
             expanded = expanded,
             onDismiss = { expanded = false },
@@ -148,12 +146,12 @@ private fun VaultSwitcher(
 @Composable
 private fun VaultMenu(
     state: OnyxDesktopState,
-    chrome: OnyxChrome,
     vault: Path,
     expanded: Boolean,
     onDismiss: () -> Unit,
 ) {
     val colors = Onyx.colors
+    val services = host
     val item = MenuDefaults.itemColors(textColor = colors.textPrimary)
     DropdownMenu(
         expanded = expanded,
@@ -173,19 +171,18 @@ private fun VaultMenu(
             },
             colors = item,
         )
-        DropdownMenuItem(
-            text = {
-                Text(
-                    text = if (chrome.isMac) "Reveal in Finder" else "Show in File Manager",
-                    style = Onyx.type.body,
-                )
-            },
-            onClick = {
-                onDismiss()
-                revealInFileManager(state.revealTarget(vault))
-            },
-            colors = item,
-        )
+        // Only a host with a file manager gets the item: one that cannot reveal a path draws no
+        // control for it, so the menu never offers an action that does nothing.
+        revealActionLabel(services)?.let { label ->
+            DropdownMenuItem(
+                text = { Text(text = label, style = Onyx.type.body) },
+                onClick = {
+                    onDismiss()
+                    services.revealInFileManager(state.revealTarget(vault))
+                },
+                colors = item,
+            )
+        }
         DropdownMenuItem(
             text = { Text("Reopen", style = Onyx.type.body) },
             onClick = {

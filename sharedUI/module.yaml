@@ -2,15 +2,19 @@ product:
   type: kmp/lib
   platforms: [android, jvm]
 
-# Compose: the sample app screen, the platform-name demo, and the desktop window state. Hosts that
-# draw Compose (Android, desktop) depend on this module; iOS uses native SwiftUI over sharedLogic
-# instead, so it never links this one.
+# Compose: the one screen both hosts draw, its window state, and the contract the host fulfils.
+# Desktop and Android depend on this module; iOS uses native SwiftUI over sharedLogic instead, so it
+# never links this one. Its `src` holds one implementation of the screen for both JVM hosts, which is
+# what makes Android run the same interface as the desktop rather than a second one.
 dependencies:
   - //sharedLogic
   # The neighbourhood layout and the predicate-chip plan: `localNoteGraph` and the chip half that
   # needs only a text measurement, so a host lays a graph out by calling `graphModel` rather than by
   # repeating the rule.
   - //graphModel
+  # The note pane's graph is drawn by graphCanvas, which is Compose over graphModel and is itself a
+  # jvm+android module: the shared screen composes it exactly as the desktop-only screen did.
+  - //graphCanvas
   - $libs.kotlinx.coroutines.core
   - $compose.runtime
   - $compose.foundation

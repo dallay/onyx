@@ -12,7 +12,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.itemsIndexed
@@ -115,7 +115,10 @@ internal fun QuickSwitcher(state: OnyxDesktopState, modifier: Modifier = Modifie
         Surface(
             modifier = Modifier
                 .padding(top = QUICK_SWITCHER_TOP)
-                .width(QUICK_SWITCHER_WIDTH)
+                // A palette is a share of the window, capped: it is 560 dp on a window and 94% of a
+                // phone, so a narrow host never pushes it off both edges.
+                .widthIn(max = QUICK_SWITCHER_WIDTH)
+                .fillMaxWidth(0.94f)
                 // Clicks inside the palette are the palette's, not the scrim's.
                 .pointerInput(Unit) { detectTapGestures { } }
                 .onPreviewKeyEvent(::handle),

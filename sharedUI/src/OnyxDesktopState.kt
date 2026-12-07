@@ -9,9 +9,7 @@ import com.dallay.onyx.engine.EngineRequestException
 import com.dallay.onyx.engine.EngineTransportException
 import com.dallay.onyx.engine.NoteRef
 import com.dallay.onyx.engine.OnyxClient
-import com.dallay.onyx.engine.ProcessEngineTransport
 import com.dallay.onyx.engine.ShowResult
-import com.dallay.onyx.engine.locateOnyxBinary
 import com.dallay.onyx.engine.notesInPaneOrder
 import com.dallay.onyx.graphmodel.LocalNoteGraph
 import com.dallay.onyx.graphmodel.localNoteGraph
@@ -30,12 +28,6 @@ import java.nio.file.InvalidPathException
 import java.nio.file.Path
 import java.nio.file.Paths
 import java.util.Properties
-
-/** The environment variable that pre-fills the vault field when the window opens. */
-const val ONYX_VAULT: String = "ONYX_VAULT"
-
-/** The environment variable that points the recent-vaults file at another path. */
-const val ONYX_RECENT_VAULTS: String = "ONYX_RECENT_VAULTS"
 
 /** How many recent vaults the start screen keeps, newest first. */
 const val MAX_RECENT_VAULTS: Int = 8
@@ -143,8 +135,8 @@ class InMemoryRecentVaultsStore(initial: List<Path> = emptyList()) : RecentVault
  * Stores the recent vaults as a `java.util.Properties` file, one `vault.N` path per entry with an
  * optional `name.N` display name beside it, most recent first.
  *
- * The file is plain text under the user's application-data directory (see
- * [defaultRecentVaultsFile]), so the list survives a restart without adding a persistence
+ * The file is plain text under the host's application-data directory (`defaultRecentVaultsFile`
+ * on desktop, `filesDir` on Android), so the list survives a restart without adding a persistence
  * dependency and anyone can inspect or clear it by hand. An unreadable, malformed or absent file is
  * an empty list: a start screen with no history beats a window that will not open. A file written
  * before display names existed still loads, with the folder names.
@@ -217,46 +209,16 @@ class PropertiesRecentVaultsStore(private val file: Path) : RecentVaultsStore {
 }
 
 /**
- * The file the desktop app keeps its recent vaults in: `recent-vaults.properties` inside the
- * per-user application-data directory of the platform.
- *
- * [ONYX_RECENT_VAULTS] points it at another file, which is how a launch keeps its history in a
- * scratch directory instead of the user's home — the same override convention as [ONYX_VAULT] and
- * the engine's own `ONYX_BIN`.
- */
-fun defaultRecentVaultsFile(): Path {
-    val override = System.getenv(ONYX_RECENT_VAULTS).orEmpty().trim()
-    if (override.isNotEmpty()) return Paths.get(override).toAbsolutePath().normalize()
-
-    val home = Paths.get(System.getProperty("user.home").orEmpty())
-    val os = System.getProperty("os.name").orEmpty().lowercase()
-    val directory = when {
-        os.startsWith("windows") ->
-            Paths.get(System.getenv("APPDATA") ?: home.resolve("AppData/Roaming").toString())
-                .resolve("Onyx")
-
-        os.startsWith("mac") -> home.resolve("Library/Application Support/Onyx")
-
-        else -> Paths.get(System.getenv("XDG_DATA_HOME") ?: home.resolve(".local/share").toString())
-            .resolve("onyx")
-    }
-    return directory.resolve("recent-vaults.properties")
-}
-
-/**
  * Opens the engine session of one vault.
  *
  * [OnyxDesktopState] takes one of these instead of starting its own process, so a test can drive
- * the window's state with a scripted transport. Production code passes [serveEngineSessions].
+ * the window's state with a scripted transport and each host can serve its vault its own way: the
+ * desktop window spawns one `onyx serve` child process per opened vault (`serveEngineSessions`),
+ * and Android answers over the in-process JNI bridge it already ships.
  */
 fun interface EngineSessionFactory {
     /** Returns a client for the engine that serves [vault], starting it if it is not running. */
     fun open(vault: Path): OnyxClient
-}
-
-/** The factory the desktop window uses: one `onyx serve` child process per opened vault. */
-fun serveEngineSessions(): EngineSessionFactory = EngineSessionFactory { vault ->
-    OnyxClient(ProcessEngineTransport.launch(locateOnyxBinary(), vault))
 }
 
 /**
@@ -321,9 +283,17 @@ class OnyxDesktopState(
     private val scope: CoroutineScope,
     private val engine: EngineSessionFactory,
     private val recent: RecentVaultsStore = InMemoryRecentVaultsStore(),
+    /**
+     * What the vault field starts with.
+     *
+     * The host decides it — the desktop window reads `ONYX_VAULT` for a launch that pre-fills one,
+     * and Android passes the app-private vault it seeded — so the state itself reads no
+     * environment and behaves the same on every host.
+     */
+    initialVaultPath: String = "",
 ) {
-    /** The vault path in the text field, seeded from [ONYX_VAULT]. */
-    var vaultPath by mutableStateOf(System.getenv(ONYX_VAULT).orEmpty().trim())
+    /** The vault path in the text field, seeded from the host. */
+    var vaultPath by mutableStateOf(initialVaultPath.trim())
 
     /** The vaults the start screen lists, most recent first. */
     var recentVaults by mutableStateOf<List<RecentVault>>(emptyList())

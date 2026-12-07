@@ -3,12 +3,14 @@ package com.dallay.onyx
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.focusable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsHoveredAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
@@ -41,6 +43,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.VerticalDivider
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
@@ -66,9 +69,8 @@ import androidx.compose.ui.input.key.onKeyEvent
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
 import androidx.compose.ui.input.pointer.PointerEventType
-import androidx.compose.ui.input.pointer.isSecondary
+import androidx.compose.ui.input.pointer.isSecondaryPressed
 import androidx.compose.ui.input.pointer.pointerInput
-import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
@@ -76,6 +78,7 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.dallay.onyx.engine.Backlink
@@ -84,7 +87,31 @@ import com.dallay.onyx.engine.NotePropertyValue
 import com.dallay.onyx.engine.NoteRef
 import com.dallay.onyx.engine.ShowResult
 import kotlinx.coroutines.launch
-import java.awt.Frame
+
+/** How wide the window must be before it draws the three panes side by side. */
+internal val THREE_PANE_MIN_WIDTH: Dp = 720.dp
+
+/**
+ * The two arrangements the vault screen has: the three panes at once, or one pane at a time.
+ *
+ * The three panes are what a desktop window is for — the list, the note and the backlinks under one
+ * glance — and they need a window wide enough to hold two fixed columns and a note between them. A
+ * phone has no such width: 340 dp of tree beside a note would leave the note nothing, so the same
+ * screen draws one pane at a time there, chosen by the strip above it, and switching to a note on
+ * touch switches the pane. Nothing else about the screen changes, which is the point of the shared
+ * implementation.
+ */
+internal enum class VaultLayout {
+    /** Notes, note and backlinks side by side: a window. */
+    Panes,
+
+    /** One pane at a time, chosen by the strip above it: a phone. */
+    Single,
+}
+
+/** Which arrangement a screen [width] dp wide draws. */
+internal fun vaultLayoutFor(width: Dp): VaultLayout =
+    if (width < THREE_PANE_MIN_WIDTH) VaultLayout.Single else VaultLayout.Panes
 
 private val NOTES_PANE_WIDTH = 340.dp
 private val BACKLINKS_PANE_WIDTH = 300.dp
@@ -103,37 +130,40 @@ private val TAB_INDICATOR_HEIGHT = 2.dp
 private const val PROPERTY_KEY_WEIGHT = 0.36f
 
 /**
- * The whole window, in one of its two states.
+ * The whole window, in one of its two states, drawn the same way on every host.
  *
- * With no vault open it is the launcher: the recent vaults and the two ways in. With a vault open
- * it is the three regions of the MVP — note list, note, backlinks — behind a vault bar that leads
- * back to the launcher. It reads and writes [OnyxDesktopState] only; no engine call happens here.
+ * With no vault open it is the launcher: the recent vaults and the ways in. With a vault open it is
+ * the note list, the note and the backlinks — three panes on a window, one at a time on a phone —
+ * behind a vault bar that leads back to the launcher. It reads and writes [OnyxDesktopState] only;
+ * no engine call happens here.
  *
- * The palette is put in place by whoever owns the window, so dialogs drawn outside this composable
+ * The palette is put in place by whoever owns the host, so dialogs drawn outside this composable
  * speak the same colours; here only the surface is picked up from it.
  *
- * [owner] is the window a native dialog (the folder chooser) is parented to; no other state
- * depends on it.
- *
- * [engineNotice] is the one thing the window has to say about its own engine binary — a build that
- * is older than the sources it should come from. It is a strip along the bottom rather than a
- * dialog: the app keeps running the binary it found, so the notice is information, not a barrier.
+ * [host] is everything this screen needs that the platform owns — the folder chooser, the file
+ * manager, the browser, the window insets, the shortcut modifier and the engine's notice. It is put
+ * in the composition once, so a pane deep in the tree reads the same host rather than being handed
+ * it through every signature.
  */
 @Composable
-fun OnyxDesktopScreen(
-    state: OnyxDesktopState,
-    owner: Frame? = null,
-    engineNotice: String? = null,
-) {
-    val chrome = rememberOnyxChrome()
+fun OnyxScreen(state: OnyxDesktopState, host: HostServices) {
+    val engineNotice = host.engineNotice
     var noticeDismissed by remember(engineNotice) { mutableStateOf(false) }
-    Surface(modifier = Modifier.fillMaxSize(), color = Onyx.colors.window) {
-        Column(Modifier.fillMaxSize()) {
-            Box(Modifier.weight(1f)) {
-                if (state.isOpen) VaultScreen(state, chrome) else StartScreen(state, owner, chrome)
-            }
-            if (engineNotice != null && !noticeDismissed) {
-                EngineNotice(engineNotice) { noticeDismissed = true }
+    // A host that starts with a vault opens it once, as the screen appears: Android seeds one on
+    // first run and has no folder chooser to offer instead.
+    LaunchedEffect(Unit) {
+        val opening = host.autoOpenVault ?: return@LaunchedEffect
+        if (!state.isOpen) state.openVaultAt(opening)
+    }
+    CompositionLocalProvider(LocalHostServices provides host) {
+        Surface(modifier = Modifier.fillMaxSize(), color = Onyx.colors.window) {
+            Column(Modifier.fillMaxSize()) {
+                Box(Modifier.weight(1f)) {
+                    if (state.isOpen) VaultScreen(state) else StartScreen(state)
+                }
+                if (engineNotice != null && !noticeDismissed) {
+                    EngineNotice(engineNotice) { noticeDismissed = true }
+                }
             }
         }
     }
@@ -175,9 +205,10 @@ private fun EngineNotice(message: String, onDismiss: () -> Unit) {
     }
 }
 
-/** The open-vault state: vault bar, error banner, and the three panes. */
+/** The open-vault state: vault bar, error banner, and the panes the window has room for. */
 @Composable
-private fun VaultScreen(state: OnyxDesktopState, chrome: OnyxChrome) {
+private fun VaultScreen(state: OnyxDesktopState) {
+    val chrome = host.chrome
     // The palette closes on Escape and takes its text field with it, so the list has to be told
     // when to take the keyboard back; that is the one piece of window state kept here.
     var focusSignal by remember { mutableStateOf(0) }
@@ -190,7 +221,7 @@ private fun VaultScreen(state: OnyxDesktopState, chrome: OnyxChrome) {
     // The same top inset as the launcher: the vault bar is drawn under the window's title bar too,
     // so without it the traffic lights would sit on top of the vault's name.
     Column(Modifier.fillMaxSize().padding(top = chrome.contentTopInset)) {
-        VaultBar(state, chrome)
+        VaultBar(state)
         Box(Modifier.fillMaxWidth().height(PROGRESS_HEIGHT)) {
             if (state.busy) LinearProgressIndicator(Modifier.fillMaxSize())
         }
@@ -201,13 +232,12 @@ private fun VaultScreen(state: OnyxDesktopState, chrome: OnyxChrome) {
             RenameNotice(notice, state::dismissRenameNotice)
         }
         HorizontalDivider()
-        Box(Modifier.fillMaxSize()) {
-            Row(Modifier.fillMaxSize()) {
-                NotesPane(state, Modifier.width(NOTES_PANE_WIDTH).fillMaxHeight(), focusSignal)
-                VerticalDivider()
-                NotePane(state, Modifier.weight(1f).fillMaxHeight())
-                VerticalDivider()
-                BacklinksPane(state, Modifier.width(BACKLINKS_PANE_WIDTH).fillMaxHeight())
+        // What the window has room for decides the arrangement, once, from its own width: a phone
+        // draws one pane at a time and a window draws all three.
+        BoxWithConstraints(Modifier.fillMaxSize()) {
+            when (vaultLayoutFor(maxWidth)) {
+                VaultLayout.Panes -> PaneRow(state, focusSignal)
+                VaultLayout.Single -> SinglePane(state, focusSignal)
             }
             // The palette floats over the panes rather than replacing one: what is behind it is
             // still the vault the user was reading.
@@ -216,6 +246,58 @@ private fun VaultScreen(state: OnyxDesktopState, chrome: OnyxChrome) {
     }
     if (state.creating) CreateNoteDialog(state)
     if (state.renaming) RenameNoteDialog(state)
+}
+
+/** The window's arrangement: the list, the note and the backlinks, side by side. */
+@Composable
+private fun PaneRow(state: OnyxDesktopState, focusSignal: Int) {
+    Row(Modifier.fillMaxSize()) {
+        NotesPane(state, Modifier.width(NOTES_PANE_WIDTH).fillMaxHeight(), focusSignal)
+        VerticalDivider()
+        NotePane(state, Modifier.weight(1f).fillMaxHeight())
+        VerticalDivider()
+        BacklinksPane(state, Modifier.width(BACKLINKS_PANE_WIDTH).fillMaxHeight())
+    }
+}
+
+/** The three panes a phone can show: one at a time, chosen by the strip above them. */
+private enum class CompactPane { Notes, Note, Backlinks }
+
+/**
+ * The phone's arrangement of the same screen: one pane at a time, and a strip that names all three.
+ *
+ * The strip is a control rather than a gesture on purpose — a swipe nobody can see is not how a
+ * reader finds the backlinks — and opening a note moves to the note pane by itself, so tapping a
+ * row in the tree does what tapping a row does on a desktop: it shows the note.
+ */
+@Composable
+private fun SinglePane(state: OnyxDesktopState, focusSignal: Int) {
+    var pane by remember { mutableStateOf(CompactPane.Notes) }
+    // A selection made anywhere — the tree, a tab, a wikilink, a node in the graph — is a request to
+    // read that note, so the pane follows it. Going back to the tree keeps the note open in its tab.
+    LaunchedEffect(state.selected?.path) {
+        if (state.selected != null) pane = CompactPane.Note
+    }
+    val panes = CompactPane.entries
+    Column(Modifier.fillMaxSize()) {
+        OnyxSegmentedControl(
+            options = listOf("Notes", "Note", "Backlinks"),
+            selectedIndex = panes.indexOf(pane),
+            onSelect = { index -> pane = panes[index] },
+            modifier = Modifier.padding(horizontal = Onyx.space.md, vertical = Onyx.space.xs),
+            descriptions = listOf(
+                "Show the notes of this vault",
+                "Show the open note",
+                "Show the notes that link to this one",
+            ),
+        )
+        HorizontalDivider()
+        when (pane) {
+            CompactPane.Notes -> NotesPane(state, Modifier.fillMaxSize(), focusSignal)
+            CompactPane.Note -> NotePane(state, Modifier.fillMaxSize())
+            CompactPane.Backlinks -> BacklinksPane(state, Modifier.fillMaxSize())
+        }
+    }
 }
 
 /**
@@ -408,12 +490,14 @@ private fun NoteTree(state: OnyxDesktopState, focusSignal: Int) {
             // A note row carries the two actions that rewrite the vault, on the row they act on, so
             // a right click never has to guess which note is meant. A folder has no such actions.
             var menuOpen by remember(row.key) { mutableStateOf(false) }
+            // Two ways in, one per pointer: a secondary click where the platform has buttons, and a
+            // press held down where it has a finger. Neither assumes the other exists.
             val menuModifier = if (row is NoteTreeRow.Note) {
                 Modifier.pointerInput(row.key) {
                     awaitPointerEventScope {
                         while (true) {
                             val event = awaitPointerEvent()
-                            if (event.type == PointerEventType.Press && event.button?.isSecondary == true) {
+                            if (event.type == PointerEventType.Press && event.buttons.isSecondaryPressed) {
                                 menuOpen = true
                             }
                         }
@@ -435,6 +519,7 @@ private fun NoteTree(state: OnyxDesktopState, focusSignal: Int) {
                         if (pendingFocusKey == row.key) pendingFocusKey = null
                     },
                     onPointerInteraction = { keyboardDriven = false },
+                    onLongPress = { menuOpen = true },
                     onClick = {
                         keyboardDriven = false
                         focus(row.key)
@@ -506,6 +591,7 @@ private fun NoteTreeRowView(
     pendingFocus: Boolean,
     onFocused: () -> Unit,
     onPointerInteraction: () -> Unit,
+    onLongPress: () -> Unit,
     onClick: () -> Unit,
     onToggle: () -> Unit,
     onMove: (delta: Int) -> Unit,
@@ -542,12 +628,23 @@ private fun NoteTreeRowView(
             .then(
                 if (hasFocus && showFocusRing) Modifier.border(1.dp, colors.focusRing, shape) else Modifier,
             )
-            .clickable(
+            .combinedClickable(
                 interactionSource = interaction,
+                indication = null,
                 enabled = enabled,
                 onClick = {
                     onPointerInteraction()
                     onClick()
+                },
+                // A touch screen has no second button, so the row's menu also opens on a hold:
+                // the same two actions, reachable with a finger.
+                onLongClick = if (row is NoteTreeRow.Note) {
+                    {
+                        onPointerInteraction()
+                        onLongPress()
+                    }
+                } else {
+                    null
                 },
             )
             // The requester comes before the focus target it drives: the row is the focusable node,
@@ -1033,7 +1130,7 @@ private fun PropertyValueView(value: NotePropertyValue) {
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun PropertyChips(items: List<NotePropertyValue>) {
-    val uriHandler = LocalUriHandler.current
+    val services = host
     FlowRow(
         horizontalArrangement = Arrangement.spacedBy(Onyx.space.xs),
         verticalArrangement = Arrangement.spacedBy(Onyx.space.xs),
@@ -1042,20 +1139,25 @@ private fun PropertyChips(items: List<NotePropertyValue>) {
             val address = (item as? NotePropertyValue.Text)?.takeIf { it.isWebAddress }
             OnyxBadge(
                 text = item.compact,
-                onClick = address?.let { web -> { uriHandler.openUri(web.text) } },
+                onClick = address?.let { web -> { services.openUrl(web.text) } },
             )
         }
     }
 }
 
-/** An `http`/`https` value: an underlined accent that hands the address to the system browser. */
+/**
+ * An `http`/`https` value: an underlined accent that hands the address to the system browser.
+ *
+ * The opening is the host's, not the screen's: a macOS window asks the workspace to open the
+ * address and an Android activity starts an intent, and neither is a thing this file can spell.
+ */
 @Composable
 private fun WebAddress(address: String) {
     val colors = Onyx.colors
-    val uriHandler = LocalUriHandler.current
+    val services = host
     Text(
         text = address,
-        modifier = Modifier.clickable(role = Role.Button) { uriHandler.openUri(address) },
+        modifier = Modifier.clickable(role = Role.Button) { services.openUrl(address) },
         style = MaterialTheme.typography.bodyMedium,
         color = colors.accent,
         textDecoration = TextDecoration.Underline,
@@ -1133,7 +1235,14 @@ private fun BacklinkRow(backlink: Backlink, onClick: () -> Unit) {
     }
 }
 
-/** The header of one pane, with an optional action on the right. */
+/**
+ * The header of one pane: its title, and its actions on the right.
+ *
+ * The actions wrap rather than overflow: a phone's note pane offers five of them and one line of
+ * them does not fit, so a second line is what keeps every one of them reachable. On a window they
+ * stay on the one line they always used, because they fit there.
+ */
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun PaneHeader(title: String, action: (@Composable () -> Unit)? = null) {
     Row(
@@ -1145,7 +1254,15 @@ private fun PaneHeader(title: String, action: (@Composable () -> Unit)? = null) 
             modifier = Modifier.weight(1f).padding(vertical = 14.dp),
             style = MaterialTheme.typography.titleMedium,
         )
-        action?.invoke()
+        if (action != null) {
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(Onyx.space.xxs),
+                verticalArrangement = Arrangement.spacedBy(Onyx.space.xxs),
+                itemVerticalAlignment = Alignment.CenterVertically,
+            ) {
+                action()
+            }
+        }
     }
     HorizontalDivider()
 }

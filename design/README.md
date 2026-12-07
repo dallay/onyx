@@ -1,15 +1,85 @@
-# Onyx desktop launcher — design notes
+# Onyx — design notes
 
-The launcher is the window Onyx shows while no vault is open: recent vaults on the left, the two
-ways in on the right. This file records the token set it is built from, the measured contrast of
-that set, and the screenshots that show it running.
+Onyx draws one screen on every host it runs on: a macOS window and an Android activity compose the
+same file (`sharedUI/src/OnyxScreen.kt`), and only the host-services contract below says what each
+platform can do. This file records the token set the screen is built from, the measured contrast of
+that set, the arrangement each width gets, and the screenshots that show it running.
+
+## One screen, two hosts
+
+The screen was a desktop file and an Android probe. It is now one implementation, so the two hosts
+cannot drift:
+
+```
+sharedUI/src/   the whole screen: the state, the notes tree, the tabs, the note pane, the
+                graph pane, the launcher, the dialogs, the theme, and the host contract
+desktopApp/     the window: `main`, the macOS host services, the engine binary and `onyx serve`
+                sessions, the folder chooser, the window chrome, the graph benchmark
+androidApp/     the activity: the JNI session factory, the Android host services, the
+                app-private vault the engine serves
+```
+
+`sharedUI` is a `kmp/lib` on `platforms: [android, jvm]`, and its `src` is compiled for both. Put
+differently: every composable in `sharedUI/src` is what Android runs — there is no second copy of
+the notes tree, the tabs, the note pane or the graph anywhere in the repository.
+
+### The host-services contract
+
+`sharedUI/src/HostServices.kt` names the six things that genuinely differ, instead of scattering
+`if (isAndroid)` through composables:
+
+| Contract member | Desktop (`DesktopHostServices`) | Android (`AndroidHostServices`) |
+| --- | --- | --- |
+| `chooseFolder(title, startIn)` | the platform's own chooser: `FileDialog` in directory mode on macOS, Swing's `JFileChooser` elsewhere, on the AWT thread | `null`, and `canChooseFolders = false` |
+| `revealMenuLabel` + `revealInFileManager(path)` | "Reveal in Finder" / "Show in File Manager", then `open -R`, `explorer /select,` or `xdg-open` | `null`: app-private storage is not visible to a file manager, so no reveal control is drawn |
+| `openUrl(url)` | `Desktop.browse`, falling back to the platform's opener | an `ACTION_VIEW` intent |
+| `chrome` | macOS: content under a transparent title bar (34 dp top, 40 dp sidebar); elsewhere 12/20 dp | the status-bar inset, nothing else |
+| `shortcutsUseCommand` | `true` on macOS, `false` elsewhere | `false`: Control, never Command |
+| `engineNotice` + the injected `EngineSessionFactory` | locates `engine/target/release/onyx`, warns when it is older than the engine sources, spawns `onyx serve` per vault | loads `libonyx_cli.so` from the APK over JNI; nothing to be stale, so no notice |
+
+Two rules follow from the contract rather than from a platform check in the view: a menu item for
+an action a host cannot perform is never drawn (`revealActionLabel`), and the launcher shows
+`folderPickingLimitation` where the folder picker would be.
+
+### The two arrangements
+
+`vaultLayoutFor(width)` decides once, from the window's own width:
+
+* **≥ 720 dp** — the three panes side by side: notes tree (340 dp), note, backlinks (300 dp). This is
+  the desktop window at and above its 960 dp minimum, unchanged.
+* **< 720 dp** — one pane at a time, chosen by a `Notes · Note · Backlinks` strip under the vault bar,
+  and opening a note moves to the note pane by itself. The same panes, the same state, the same
+  actions; only the arrangement differs.
+
+Touch is not a second input path. Rows answer a tap, the tree row's menu opens on a long press as
+well as on a right click, the palette is capped at 94 % of a narrow screen, and the note pane's
+header actions wrap instead of overflowing. Nothing in the screen needs a hover to be usable:
+tooltips repeat sentences the screen also says in full, and the graph's hover card is an extra over
+labels that are drawn on the canvas anyway.
+
+### What Android cannot do yet
+
+* **No folder picker.** The platform hands an app a content URI, and the engine reads real files, so
+  the vault lives in app-private storage (`filesDir/vault`), seeded from the APK's assets on first
+  run. The launcher says exactly that in `folderPickingLimitation` instead of offering a button that
+  cannot work.
+* **No reveal.** App-private storage is invisible to a file manager, so the two menus that offer
+  "Reveal" on the desktop draw no such item.
+* **Shortcuts need a hardware keyboard.** `Ctrl+N`, `Ctrl+O`, `Ctrl+W` and the tab chords are wired
+  through the same `handleAppShortcut`, but the activity installs no window-level key handler yet, so
+  on a phone everything is reachable by touch instead — every action has a control of its own.
+* **The engine library in the APK is older than the engine sources.** `create`, `rename` and `delete`
+  answer `unknown command` and the dialog shows the engine's own sentence; `list`, `show`,
+  `backlinks`, `search` and `graph` work. `bash tools/build-engine.sh` rebuilds all three hosts'
+  artifacts, including `androidApp/jniLibs/arm64-v8a/libonyx_cli.so`.
 
 ## Tokens
 
-One file: `desktopApp/src/OnyxTheme.kt`. Every colour, gap, radius and text style the launcher draws
-comes from it — no component in `desktopApp/src` spells a colour out. `OnyxTheme(mode)` puts the
-values in the composition; `main.kt` chooses the mode once, at the window, and every screen and
-dialog inherits it. Material's own scheme is filled from the same tokens, so the vault screen and
+One file: `sharedUI/src/OnyxTheme.kt`, shared by both hosts. Every colour, gap, radius and text
+style the screen draws comes from it — no component in `sharedUI/src` spells a colour out.
+`OnyxTheme(mode)` puts the values in the composition; each host chooses the mode once, at its root
+(`desktopApp/src/main.kt`, `androidApp/src/MainActivity.kt`), and every screen and dialog inherits
+it. Material's own scheme is filled from the same tokens, so the vault screen and
 Material components cannot introduce a colour of their own.
 
 ### Colour roles
@@ -95,6 +165,12 @@ Compose Hot Reload MCP, except where a popup, a dialog or the window frame had t
 MCP captures Compose content of the main window only, so those are screen captures of the window
 region.
 
+The `shared-screen-*` images are rendered offscreen by `desktopApp/test/SharedScreenRenderTest.kt`,
+which composes the same `OnyxScreen` at the window and phone sizes and writes the images to
+`$TMPDIR/onyx-screenshots/` — the arrangement proof, not a capture of the host's display. The
+`android-*` images are `adb exec-out screencap` of the APK running on the emulator (Pixel 10 Pro XL,
+API 37).
+
 | File | What it shows |
 | --- | --- |
 | `launcher-before.png` | the launcher before this work, for comparison |
@@ -142,6 +218,15 @@ region.
 | `vault-note-rename-delete-actions.png` | the note pane's `Rename` and `Delete` beside `Edit body`; no dialog stands between the user and either |
 | `vault-rename-dialog.png` | **out of date** — captured while a rename changed only the `title`. The dialog now says the file takes the new name and the notes that link here are rewritten; re-capture before using this row. |
 | `vault-rename-broken-links-notice.png` | **out of date** — captured while a rename left the notes that linked here untouched. The window now moves the file, follows it with the tab, and shows `Renamed …; N notes updated.`; re-capture before using this row. |
+| `shared-screen-desktop-launcher.png` | the launcher, rendered from the shared screen at 1180×760 |
+| `shared-screen-desktop-window.png` | the desktop's three panes: tree, note (tab, Properties, rendered body, Links) and backlinks |
+| `shared-screen-android-phone-layout.png` | the same screen at 412×915: one pane at a time, the `Notes · Note · Backlinks` strip, wrapping actions |
+| `shared-screen-phone-quick-switcher.png` | the palette on a phone: capped at 94 % of the width instead of a fixed 560 dp |
+| `android-vault-notes-tree.png` | **the real screen on Android** (Pixel 10 Pro XL, API 37): the seeded vault open, the note tree |
+| `android-vault-note.png` | the same app: a note rendered, its tab, the `Note · Graph` switch, Properties, body and Links |
+| `android-vault-graph.png` | the graph on a touch screen: neighbourhood drawn, legend, zoom and reset controls |
+| `android-note-row-actions.png` | a long press on a tree row: `Rename…` and `Move to trash` |
+| `android-create-note-engine-rejects-create.png` | the create form with the shipped engine's own sentence: it predates the command |
 | `vault-note-deleted-to-trash.png` | after `Delete` on the open note: its tab closed and the tree is one row shorter; the file itself is under `<vault>/.trash/<timestamp>-k1.md`, bytes intact |
 
 ## Notes pane: properties and tabs
@@ -258,7 +343,7 @@ Why the boundary exists: the graph is going to change — forces, semantic zoom,
 of that should reach into the window. The renderer can be replaced behind `GraphCanvas`, and the
 layout can change behind `localNoteGraph` in `graphModel`, without either knowing about the other.
 
-`desktopApp/src/NoteGraphPane.kt` is what is left on this side: a **thin adapter**. It keeps the
+`sharedUI/src/NoteGraphPane.kt` is what is left on this side: a **thin adapter**. It keeps the
 pane's sentences (no note selected, a failed query, an empty neighbourhood), the legend and the zoom
 controls, and it translates in both directions — `LocalGraphNode.toGraphNode()` strips the note down
 to the renderer's generic shape, `graphStyle()` takes the colours, type and radii from the window's

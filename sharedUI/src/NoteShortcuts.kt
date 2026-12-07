@@ -10,18 +10,12 @@ import androidx.compose.ui.input.key.key
 import androidx.compose.ui.input.key.type
 
 /**
- * Whether this desktop spells its application shortcuts with Command, as macOS does.
- *
- * Read once: the platform cannot change while the window is open, and a shortcut that resolved
- * differently on two key presses of the same session would be a bug nobody could reproduce.
- */
-private val IS_MAC: Boolean =
-    System.getProperty("os.name").orEmpty().startsWith("Mac", ignoreCase = true)
-
-/**
  * The window's shortcuts, in the spelling of the desktop the window is running on.
  *
- * | Keys | macOS | Windows and Linux |
+ * The modifier comes from the host: Command where the platform spells shortcuts that way, Control
+ * everywhere else and on a touch screen, where an attached keyboard follows its own rule.
+ *
+ * | Keys | macOS | Windows, Linux and Android |
  * | --- | --- | --- |
  * | close the active tab | `Cmd+W` | `Ctrl+W` |
  * | next tab | `Cmd+Shift+]` | `Ctrl+Tab` |
@@ -41,9 +35,15 @@ private val IS_MAC: Boolean =
  * edited, so while a body is being edited both chords are left to the field and the pane's own
  * controls explain why they are refused. A dialog that already owns the keyboard keeps it, too.
  *
+ * [shortcutsUseCommand] is the host's answer, passed in rather than read from the composition: a
+ * key handler is not a composable, and the window already holds the host it was given.
+ *
  * Returns whether the event was consumed, which is what tells the window not to hand it on.
  */
-internal fun OnyxDesktopState.handleAppShortcut(event: KeyEvent): Boolean {
+fun OnyxDesktopState.handleAppShortcut(
+    event: KeyEvent,
+    shortcutsUseCommand: Boolean,
+): Boolean {
     if (event.type != KeyEventType.KeyDown) return false
     // F2 is one chord on every desktop and carries no modifier at all, so it is read before the
     // platform gate that decides which modifier the other shortcuts use.
@@ -52,7 +52,7 @@ internal fun OnyxDesktopState.handleAppShortcut(event: KeyEvent): Boolean {
         beginRename()
         return true
     }
-    return if (IS_MAC) {
+    return if (shortcutsUseCommand) {
         macShortcut(event)
     } else {
         desktopShortcut(event)

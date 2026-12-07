@@ -12,6 +12,10 @@ dependencies:
 settings:
   compose: enabled
   android:
+    # The shared screen is JVM code over java.nio.file (paths, Files, Properties), which Android has
+    # from API 26. The vault is a real directory in app storage because the engine reads files, not
+    # the content URIs the platform's folder picker returns, so this floor is the real one.
+    minSdk: 26
     applicationId: com.dallay.onyx
     namespace: com.dallay.onyx
     # Only arm64-v8a ships a native library today, so restrict the APK to that ABI

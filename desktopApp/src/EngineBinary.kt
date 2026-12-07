@@ -1,5 +1,7 @@
 package com.dallay.onyx
 
+import com.dallay.onyx.engine.OnyxClient
+import com.dallay.onyx.engine.ProcessEngineTransport
 import com.dallay.onyx.engine.locateOnyxBinary
 import java.io.IOException
 import java.nio.file.FileVisitResult
@@ -161,3 +163,50 @@ private fun modificationTime(path: Path): Long? = try {
 } catch (_: SecurityException) {
     null
 }
+
+/** The environment variable that pre-fills the vault field when the window opens. */
+const val ONYX_VAULT: String = "ONYX_VAULT"
+
+/** The environment variable that points the recent-vaults file at another path. */
+const val ONYX_RECENT_VAULTS: String = "ONYX_RECENT_VAULTS"
+
+/**
+ * The file this window keeps its recent vaults in: `recent-vaults.properties` inside the per-user
+ * application-data directory of the platform.
+ *
+ * [ONYX_RECENT_VAULTS] points it at another file, which is how a launch keeps its history in a
+ * scratch directory instead of the user's home — the same override convention as [ONYX_VAULT] and
+ * the engine's own `ONYX_BIN`. Android has no such directory and hands the shared store a file under
+ * its own `filesDir` instead, which is the only part of this that is the host's business.
+ */
+fun defaultRecentVaultsFile(): Path {
+    val override = System.getenv(ONYX_RECENT_VAULTS).orEmpty().trim()
+    if (override.isNotEmpty()) return Paths.get(override).toAbsolutePath().normalize()
+
+    val home = Paths.get(System.getProperty("user.home").orEmpty())
+    val os = System.getProperty("os.name").orEmpty().lowercase()
+    val directory = when {
+        os.startsWith("windows") ->
+            Paths.get(System.getenv("APPDATA") ?: home.resolve("AppData/Roaming").toString())
+                .resolve("Onyx")
+
+        os.startsWith("mac") -> home.resolve("Library/Application Support/Onyx")
+
+        else -> Paths.get(System.getenv("XDG_DATA_HOME") ?: home.resolve(".local/share").toString())
+            .resolve("onyx")
+    }
+    return directory.resolve("recent-vaults.properties")
+}
+
+/**
+ * The factory this window uses: one `onyx serve` child process per opened vault.
+ *
+ * The transport is the desktop's own because starting a process is: Android cannot spawn an
+ * executable from its sandbox and answers over JNI instead, with the same client on top.
+ */
+fun serveEngineSessions(): EngineSessionFactory = EngineSessionFactory { vault ->
+    OnyxClient(ProcessEngineTransport.launch(locateOnyxBinary(), vault))
+}
+
+/** The vault the window's field starts with, as `ONYX_VAULT` named it, or empty. */
+fun initialVaultPathFromEnvironment(): String = System.getenv(ONYX_VAULT).orEmpty().trim()

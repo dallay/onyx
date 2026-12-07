@@ -86,9 +86,10 @@ private val ROW_PADDING_END = 6.dp
 @Composable
 internal fun RecentVaultsSidebar(
     state: OnyxDesktopState,
-    chrome: OnyxChrome,
     modifier: Modifier = Modifier,
 ) {
+    val chrome = host.chrome
+    val services = host
     val colors = Onyx.colors
     val vaults = state.recentVaults
     var selectedPath by remember { mutableStateOf<Path?>(null) }
@@ -168,7 +169,7 @@ internal fun RecentVaultsSidebar(
                     VaultRow(
                         vault = vault,
                         availability = state.recentAvailability[vault.path],
-                        isMac = chrome.isMac,
+                        revealLabel = revealActionLabel(host),
                         selected = vault.path == selectedPath,
                         showFocusRing = keyboardDriven,
                         modifier = Modifier.fillMaxWidth(),
@@ -178,13 +179,96 @@ internal fun RecentVaultsSidebar(
                             requesterFor(vault.path).requestFocus()
                         },
                         onOpen = { state.openVaultAt(vault.path) },
-                        onReveal = { revealInFileManager(state.revealTarget(vault.path)) },
+                        onReveal = { services.revealInFileManager(state.revealTarget(vault.path)) },
                         onRename = { renaming = vault },
                         onRemove = { removing = vault },
                         onMove = { delta -> move(index, delta) },
                         onPointerInteraction = { keyboardDriven = false },
                     )
                 }
+            }
+        }
+    }
+
+    renaming?.let { vault ->
+        RenameVaultDialog(
+            vault = vault,
+            onDismiss = { renaming = null },
+            onRename = { name ->
+                state.renameRecent(vault.path, name)
+                renaming = null
+            },
+        )
+    }
+
+    removing?.let { vault ->
+        RemoveVaultDialog(
+            vault = vault,
+            onDismiss = { removing = null },
+            onRemove = {
+                state.removeRecent(vault.path)
+                removing = null
+            },
+        )
+    }
+}
+
+/**
+ * The recent vaults as a section of one scrolling column, for a host too narrow for the sidebar.
+ *
+ * It is the same rows the sidebar draws — the same menu, the same unavailable states, the same
+ * removal that says it touches nothing on disk — minus the keyboard focus machinery, because it sits
+ * inside a column that scrolls and a tap is the only way into it. Tapping a row opens that vault: on
+ * a phone the list is the way in, not a selection to act on afterwards.
+ */
+@Composable
+internal fun RecentVaultsSection(state: OnyxDesktopState, modifier: Modifier = Modifier) {
+    val colors = Onyx.colors
+    val vaults = state.recentVaults
+    var renaming by remember { mutableStateOf<RecentVault?>(null) }
+    var removing by remember { mutableStateOf<RecentVault?>(null) }
+    val services = host
+    val revealLabel = revealActionLabel(services)
+
+    Column(modifier) {
+        Row(
+            modifier = Modifier.fillMaxWidth().padding(top = Onyx.space.lg, bottom = Onyx.space.md),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(
+                text = "RECENT VAULTS",
+                style = Onyx.type.sectionHeader,
+                color = colors.textTertiary,
+                modifier = Modifier.weight(1f),
+            )
+            if (vaults.isNotEmpty()) {
+                Text(
+                    text = vaults.size.toString(),
+                    style = Onyx.type.badge,
+                    color = colors.textTertiary,
+                )
+            }
+        }
+        if (vaults.isEmpty()) {
+            EmptyRecents(Modifier.padding(vertical = Onyx.space.sm))
+        } else {
+            vaults.forEach { vault ->
+                VaultRow(
+                    vault = vault,
+                    availability = state.recentAvailability[vault.path],
+                    revealLabel = revealLabel,
+                    selected = false,
+                    showFocusRing = false,
+                    modifier = Modifier.fillMaxWidth(),
+                    focusRequester = remember(vault.path) { FocusRequester() },
+                    onSelect = { state.openVaultAt(vault.path) },
+                    onOpen = { state.openVaultAt(vault.path) },
+                    onReveal = { services.revealInFileManager(state.revealTarget(vault.path)) },
+                    onRename = { renaming = vault },
+                    onRemove = { removing = vault },
+                    onMove = {},
+                    onPointerInteraction = {},
+                )
             }
         }
     }
@@ -236,7 +320,7 @@ private fun EmptyRecents(modifier: Modifier = Modifier) {
 private fun VaultRow(
     vault: RecentVault,
     availability: RecentVaultAvailability?,
-    isMac: Boolean,
+    revealLabel: String?,
     selected: Boolean,
     showFocusRing: Boolean,
     focusRequester: FocusRequester,
@@ -390,7 +474,7 @@ private fun VaultRow(
 
         VaultMenu(
             vault = vault,
-            isMac = isMac,
+            revealLabel = revealLabel,
             expanded = menuAt != null,
             offset = menuAt ?: DpOffset.Zero,
             onDismiss = { menuAt = null },
@@ -475,7 +559,7 @@ private fun elideMiddle(path: String, fits: (String) -> Boolean): String {
 @Composable
 private fun VaultMenu(
     vault: RecentVault,
-    isMac: Boolean,
+    revealLabel: String?,
     expanded: Boolean,
     offset: DpOffset,
     onDismiss: () -> Unit,
@@ -498,11 +582,15 @@ private fun VaultMenu(
             onClick = onOpen,
             colors = itemColors,
         )
-        DropdownMenuItem(
-            text = { Text(if (isMac) "Reveal in Finder" else "Show in File Manager", style = Onyx.type.body) },
-            onClick = onReveal,
-            colors = itemColors,
-        )
+        // A host that cannot show a folder draws no such item: an action that does nothing is not
+        // an action, and this is the one place the menu differs between a window and a phone.
+        if (revealLabel != null) {
+            DropdownMenuItem(
+                text = { Text(revealLabel, style = Onyx.type.body) },
+                onClick = onReveal,
+                colors = itemColors,
+            )
+        }
         DropdownMenuItem(
             text = { Text("Rename Display Name…", style = Onyx.type.body) },
             onClick = onRename,

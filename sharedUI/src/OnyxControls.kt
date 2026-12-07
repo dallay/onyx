@@ -1,9 +1,6 @@
 package com.dallay.onyx
 
 import androidx.compose.foundation.Canvas
-import androidx.compose.foundation.ExperimentalFoundationApi
-import androidx.compose.foundation.TooltipArea
-import androidx.compose.foundation.TooltipPlacement
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -39,11 +36,7 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
-import androidx.compose.ui.unit.DpOffset
 import androidx.compose.ui.unit.dp
-
-/** How far a tooltip sits below the pointer, so it never covers what it describes. */
-private val TOOLTIP_OFFSET = DpOffset(0.dp, 20.dp)
 
 /**
  * The primary action: the one filled control on the launcher.
@@ -192,32 +185,18 @@ internal fun OnyxGlyphButton(
  *
  * A tooltip is how a truncated path is still readable in full without widening the row, so the
  * delay is short enough to feel like part of the row rather than a separate interaction.
+ *
+ * What a tooltip *is* belongs to the host: a hover surface is a thing a desktop has and a touch
+ * screen does not, so this delegates instead of drawing one itself. Nothing on the screen depends
+ * on a tooltip to be usable — every tooltip repeats a sentence the screen also says in full.
  */
-@OptIn(ExperimentalFoundationApi::class)
 @Composable
 internal fun WithTooltip(
     text: String,
     modifier: Modifier = Modifier,
     content: @Composable () -> Unit,
 ) {
-    val colors = Onyx.colors
-    TooltipArea(
-        modifier = modifier,
-        delayMillis = 450,
-        tooltipPlacement = TooltipPlacement.CursorPoint(offset = TOOLTIP_OFFSET),
-        tooltip = {
-            Box(
-                modifier = Modifier
-                    .clip(RoundedCornerShape(Onyx.radius.control))
-                    .background(colors.surface)
-                    .border(1.dp, colors.border, RoundedCornerShape(Onyx.radius.control))
-                    .padding(horizontal = Onyx.space.md, vertical = Onyx.space.sm),
-            ) {
-                Text(text = text, style = Onyx.type.caption, color = colors.textPrimary)
-            }
-        },
-        content = content,
-    )
+    host.Tooltip(text = text, modifier = modifier, content = content)
 }
 
 /** A short state label: "Missing", "Unreadable". Never a shape the eye reads as an action. */

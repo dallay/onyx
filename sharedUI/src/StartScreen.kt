@@ -4,6 +4,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -35,9 +36,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.launch
-import java.awt.Frame
 import java.nio.file.Path
-import java.nio.file.Paths
 
 /** The widest the launcher's reading column gets; wider windows keep the content off the edges. */
 private val LAUNCHER_COLUMN_WIDTH = 520.dp
@@ -46,58 +45,113 @@ private val LAUNCHER_COLUMN_WIDTH = 520.dp
 internal const val ONYX_DESKTOP_VERSION: String = "0.1.0"
 
 /**
- * What the window shows while no vault is open.
+ * What the screen shows while no vault is open.
  *
  * Two columns: the recent vaults on the left, and on the right the one place the app starts from —
  * the mark, what Onyx is, and the single panel that holds both ways in. The panel sits on the same
  * dark surface family as the window and is separated by a hairline rather than a bright card, so
  * nothing on this screen competes with the two buttons it exists for.
  *
+ * A narrow window — a phone — stacks the same two things in one scrolling column instead of putting
+ * a 296 dp sidebar beside a launcher that no longer fits. Which of the two ways in the panel offers
+ * is the host's business: a host that cannot show a folder chooser says so where the picker would
+ * be, rather than offering a button that cannot work.
+ *
  * Every colour, gap, radius and text style here comes from [Onyx]; the only numbers are layout
  * widths, which are geometry rather than design tokens.
  */
 @Composable
-internal fun StartScreen(state: OnyxDesktopState, owner: Frame?, chrome: OnyxChrome) {
-    val colors = Onyx.colors
+internal fun StartScreen(state: OnyxDesktopState) {
     var creating by remember { mutableStateOf(false) }
     val scope = rememberCoroutineScope()
-
-    Row(Modifier.fillMaxSize().background(colors.window)) {
-        RecentVaultsSidebar(state, chrome, Modifier.width(SIDEBAR_WIDTH).fillMaxHeight())
-        OnyxVerticalRule()
-        LauncherColumn(
-            state = state,
-            chrome = chrome,
-            modifier = Modifier.weight(1f).fillMaxHeight(),
-            onOpenVault = {
-                scope.launch {
-                    DirectoryChooser.pick(
-                        owner = owner,
-                        title = "Open folder as vault",
-                        startIn = startDirectory(state),
-                    )?.let(state::openVaultAt)
-                }
-            },
-            onCreateVault = { creating = true },
-        )
+    val services = host
+    // One request for both arrangements: the folder comes from the host, and what happens to it is
+    // the state's, exactly as it was when this screen knew about the desktop's chooser.
+    val openPickedVault: () -> Unit = {
+        scope.launch {
+            services.chooseFolder(
+                title = "Open folder as vault",
+                startIn = startDirectory(state, services),
+            )?.let(state::openVaultAt)
+        }
+    }
+    BoxWithConstraints(Modifier.fillMaxSize().background(Onyx.colors.window)) {
+        if (vaultLayoutFor(maxWidth) == VaultLayout.Single) {
+            CompactLauncher(state, openPickedVault, onCreateVault = { creating = true })
+        } else {
+            Row(Modifier.fillMaxSize()) {
+                RecentVaultsSidebar(state, Modifier.width(SIDEBAR_WIDTH).fillMaxHeight())
+                OnyxVerticalRule()
+                LauncherColumn(
+                    state = state,
+                    modifier = Modifier.weight(1f).fillMaxHeight(),
+                    onOpenVault = openPickedVault,
+                    onCreateVault = { creating = true },
+                    scrollable = true,
+                )
+            }
+        }
     }
 
     if (creating) {
-        CreateVaultDialog(state = state, owner = owner, onDismiss = { creating = false })
+        CreateVaultDialog(state = state, onDismiss = { creating = false })
     }
 }
 
-/** The right column: mark, name, one line about the product, the actions, and a quiet footer. */
+/**
+ * The launcher in one column: the panel on top of the recent vaults instead of beside them.
+ *
+ * The order is the order of the steps — what Onyx is, the way in, and then what was opened before —
+ * so a first launch reads top to bottom and a returning one scrolls past the panel it has already
+ * used.
+ */
 @Composable
-private fun LauncherColumn(
+private fun CompactLauncher(
     state: OnyxDesktopState,
-    chrome: OnyxChrome,
-    modifier: Modifier,
     onOpenVault: () -> Unit,
     onCreateVault: () -> Unit,
 ) {
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .verticalScroll(rememberScrollState())
+            .padding(bottom = Onyx.space.xxl),
+    ) {
+        LauncherColumn(
+            state = state,
+            modifier = Modifier.fillMaxWidth(),
+            onOpenVault = onOpenVault,
+            onCreateVault = onCreateVault,
+            // The column's own scroll would be a scroll inside a scroll on a phone, which is a
+            // measurement Compose refuses; the one around it in CompactLauncher is the one that runs.
+            scrollable = false,
+        )
+        RecentVaultsSection(
+            state = state,
+            modifier = Modifier.fillMaxWidth().padding(horizontal = Onyx.space.lg),
+        )
+    }
+}
+
+/**
+ * The right column: mark, name, one line about the product, the actions, and a quiet footer.
+ *
+ * The top inset comes from the host's chrome, so a window that draws its content beneath the title
+ * bar leaves the traffic lights their room and one with the platform's own title bar does not.
+ */
+@Composable
+private fun LauncherColumn(
+    state: OnyxDesktopState,
+    modifier: Modifier,
+    onOpenVault: () -> Unit,
+    onCreateVault: () -> Unit,
+    scrollable: Boolean,
+) {
     val colors = Onyx.colors
-    Box(modifier.fillMaxHeight().padding(top = chrome.contentTopInset)) {
+    val topInset = host.chrome.contentTopInset
+    // The column takes the height its caller gives it: the window gives it the rest of the row, and
+    // the phone's single scrolling column gives it none, so it must not fill a height it cannot see.
+    Box(modifier.padding(top = topInset)) {
         if (state.busy) {
             Box(Modifier.fillMaxWidth().height(2.dp).padding(horizontal = 0.dp)) {
                 LinearProgressIndicator(
@@ -111,7 +165,7 @@ private fun LauncherColumn(
             modifier = Modifier
                 .align(Alignment.Center)
                 .widthIn(max = LAUNCHER_COLUMN_WIDTH)
-                .verticalScroll(rememberScrollState())
+                .then(if (scrollable) Modifier.verticalScroll(rememberScrollState()) else Modifier)
                 .padding(horizontal = Onyx.space.huge, vertical = Onyx.space.xxl),
         ) {
             Wordmark()
@@ -183,12 +237,16 @@ private fun VersionBadge() {
 }
 
 /**
- * The action surface: the two ways in, on a panel one step above the window.
+ * The action surface: the ways in, on a panel one step above the window.
  *
  * Not a card that floats. It is the same neutral family as the window, outlined by a hairline, with
- * the two actions divided by the same line — the primary button is the only filled thing, and it is
+ * the actions divided by the same line — the primary button is the only filled thing, and it is
  * compact. The descriptions are what makes the two actions distinguishable: an existing folder
  * versus a new workspace.
+ *
+ * A host that cannot show a folder chooser gets no rows at all and one sentence instead, where the
+ * picker would have been: both ways in come down to picking a folder, and a launcher whose buttons
+ * cannot work is worse than a launcher that says why.
  */
 @Composable
 private fun ActionPanel(
@@ -198,6 +256,7 @@ private fun ActionPanel(
 ) {
     val colors = Onyx.colors
     val shape = RoundedCornerShape(Onyx.radius.panel)
+    val canChoose = host.canChooseFolders
     Box(
         modifier = Modifier
             .fillMaxWidth()
@@ -206,24 +265,46 @@ private fun ActionPanel(
             .border(1.dp, colors.border, shape),
     ) {
         Column {
-            ActionRow(
-                title = "Open a vault",
-                description = "Use a folder of Markdown you already have.",
-                enabled = !busy,
-                onClick = onOpenVault,
-                primary = true,
-                buttonLabel = "Open…",
-            )
-            Box(Modifier.padding(horizontal = Onyx.space.xl)) { OnyxDivider() }
-            ActionRow(
-                title = "Create a vault",
-                description = "Start a new folder for a fresh workspace.",
-                enabled = !busy,
-                onClick = onCreateVault,
-                primary = false,
-                buttonLabel = "Create…",
-            )
+            if (canChoose) {
+                ActionRow(
+                    title = "Open a vault",
+                    description = "Use a folder of Markdown you already have.",
+                    enabled = !busy,
+                    onClick = onOpenVault,
+                    primary = true,
+                    buttonLabel = "Open…",
+                )
+                Box(Modifier.padding(horizontal = Onyx.space.xl)) { OnyxDivider() }
+                ActionRow(
+                    title = "Create a vault",
+                    description = "Start a new folder for a fresh workspace.",
+                    enabled = !busy,
+                    onClick = onCreateVault,
+                    primary = false,
+                    buttonLabel = "Create…",
+                )
+            } else {
+                host.folderPickingLimitation?.let { limitation -> LimitationNote(limitation) }
+            }
         }
+    }
+}
+
+/**
+ * The sentence a host without a folder chooser gets instead of the picker.
+ *
+ * It is body copy on the panel itself, not a tooltip and not an error: nothing went wrong — the
+ * platform has no way to hand an app a folder, so the app says what it does instead.
+ */
+@Composable
+private fun LimitationNote(message: String) {
+    val colors = Onyx.colors
+    Column(
+        modifier = Modifier.fillMaxWidth().padding(horizontal = Onyx.space.xl, vertical = Onyx.space.lg),
+        verticalArrangement = Arrangement.spacedBy(Onyx.space.xxs),
+    ) {
+        Text(text = "Where your vault lives", style = Onyx.type.title, color = colors.textPrimary)
+        Text(text = message, style = Onyx.type.caption, color = colors.textSecondary)
     }
 }
 
@@ -291,13 +372,14 @@ private fun ErrorNote(message: String) {
 @Composable
 private fun FooterNote() {
     val colors = Onyx.colors
+    val where = if (host.chrome.isMac) "this Mac" else "this device"
     Row(
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(Onyx.space.md),
     ) {
         OnyxDot(Onyx.space.xs + Onyx.space.xxs, colors.borderStrong)
         Text(
-            text = "Local-first. Your notes stay in plain files on this Mac — no account, no sync.",
+            text = "Local-first. Your notes stay in plain files on $where — no account, no sync.",
             style = Onyx.type.caption,
             color = colors.textTertiary,
         )
@@ -307,17 +389,19 @@ private fun FooterNote() {
 /**
  * Asks for the folder to create the vault in and its name.
  *
- * The folder can only come from the native chooser, so it is always something that exists; the
+ * The folder can only come from the host's chooser, so it is always something that exists; the
  * name is one path segment and [OnyxDesktopState.createVault] rejects anything else. Creating and
  * opening run off the UI thread there, so the dialog closes as soon as the request is made and the
  * launcher shows the progress and any error.
  */
 @Composable
-private fun CreateVaultDialog(state: OnyxDesktopState, owner: Frame?, onDismiss: () -> Unit) {
+private fun CreateVaultDialog(state: OnyxDesktopState, onDismiss: () -> Unit) {
     val colors = Onyx.colors
     val scope = rememberCoroutineScope()
-    var parent by remember { mutableStateOf(startDirectory(state)) }
+    val services = host
+    var parent by remember { mutableStateOf(startDirectory(state, services)) }
     var name by remember { mutableStateOf("") }
+    val folder = parent
 
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -338,7 +422,7 @@ private fun CreateVaultDialog(state: OnyxDesktopState, owner: Frame?, onDismiss:
                         horizontalArrangement = Arrangement.spacedBy(Onyx.space.md),
                     ) {
                         Text(
-                            text = parent.toString(),
+                            text = folder?.toString().orEmpty(),
                             modifier = Modifier.weight(1f),
                             style = Onyx.type.caption,
                             color = colors.textSecondary,
@@ -348,8 +432,7 @@ private fun CreateVaultDialog(state: OnyxDesktopState, owner: Frame?, onDismiss:
                         TextButton(
                             onClick = {
                                 scope.launch {
-                                    DirectoryChooser.pick(
-                                        owner = owner,
+                                    services.chooseFolder(
                                         title = "Choose the folder for the new vault",
                                         startIn = parent,
                                     )?.let { parent = it }
@@ -378,10 +461,10 @@ private fun CreateVaultDialog(state: OnyxDesktopState, owner: Frame?, onDismiss:
         confirmButton = {
             TextButton(
                 onClick = {
-                    state.createVault(parent, name)
+                    folder?.let { state.createVault(it, name) }
                     onDismiss()
                 },
-                enabled = name.isNotBlank(),
+                enabled = name.isNotBlank() && folder != null,
             ) {
                 Text(
                     text = "Create",
@@ -399,8 +482,8 @@ private fun CreateVaultDialog(state: OnyxDesktopState, owner: Frame?, onDismiss:
 }
 
 /**
- * Where a chooser should start: the folder holding the newest recent vault, else the home folder.
+ * Where a chooser should start: the folder holding the newest recent vault, else the host's own
+ * idea of a home folder. A host with neither starts at its default, which its chooser decides.
  */
-private fun startDirectory(state: OnyxDesktopState): Path =
-    state.recentVaults.firstOrNull()?.path?.parent
-        ?: Paths.get(System.getProperty("user.home").orEmpty())
+private fun startDirectory(state: OnyxDesktopState, services: HostServices): Path? =
+    state.recentVaults.firstOrNull()?.path?.parent ?: services.defaultVaultParent()
