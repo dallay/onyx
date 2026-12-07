@@ -12,6 +12,7 @@ import androidx.compose.foundation.interaction.collectIsFocusedAsState
 import androidx.compose.foundation.interaction.collectIsHoveredAsState
 import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -261,6 +262,65 @@ internal fun OnyxBadge(
 @Composable
 internal fun OnyxDivider(modifier: Modifier = Modifier) {
     Box(modifier.fillMaxWidth().height(1.dp).background(Onyx.colors.border))
+}
+
+/**
+ * A choice between a few views of one pane: a connected row of labels with the active one on the
+ * accent.
+ *
+ * It is the shape a mode switch takes on a desktop — not a menu, not a checkbox — and it is built
+ * from the same tokens as every other control, so the note pane's two views need no new visual
+ * vocabulary. Each label is one focus target of its own, so Tab moves between them and the ring
+ * says which one the keyboard is on.
+ *
+ * [descriptions], when supplied, become each label's accessible name: a mode switch whose labels are
+ * verbs to a screen reader rather than nouns on a strip.
+ */
+@Composable
+internal fun OnyxSegmentedControl(
+    options: List<String>,
+    selectedIndex: Int,
+    onSelect: (Int) -> Unit,
+    modifier: Modifier = Modifier,
+    descriptions: List<String> = emptyList(),
+) {
+    val colors = Onyx.colors
+    val shape = RoundedCornerShape(Onyx.radius.control)
+    Row(modifier.clip(shape).border(1.dp, colors.borderStrong, shape)) {
+        options.forEachIndexed { index, label ->
+            val selected = index == selectedIndex
+            val interaction = remember(index) { MutableInteractionSource() }
+            val hovered by interaction.collectIsHoveredAsState()
+            val focused by interaction.collectIsFocusedAsState()
+            Box(
+                modifier = Modifier
+                    .background(
+                        when {
+                            selected -> colors.accent
+                            hovered -> colors.hover
+                            else -> Color.Transparent
+                        },
+                    )
+                    .then(if (focused) Modifier.border(1.dp, colors.focusRing, shape) else Modifier)
+                    .semantics { descriptions.getOrNull(index)?.let { contentDescription = it } }
+                    .clickable(
+                        interactionSource = interaction,
+                        indication = null,
+                        role = Role.Button,
+                        onClick = { onSelect(index) },
+                    )
+                    .padding(horizontal = Onyx.space.md, vertical = Onyx.space.xs),
+                contentAlignment = Alignment.Center,
+            ) {
+                Text(
+                    text = label,
+                    style = Onyx.type.button,
+                    color = if (selected) colors.onAccent else colors.textSecondary,
+                    maxLines = 1,
+                )
+            }
+        }
+    }
 }
 
 /** A 1 dp vertical rule between two columns; the sidebar's edge. */

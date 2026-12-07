@@ -14,5 +14,5 @@ xcuserdata
 /.opencode/opencode.json
 /odd/
 
-# Native engine artifacts, produced by tools/build-mobile-libs.sh
+# Native engine artifacts, produced by tools/build-engine.sh
 androidApp/jniLibs/

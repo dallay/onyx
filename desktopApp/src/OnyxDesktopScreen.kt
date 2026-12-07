@@ -108,12 +108,64 @@ private const val PROPERTY_KEY_WEIGHT = 0.36f
  *
  * [owner] is the window a native dialog (the folder chooser) is parented to; no other state
  * depends on it.
+ *
+ * [engineNotice] is the one thing the window has to say about its own engine binary — a build that
+ * is older than the sources it should come from. It is a strip along the bottom rather than a
+ * dialog: the app keeps running the binary it found, so the notice is information, not a barrier.
  */
 @Composable
-fun OnyxDesktopScreen(state: OnyxDesktopState, owner: Frame? = null) {
+fun OnyxDesktopScreen(
+    state: OnyxDesktopState,
+    owner: Frame? = null,
+    engineNotice: String? = null,
+) {
     val chrome = rememberOnyxChrome()
+    var noticeDismissed by remember(engineNotice) { mutableStateOf(false) }
     Surface(modifier = Modifier.fillMaxSize(), color = Onyx.colors.window) {
-        if (state.isOpen) VaultScreen(state, chrome) else StartScreen(state, owner, chrome)
+        Column(Modifier.fillMaxSize()) {
+            Box(Modifier.weight(1f)) {
+                if (state.isOpen) VaultScreen(state, chrome) else StartScreen(state, owner, chrome)
+            }
+            if (engineNotice != null && !noticeDismissed) {
+                EngineNotice(engineNotice) { noticeDismissed = true }
+            }
+        }
+    }
+}
+
+/**
+ * The engine's freshness notice, as a strip along the bottom of the window.
+ *
+ * The bottom is the one edge no screen competes for: the launcher's sidebar and the vault bar own
+ * the top, and the traffic lights are drawn over it. It is dismissed by its own control and by
+ * nothing else — it appears once per launch, because the binary is resolved once.
+ */
+@Composable
+private fun EngineNotice(message: String, onDismiss: () -> Unit) {
+    val colors = Onyx.colors
+    OnyxDivider()
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .background(colors.surfaceMuted)
+            .padding(
+                start = Onyx.space.xxl,
+                end = Onyx.space.md,
+                top = Onyx.space.sm,
+                bottom = Onyx.space.sm,
+            ),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(Onyx.space.md),
+    ) {
+        Text(
+            text = message,
+            modifier = Modifier.weight(1f),
+            style = Onyx.type.caption,
+            color = colors.textSecondary,
+        )
+        OnyxGlyphButton(description = "Dismiss the engine notice", onClick = onDismiss) { tint ->
+            CloseGlyph(size = 8.dp, color = tint)
+        }
     }
 }
 
@@ -123,7 +175,7 @@ private fun VaultScreen(state: OnyxDesktopState, chrome: OnyxChrome) {
     // The same top inset as the launcher: the vault bar is drawn under the window's title bar too,
     // so without it the traffic lights would sit on top of the vault's name.
     Column(Modifier.fillMaxSize().padding(top = chrome.contentTopInset)) {
-        VaultBar(state)
+        VaultBar(state, chrome)
         Box(Modifier.fillMaxWidth().height(PROGRESS_HEIGHT)) {
             if (state.busy) LinearProgressIndicator(Modifier.fillMaxSize())
         }
@@ -135,41 +187,6 @@ private fun VaultScreen(state: OnyxDesktopState, chrome: OnyxChrome) {
             NotePane(state, Modifier.weight(1f).fillMaxHeight())
             VerticalDivider()
             BacklinksPane(state, Modifier.width(BACKLINKS_PANE_WIDTH).fillMaxHeight())
-        }
-    }
-}
-
-@Composable
-private fun VaultBar(state: OnyxDesktopState) {
-    Column(Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 14.dp)) {
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(16.dp),
-        ) {
-            Text("Onyx", style = MaterialTheme.typography.titleLarge)
-            OutlinedTextField(
-                value = state.vaultPath,
-                onValueChange = { state.vaultPath = it },
-                modifier = Modifier.weight(1f),
-                singleLine = true,
-                label = { Text("Vault path") },
-                placeholder = { Text("Path to the vault, or set $ONYX_VAULT") },
-            )
-            Button(onClick = state::openVault, enabled = !state.busy && !state.editing) {
-                Text(if (state.isOpen) "Reopen vault" else "Open vault")
-            }
-            // The way back to the picker. A draft in the editor refuses the move in the state, with
-            // a message, rather than being dropped silently; that is why this stays enabled.
-            TextButton(onClick = state::closeVault) { Text("All vaults") }
-        }
-        state.openedVault?.let { vault ->
-            Text(
-                text = "${state.notes.size} notes in $vault",
-                modifier = Modifier.padding(top = 8.dp),
-                style = MaterialTheme.typography.labelMedium,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
         }
     }
 }
@@ -515,9 +532,23 @@ private fun DisclosureControl(expanded: Boolean, label: String, onClick: () -> U
 private fun NotePane(state: OnyxDesktopState, modifier: Modifier) {
     val shown = state.note
     val target = state.selected
+    val graphMode = state.notePaneMode == NotePaneMode.Graph
     Column(modifier) {
         PaneHeader("Note") {
-            if (shown != null && target != null) {
+            // The editor owns the pane while a draft is open, exactly as it owns the note list: a
+            // switch to the graph here would hide Save and Cancel along with the text they act on.
+            if (target != null && !state.editing) {
+                OnyxSegmentedControl(
+                    options = listOf("Note", "Graph"),
+                    selectedIndex = if (graphMode) 1 else 0,
+                    onSelect = { index -> if (index == 1) state.showGraph() else state.showDocument() },
+                    descriptions = listOf("Show the note", "Show the notes around the note"),
+                )
+                Spacer(Modifier.width(Onyx.space.sm))
+            }
+            // The editor writes the note body, which the graph does not show, so it belongs to the
+            // document: the graph keeps tabs and the header, and nothing else of the document.
+            if (!graphMode && shown != null && target != null) {
                 if (state.editing) {
                     TextButton(onClick = state::cancelEdit, enabled = !state.busy) {
                         Text("Cancel")
@@ -535,6 +566,7 @@ private fun NotePane(state: OnyxDesktopState, modifier: Modifier) {
         // The strip only exists while something is open: an empty pane keeps its one message.
         if (state.tabs.isNotEmpty()) NoteTabStrip(state)
         when {
+            graphMode -> NoteGraphPane(state, Modifier.weight(1f))
             shown == null || target == null -> PaneMessage(
                 when {
                     target == null -> "Select a note to read it."
@@ -964,8 +996,9 @@ private fun PaneHeader(title: String, action: (@Composable () -> Unit)? = null) 
     HorizontalDivider()
 }
 
+/** One quiet sentence in a pane's body: the pane is empty, and this is why. */
 @Composable
-private fun PaneMessage(message: String) {
+internal fun PaneMessage(message: String) {
     Text(
         text = message,
         modifier = Modifier.padding(horizontal = 20.dp, vertical = 16.dp),

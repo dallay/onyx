@@ -2,9 +2,11 @@ product: jvm/app
 
 dependencies:
   # OnyxDesktopState (the Compose-backed window state) lives in sharedUI; the engine payloads and
-  # the Markdown/body helpers it renders come from sharedLogic.
+  # the Markdown/body helpers it renders come from sharedLogic. The graph pane's drawing is
+  # graphCanvas: a renderer that knows nothing about notes, vaults or this app.
   - //sharedUI
   - //sharedLogic
+  - //graphCanvas
   - $compose.desktop.currentOs
   - $compose.material3
   - $compose.preview

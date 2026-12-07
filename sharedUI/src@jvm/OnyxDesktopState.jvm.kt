@@ -4,6 +4,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import com.dallay.onyx.engine.Backlink
+import com.dallay.onyx.engine.EdgeDirection
 import com.dallay.onyx.engine.EngineRequestException
 import com.dallay.onyx.engine.EngineTransportException
 import com.dallay.onyx.engine.NoteRef
@@ -246,6 +247,20 @@ fun serveEngineSessions(): EngineSessionFactory = EngineSessionFactory { vault -
 }
 
 /**
+ * Which of the note pane's two views is on screen.
+ *
+ * The pane reads one note either way; the mode only decides whether it draws the note's document or
+ * the neighbourhood around it, so tabs, the editor and the Properties section are untouched by it.
+ */
+enum class NotePaneMode {
+    /** The note itself: title, properties, body and links. */
+    Document,
+
+    /** The note in the middle of the notes it links to and the notes that link to it. */
+    Graph,
+}
+
+/**
  * Owns the state of the single desktop window: the start screen while no vault is open, and the
  * engine session of the vault that is.
  *
@@ -336,6 +351,33 @@ class OnyxDesktopState(
     var backlinks by mutableStateOf<List<Backlink>>(emptyList())
         private set
 
+    /**
+     * Which view of the note pane is on screen: the document, or the local graph.
+     *
+     * It is one switch for the pane rather than one per note, because it is how the user reads, not
+     * a property of a note: the choice survives selecting another note and switching tabs.
+     */
+    var notePaneMode by mutableStateOf(NotePaneMode.Document)
+        private set
+
+    /** The neighbourhood [selected] is drawn at the centre of, or `null` while it loads or failed. */
+    var graph by mutableStateOf<LocalNoteGraph?>(null)
+        private set
+
+    /** Why the graph pane is empty although a note is selected, if the query failed at all. */
+    var graphError by mutableStateOf<String?>(null)
+        private set
+
+    /**
+     * Whether the graph of the current note is being read.
+     *
+     * Separate from [busy] on purpose: the graph has its own query and its own generation, so a slow
+     * neighbourhood never holds up the note it belongs to and a stale answer is dropped on its own
+     * rather than against the note's.
+     */
+    var graphBusy by mutableStateOf(false)
+        private set
+
     /** The last failure, already described for a human; rendered as an inline banner. */
     var error by mutableStateOf<String?>(null)
         private set
@@ -383,6 +425,9 @@ class OnyxDesktopState(
 
     private var client: OnyxClient? = null
     private var generation = 0
+
+    /** Bumped by every graph query, so an answer for a note the user left is dropped. */
+    private var graphGeneration = 0
 
     /** Bumped whenever [recentVaults] changes, so a check of an older list is not published. */
     private var recentsGeneration = 0
@@ -490,6 +535,8 @@ class OnyxDesktopState(
         backlinks = emptyList()
         backlinksError = null
         error = null
+        notePaneMode = NotePaneMode.Document
+        clearGraph()
         clearEdit()
         scope.launch {
             try {
@@ -602,6 +649,8 @@ class OnyxDesktopState(
                 backlinks = emptyList()
                 backlinksError = null
                 error = null
+                notePaneMode = NotePaneMode.Document
+                clearGraph()
                 // The start screen offers what actually opened, so only a live vault is recorded.
                 // A vault that is already on the list keeps the name the user gave it.
                 val known = recentVaults.firstOrNull { it.path == vault } ?: RecentVault(vault)
@@ -739,6 +788,88 @@ class OnyxDesktopState(
         }
         backlinksError = null
         launchQuery { active, mine -> load(active, open, mine) }
+        // The graph is the pane's other view of the same note, so it follows the same selection:
+        // a click in the notes list or on a node re-centres it on the note that is now open.
+        if (notePaneMode == NotePaneMode.Graph) loadGraph()
+    }
+
+    /**
+     * Switches the note pane to the graph of [selected] and reads its neighbourhood.
+     *
+     * Nothing is asked of the engine until a note is open, and the query is always focused on one
+     * note and in both directions: an unfiltered `graph` is the whole vault, which is a different
+     * feature with different data — and tens of megabytes on a real vault.
+     */
+    fun showGraph() {
+        if (notePaneMode == NotePaneMode.Graph) {
+            // Asking again is a reload of the same view, which is what a failed attempt needs.
+            if (graph == null && graphError != null) loadGraph()
+            return
+        }
+        notePaneMode = NotePaneMode.Graph
+        loadGraph()
+    }
+
+    /**
+     * Switches the note pane back to the document.
+     *
+     * The graph is dropped rather than kept: the answer a query still in flight would publish
+     * belongs to a view that is no longer on screen, so the generation moves on and the pane stops
+     * waiting for it.
+     */
+    fun showDocument() {
+        if (notePaneMode == NotePaneMode.Document) return
+        notePaneMode = NotePaneMode.Document
+        clearGraph()
+    }
+
+    /**
+     * Reads the neighbourhood of [selected] and lays it out, replacing the current graph.
+     *
+     * Runs off the UI thread like every other query. A failed `graph` fills [graphError] and leaves
+     * the note, its backlinks and the rest of the window exactly as they were: only the pane's graph
+     * is missing its data.
+     */
+    private fun loadGraph() {
+        val active = client
+        val target = selected
+        if (active == null || target == null) {
+            clearGraph()
+            return
+        }
+        graphGeneration += 1
+        val mine = graphGeneration
+        graphBusy = true
+        graphError = null
+        scope.launch {
+            try {
+                val answer = withContext(Dispatchers.IO) {
+                    active.graph(note = target.title, direction = EdgeDirection.Both)
+                }
+                if (mine != graphGeneration) return@launch
+                // The vault's own listing is what makes a neighbour outside it visibly unknown.
+                graph = localNoteGraph(target, answer.edges, knownNotes = notes)
+            } catch (failure: CancellationException) {
+                throw failure
+            } catch (failure: Exception) {
+                if (mine == graphGeneration) graphError = describe(failure)
+            } finally {
+                if (mine == graphGeneration) graphBusy = false
+            }
+        }
+    }
+
+    /**
+     * Forgets the graph and stops waiting for one.
+     *
+     * The generation moves on first, so an answer that arrives afterwards cannot repopulate a pane
+     * that has already moved on.
+     */
+    private fun clearGraph() {
+        graphGeneration += 1
+        graphBusy = false
+        graph = null
+        graphError = null
     }
 
     /**
@@ -826,6 +957,7 @@ class OnyxDesktopState(
         note = null
         backlinks = emptyList()
         backlinksError = null
+        clearGraph()
         clearEdit()
     }
 
@@ -843,6 +975,9 @@ class OnyxDesktopState(
         if (client == null) return
         val current = selected
         backlinksError = null
+        // A refresh is the way to pull in a file edited outside the app, so the neighbourhood is
+        // re-read too while the pane is showing it.
+        val reloadsGraph = notePaneMode == NotePaneMode.Graph
         launchQuery { active, mine ->
             val listed = withContext(Dispatchers.IO) { active.list() }
             if (!isCurrent(mine)) return@launchQuery
@@ -856,6 +991,7 @@ class OnyxDesktopState(
             }
             load(active, fresh ?: target, mine)
         }
+        if (reloadsGraph) loadGraph()
     }
 
     /**

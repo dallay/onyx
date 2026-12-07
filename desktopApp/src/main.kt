@@ -29,6 +29,10 @@ private val THEME_MODE = OnyxThemeMode.System
 
 fun main() = application {
     val scope = rememberCoroutineScope()
+    // Measured once, at launch, before any session exists: the binary the vaults will be served
+    // by, and whether it predates the engine sources. It is the same resolution the session factory
+    // does, so the notice describes the binary the window actually runs.
+    val engineNotice = remember { engineBinaryNotice() }
     val state = remember {
         OnyxDesktopState(
             scope = scope,
@@ -73,7 +77,7 @@ fun main() = application {
             window.requestFocus()
         }
         OnyxTheme(THEME_MODE) {
-            OnyxDesktopScreen(state, window)
+            OnyxDesktopScreen(state, window, engineNotice)
             if (confirmingClose) {
                 val colors = Onyx.colors
                 AlertDialog(

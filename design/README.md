@@ -115,6 +115,19 @@ region.
 | `vault-properties-open.png` | the note pane: one tab, Properties expanded, every value shape |
 | `vault-properties-collapsed.png` | the same note with Properties folded to one header row |
 | `vault-note-tabs.png` | three notes open, the third tab active |
+| `vault-bar-switcher-closed.png` | the vault bar: renamed vault, note count, one glyph switcher; no path on the bar |
+| `vault-bar-switcher-open.png` | the switcher menu: All vaults, Reveal in Finder, Reopen, and the path as quiet text |
+| `launcher-engine-stale-notice.png` | the bottom strip that names an engine binary older than its sources |
+| `vault-graph-capped.png` | the graph view on a hub note: 10 neighbours drawn, the rest counted in the sentence above it |
+| `vault-graph-neighbourhood.png` | a note with eight neighbours at every angle: every predicate reads horizontally, arrowheads on the target end |
+| `vault-graph-crowded.png` | the crowded case: ten neighbours, eleven edges, predicates slid along or beside their own line, the long one ellipsised |
+| `vault-graph-node-opened.png` | the same graph after a click on a node: that note's tab is open and the ring re-centred on it |
+| `vault-graph-zoomed.png` | one zoom step in, from the toolbar's `+` |
+| `vault-graph-panned.png` | the view panned: the note titles crowd the pane's own edge |
+| `vault-graph-reset.png` | Reset view: the framing the layout chose, and the control disabled again |
+| `vault-graph-isolated.png` | a note with no relationships: one sentence, and no controls for a picture that is not there |
+| `vault-graph-self-link.png` | a note that only links to itself: one sentence, no second node |
+| `vault-graph-back-to-note.png` | back on the document from the same toggle: tabs, Properties and Links untouched |
 
 ## Notes pane: properties and tabs
 
@@ -159,6 +172,152 @@ control built from the existing glyph button, and a 2 dp `accent` underline on t
 * The unsaved-draft rule is the one the state already had: closing the tab of the edited note is
   refused with an inline message and nothing moves. A tab that is not the edited note carries no
   draft, so closing it takes nothing away.
+
+## Note pane: the local graph
+
+A second view of the same pane, switched by a two-label control in the pane header beside the
+editor's own controls. It is the **neighbourhood of the selected note** — what it links to and what
+links to it — never the vault: an unfiltered `graph` payload is tens of megabytes on a real vault,
+while one note's answer is tens of edges. The query is always `graph <note> --direction both`.
+
+### The model
+
+`sharedUI/src@jvm/OnyxNoteGraph.jvm.kt` holds the whole picture as data: `LocalNoteGraph` with
+`LocalGraphNode`s (note, position, label side, focused, unknown) and `LocalGraphEdge`s (source,
+predicate, target). `localNoteGraph(focus, edges, knownNotes, cap)` assembles it and `OnyxDesktopState`
+owns the query, its own generation and the `NotePaneMode` switch. Nothing in the drawing layer
+decides what is in the graph.
+* **One node per note, one edge per triple.** Identity is the note's path (its title only when the
+  payload names it without one), so two spellings of the same note are one node. An edge is
+  `source → predicate → target` compared without case, so a frontmatter relation and the same `[[…]]`
+  in the body are one edge and never two.
+* **A self-link is a loop**, drawn above the focused node: it never becomes a second node and never
+  counts as a neighbour.
+* **An unknown neighbour** — a payload without a path, or a note the current listing does not hold —
+  is still drawn, hollow, and is not clickable.
+* **The cap is 10 neighbours**, chosen in the pane's own order (title without case, then path), so the
+  same vault always yields the same picture. What was left out is counted in `neighbourCount` and
+  said in a sentence above the canvas; a silently truncated graph would be a lie about the note.
+* **The layout is deterministic**: the focus at `(0.5, 0.5)` of a unit square, the neighbours on an
+  ellipse of `0.36 × 0.30` around it, starting at the top and going clockwise, each label on the side
+  that faces away from the centre. No simulation, no jitter, and resizing the pane only rescales.
+  At 10 neighbours and 13 edges the whole function measures **15–23 µs** per call (JVM, warm); a
+  four-neighbour graph is **6–8 µs**.
+
+### The renderer
+
+The drawing is its own module, `graphCanvas`, and knows nothing about notes, vaults, kinds or this
+app. Its public surface is a generic picture: `GraphNode` (an `id`, a `label`, a `styleKey`, a
+`GraphPoint` position, the side its label is drawn on, whether it is focused, whether it is a
+placeholder and one line of `detail` for the hover card) and `GraphEdge` (`sourceId`, `targetId`, an
+optional `label`). `GraphStyle` supplies every colour — the node colour arrives through the caller's
+own `colorOf(styleKey)` — plus the four type styles, so the module owns the drawing and the app owns
+the look. Positions are inputs; the module never computes a layout.
+
+One composable draws it: `GraphCanvas(nodes, edges, style, state, onNodeActivate, onNodeHover, …)`.
+It owns the pan and zoom (`GraphCanvasState`, `GraphViewport`), reset, hit testing, the canvas focus
+ring and its keyboard handling, the edges and arrowheads, the node dots, the labels, the predicate
+chips and the hover card. The maths that used to live inside the `DrawScope` is now plain functions
+with tests in the module's own source set: `graphFrame`/`GraphFrame.place`, `GraphViewport.zoomed`,
+`.zoomedAbout`, `.pannedBy`, `hitTest`, `titleRect`, `predicateChipCandidates` and
+`placePredicateChips`.
+
+Why the boundary exists: the graph is going to change — forces, semantic zoom, larger data — and none
+of that should reach into the window. The renderer can be replaced behind `GraphCanvas`, and the
+layout can change behind `localNoteGraph`, without either knowing about the other.
+
+`desktopApp/src/NoteGraphPane.kt` is what is left on this side: a **thin adapter**. It keeps the
+pane's sentences (no note selected, a failed query, an empty neighbourhood), the legend and the zoom
+controls, and it translates in both directions — `LocalGraphNode.toGraphNode()` strips the note down
+to the renderer's generic shape, `graphStyle()` takes the colours, type and radii from the window's
+own tokens (including the palette behind `colorOf`), and `onNodeActivate` maps an activated node back
+to the note it came from. No drawing and no hit testing is left in it.
+
+### The pane
+
+* The canvas draws the edges and an arrowhead at the target end, so direction is visible without a
+  legend. Predicates are **flat horizontal chips**, never rotated with their edge, each on a chip of
+  the window colour that masks the line beneath its words. Nodes are dots coloured by `kind`; the
+  focused note is larger, filled with the accent and ringed; the node under the pointer gets a ring
+  and raises its edges.
+* A predicate chip starts at 60% along its edge and is placed before it is composed, so the boxes are
+  known: it slides **along its own line** first, then beside it, in half-chip steps, and never lands
+  on a node, a title, the centre note's label or another chip. Two edges that leave the centre close
+  in angle therefore get two readable labels instead of one over the other. A chip near the pane's
+  edge is nudged inside rather than clipped, and one whose line has been panned clear out of the pane
+  is not drawn at all.
+* A predicate wider than 84 dp of text is ellipsised; the whole of it is on a tooltip, so shortening
+  costs a hover and not the text. Ten neighbours and eleven edges still read at the default window
+  size: each chip takes its own line where it can and its own lane where it cannot, and stays inside
+  the pane.
+* The palette is derived from the tokens, never invented: the accent, then the accent taken towards
+  `textPrimary`, `textSecondary`, `dangerText` and `borderStrong`, sampled across the kinds on screen
+  so a graph with more kinds than usual still tells them apart. The legend names every kind drawn.
+* Every title is a real element, not paint: it is a focus target with the note's own name, opens the
+  note when clicked or activated, and raises the same edges when hovered. The full title of the node
+  under the pointer is a card in the pane's corner, because a label is ellipsised to 96 dp.
+* Pan and zoom: drag to pan, wheel or pinch to zoom around the pointer, `← ↑ → ↓` to pan and `=`/`-`
+  to zoom from the keyboard, `0` to reset; a **Reset view** button, a `−` and a `+` are real focus
+  targets, and the canvas publishes a scroll action so the view can be moved without a pointer at all.
+  The canvas takes the keyboard when the pane opens and draws the focus ring while it has it, which is
+  why the graph area carries an accent frame in the screenshots.
+* A re-centre is a new note in the middle, so the pan and zoom are dropped with it; the same view
+  state is shared with the toolbar, so the two cannot disagree about whether the view has moved.
+
+## The vault bar
+
+The bar above the three panes names the open vault; it does not hold a path. A vault path is
+reference data, not an input: editing text to change vault is a poor affordance, and a field that
+wide dominates chrome that exists only to say where you are.
+
+* The primary label is the vault's **display name** — the recent-list name when the vault has one,
+  else the folder's own name — in `textPrimary` over `surfaceMuted`, with the **note count** beside
+  it in `textTertiary`. Nothing else is on the bar: no wordmark, no second row.
+* The **full path is not a field**. It is on the label's tooltip and in the switcher menu, where it
+  is a non-interactive line of `textTertiary` under a hairline.
+* The switcher is one compact glyph button (`DisclosureGlyph` in `OnyxGlyphButton`, the family the
+  tab's cross and the sidebar's ⋯ already use) at the trailing edge. It opens a menu with
+  **All vaults** (back to the launcher), **Reveal in Finder** / **Show in File Manager**, **Reopen**
+  (re-read the vault from disk) and the path.
+* It is keyboard reachable: the button is focusable and carries the `focusRing`, Enter or Space
+  opens the menu, Escape closes it.
+* Height is one line of 22 dp control plus `space.sm` above and below; the bar is `surfaceMuted`
+  closed by the same hairline divider the panes use, so the note keeps the highest contrast on
+  screen. Reopen is disabled while a query runs or a draft is open — the two cases where the old
+  button was disabled and the state would refuse the move with a sentence.
+* Everything behind it is untouched: the tree, the tabs, the Properties section and the draft rule
+  behave exactly as before.
+
+## The engine binary must not go stale silently
+
+The desktop app runs `engine/target/release/onyx` as a child process, and `locateOnyxBinary` prefers
+that binary over the debug one. Only `cargo build --release` rewrites it, so editing the engine and
+starting the app used to run a binary from an older commit: a protocol field added since then simply
+did not arrive, and the window looked broken — a missing Properties section — while the code was
+right.
+
+Two changes close that hole.
+
+1. **The build script builds it.** `tools/build-engine.sh` (renamed from `build-mobile-libs.sh`, which
+   no longer described it) builds the Android library, both iOS archives **and** the host release
+   binary the desktop app runs. It then applies the same freshness rule the app applies, so a build
+   that leaves the binary older than its sources fails instead of shipping.
+2. **The window says so once.** At launch the app resolves the binary exactly as the session factory
+   does, then compares **modification times**: the binary's mtime against `engine/Cargo.toml`,
+   `engine/Cargo.lock`, `build.rs` when present, and every `*.rs` under `engine/src` (a depth-bounded
+   walk of `src/` only, so `target/` is never touched). No hashing, no process, one pass on the UI
+   thread at startup.
+
+When the binary is older than the newest of those files, a dismissible strip appears along the
+**bottom** of the window — the one edge neither screen competes for — in `surfaceMuted` with
+`textSecondary` caption text, naming the binary, the newer source and both ways to rebuild
+(`cargo build --release --manifest-path engine/Cargo.toml`, or `bash tools/build-engine.sh` for every
+host at once). It is not a dialog and not a crash: the app keeps running the binary it found, so the
+cost is the missing feature and the notice. Dismissing it, or rebuilding and relaunching, is the end
+of it — the binary is resolved once per launch, so the notice cannot repeat.
+
+A binary outside an `engine/` checkout — an installed one, or one named by `ONYX_BIN` from somewhere
+else — has no sources here to be wrong about, and is never reported as stale.
 
 ## What is deliberately not here
 

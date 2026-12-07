@@ -1,0 +1,15 @@
+product:
+  type: kmp/lib
+  platforms: [jvm]
+
+# The graph renderer: a canvas, a viewport, hit testing and predicate chips, and nothing about what
+# the nodes mean. Compose only, so it can move to another host without dragging Onyx with it.
+dependencies:
+  - $compose.runtime
+  - $compose.foundation
+  - $compose.material3
+  - $compose.ui
+
+settings:
+  compose:
+    enabled: true

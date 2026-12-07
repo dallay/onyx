@@ -655,7 +655,9 @@ class OnyxDesktopStateJvmTest {
         assertEquals("Renamed", state.recentVaults.single().name)
 
         state.renameRecent(vault, "   ")
-        awaitIdle(state)
+        awaitTrue("the recents file drops the blank override") {
+            store.loadEntries().singleOrNull()?.displayName == null
+        }
         assertEquals(vault.fileName.toString(), state.recentVaults.single().name)
         assertFalse(state.recentVaults.single().hasCustomName)
         assertNull(store.loadEntries().single().displayName)
@@ -692,9 +694,11 @@ class OnyxDesktopStateJvmTest {
         deleteRecursively(gone)
 
         state.refreshRecentAvailability()
-        awaitTrue("the missing vault was reported") {
-            state.recentAvailability[gone] == RecentVaultAvailability.Missing
+        awaitTrue("the availability of every recent vault was reported") {
+            state.recentAvailability[gone] == RecentVaultAvailability.Missing &&
+                state.recentAvailability[kept] == RecentVaultAvailability.Available
         }
+        assertEquals(RecentVaultAvailability.Missing, state.recentAvailability[gone])
         assertEquals(RecentVaultAvailability.Available, state.recentAvailability[kept])
     }
 
@@ -1083,6 +1087,170 @@ class OnyxDesktopStateJvmTest {
         assertNull(state.note)
     }
 
+    @Test
+    fun `switching the note pane to the graph asks one focused question`() {
+        val transport = ScriptedTransport()
+        transport.results["list"] = notesPayload(ALPINE, BOREAL)
+        transport.results["show"] = shownPayload(source = FRONTMATTER + "\nSee [[Boreal]].\n")
+        transport.results["backlinks"] = backlinksPayload()
+        transport.results["graph"] = graphPayload(
+            edgePayload(ALPINE, "LINKS", BOREAL),
+            // The same relationship the body already publishes: the graph must not count it twice.
+            edgePayload(ALPINE, "links", BOREAL),
+        )
+        val state = state(transport, newVaultDir())
+
+        state.openVault()
+        awaitIdle(state)
+        state.select(ALPINE)
+        awaitIdle(state)
+        state.showGraph()
+        awaitGraph(state)
+
+        assertEquals(NotePaneMode.Graph, state.notePaneMode)
+        // The note itself is untouched: the graph replaces the pane's view, not its content.
+        assertEquals(ALPINE, state.selected)
+        assertEquals(FRONTMATTER + "\nSee [[Boreal]].\n", state.note?.source)
+        assertTrue("graph" in transport.commands, "the pane asked the engine for a graph")
+        val request = lastGraphRequest(transport)
+        assertEquals("Alpine", request.getValue("note").jsonPrimitive.content)
+        assertEquals(
+            "both",
+            request.getValue("direction").jsonPrimitive.content,
+            "the neighbourhood is asked for in both directions and never for the whole vault",
+        )
+        val graph = assertNotNull(state.graph)
+        assertEquals(listOf("Alpine", "Boreal"), graph.nodes.map { it.note.title })
+        assertEquals(1, graph.neighbourCount)
+        assertEquals(1, graph.edges.size)
+        assertNull(state.graphError)
+    }
+
+    @Test
+    fun `opening a node in the graph re-centres it on that note`() {
+        val transport = ScriptedTransport()
+        transport.results["list"] = notesPayload(ALPINE, BOREAL)
+        transport.results["show"] = shownPayload(source = FRONTMATTER + "\nBody text.\n")
+        transport.results["backlinks"] = backlinksPayload()
+        transport.results["graph"] = graphPayload(edgePayload(ALPINE, "LINKS", BOREAL))
+        val state = state(transport, newVaultDir())
+        state.openVault()
+        awaitIdle(state)
+        state.select(ALPINE)
+        awaitIdle(state)
+        state.showGraph()
+        awaitGraph(state)
+
+        // A second answer for the note that is now in the middle, as the engine would give it.
+        transport.results["graph"] = graphPayload(edgePayload(ALPINE, "LINKS", BOREAL))
+        state.select(BOREAL)
+        awaitIdle(state)
+        awaitGraph(state)
+
+        assertEquals(BOREAL, state.selected)
+        assertEquals("Boreal", lastGraphRequest(transport).getValue("note").jsonPrimitive.content)
+        assertEquals(BOREAL, assertNotNull(state.graph).focus)
+        assertEquals(listOf("Alpine"), state.graph?.nodes?.drop(1)?.map { it.note.title })
+    }
+
+    @Test
+    fun `a note with no links is a graph of one and needs no second question`() {
+        val transport = ScriptedTransport()
+        transport.results["list"] = notesPayload(ALPINE)
+        transport.results["show"] = shownPayload(source = FRONTMATTER + "\nAlone.\n")
+        transport.results["backlinks"] = backlinksPayload()
+        transport.results["graph"] = graphPayload()
+        val state = state(transport, newVaultDir())
+        state.openVault()
+        awaitIdle(state)
+        state.select(ALPINE)
+        awaitIdle(state)
+
+        state.showGraph()
+        awaitGraph(state)
+
+        val graph = assertNotNull(state.graph)
+        assertFalse(graph.hasNeighbours)
+        assertEquals(0, graph.neighbourCount)
+        assertFalse(graph.truncated)
+        assertNull(state.graphError)
+    }
+
+    @Test
+    fun `a failed graph request is reported in the pane and leaves the note on screen`() {
+        val transport = ScriptedTransport()
+        transport.results["list"] = notesPayload(ALPINE, BOREAL)
+        transport.results["show"] = shownPayload(source = FRONTMATTER + "\nBody text.\n")
+        transport.results["backlinks"] = backlinksPayload()
+        transport.results["graph"] = graphPayload()
+        val state = state(transport, newVaultDir())
+        state.openVault()
+        awaitIdle(state)
+        state.select(ALPINE)
+        awaitIdle(state)
+        transport.rejected["graph"] = "Note not found: \"Alpine\""
+
+        state.showGraph()
+        awaitGraph(state)
+
+        assertEquals(
+            "The engine rejected graph: Note not found: \"Alpine\"",
+            state.graphError,
+        )
+        assertNull(state.graph)
+        // The failure is the graph pane's, not the window's: the note is still readable.
+        assertNull(state.error)
+        assertEquals(FRONTMATTER + "\nBody text.\n", state.note?.source)
+    }
+
+    @Test
+    fun `the document is back on request and the graph answer stops mattering`() {
+        val transport = ScriptedTransport()
+        transport.results["list"] = notesPayload(ALPINE, BOREAL)
+        transport.results["show"] = shownPayload(source = FRONTMATTER + "\nBody text.\n")
+        transport.results["backlinks"] = backlinksPayload()
+        transport.results["graph"] = graphPayload(edgePayload(ALPINE, "LINKS", BOREAL))
+        val state = state(transport, newVaultDir())
+        state.openVault()
+        awaitIdle(state)
+        state.select(ALPINE)
+        awaitIdle(state)
+        state.showGraph()
+        awaitGraph(state)
+
+        state.showDocument()
+        awaitGraph(state)
+
+        assertEquals(NotePaneMode.Document, state.notePaneMode)
+        assertNull(state.graph)
+        assertEquals(ALPINE, state.selected)
+        assertEquals(FRONTMATTER + "\nBody text.\n", state.note?.source)
+    }
+
+    @Test
+    fun `leaving the vault puts the pane back on the document`() {
+        val transport = ScriptedTransport()
+        transport.results["list"] = notesPayload(ALPINE, BOREAL)
+        transport.results["show"] = shownPayload(source = FRONTMATTER + "\nBody text.\n")
+        transport.results["backlinks"] = backlinksPayload()
+        transport.results["graph"] = graphPayload(edgePayload(ALPINE, "LINKS", BOREAL))
+        val state = state(transport, newVaultDir())
+        state.openVault()
+        awaitIdle(state)
+        state.select(ALPINE)
+        awaitIdle(state)
+        state.showGraph()
+        awaitGraph(state)
+
+        state.closeVault()
+        awaitIdle(state)
+        awaitGraph(state)
+
+        assertEquals(NotePaneMode.Document, state.notePaneMode)
+        assertNull(state.graph)
+        assertNull(state.graphError)
+    }
+
     private fun freshTransport(): ScriptedTransport = ScriptedTransport().also { transport ->
         transport.results["list"] = notesPayload()
     }
@@ -1127,6 +1295,19 @@ class OnyxDesktopStateJvmTest {
         val deadline = System.nanoTime() + AWAIT_TIMEOUT_MS * 1_000_000
         while (state.busy) {
             if (System.nanoTime() > deadline) fail("the state stayed busy for $AWAIT_TIMEOUT_MS ms")
+            Thread.sleep(2L)
+        }
+    }
+
+    /** The last `graph` request the pane sent, which is the one that decides the picture. */
+    private fun lastGraphRequest(transport: ScriptedTransport): JsonObject =
+        transport.sent.last { it.getValue("cmd").jsonPrimitive.content == "graph" }
+
+    /** Waits for the graph query, which has its own progress flag and its own generation. */
+    private fun awaitGraph(state: OnyxDesktopState) {
+        val deadline = System.nanoTime() + AWAIT_TIMEOUT_MS * 1_000_000
+        while (state.graphBusy) {
+            if (System.nanoTime() > deadline) fail("the graph stayed busy for $AWAIT_TIMEOUT_MS ms")
             Thread.sleep(2L)
         }
     }
@@ -1229,6 +1410,19 @@ private fun noteJson(note: NoteRef): JsonObject = buildJsonObject {
 
 private fun notesPayload(vararg notes: NoteRef): JsonObject = buildJsonObject {
     putJsonArray("notes") { notes.forEach { add(noteJson(it)) } }
+    putJsonArray("warnings") {}
+}
+
+/** One `{source, predicate, target}` edge of a `graph` answer. */
+private fun edgePayload(source: NoteRef, predicate: String, target: NoteRef): JsonObject =
+    buildJsonObject {
+        put("source", noteJson(source))
+        put("predicate", predicate)
+        put("target", noteJson(target))
+    }
+
+private fun graphPayload(vararg edges: JsonObject): JsonObject = buildJsonObject {
+    putJsonArray("edges") { edges.forEach { add(it) } }
     putJsonArray("warnings") {}
 }
 
