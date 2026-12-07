@@ -294,6 +294,10 @@ struct CachedNote {
 /// not seen until the file changes again (documented in `README.md`).
 pub struct Vault {
     root: PathBuf,
+    /// The workspace and the notes root exactly as the session was opened with them, kept so a
+    /// write can hand them back to [`create_note_at`] instead of reconstructing one from `root`.
+    workspace: PathBuf,
+    notes_root: PathBuf,
     cache: BTreeMap<String, CachedNote>,
     graph: Graph,
     /// Warnings produced before indexing, kept to detect a change without reindexing.
@@ -309,6 +313,8 @@ impl Vault {
     pub fn at(workspace: &Path, notes_root: &Path) -> Self {
         Self {
             root: notes_path(workspace, notes_root),
+            workspace: workspace.to_path_buf(),
+            notes_root: notes_root.to_path_buf(),
             cache: BTreeMap::new(),
             graph: Graph::default(),
             warnings: Vec::new(),
@@ -323,6 +329,16 @@ impl Vault {
     /// The resolved notes root this vault reads from.
     pub fn root(&self) -> &Path {
         &self.root
+    }
+
+    /// The workspace this vault was opened over, as the session received it.
+    pub fn workspace(&self) -> &Path {
+        &self.workspace
+    }
+
+    /// The notes root relative to the workspace, as the session received it.
+    pub fn notes_root(&self) -> &Path {
+        &self.notes_root
     }
 
     /// Drop one note from the cache so the next `refresh` re-reads it even when its
@@ -926,8 +942,10 @@ fn respond(vault: &mut Vault, line: &str) -> String {
 }
 
 fn answer(vault: &mut Vault, request: &Value, id: &Value) -> Result<String> {
-    if request.get("cmd").and_then(Value::as_str) == Some("set-body") {
-        return write_body(vault, request, id);
+    match request.get("cmd").and_then(Value::as_str) {
+        Some("set-body") => return write_body(vault, request, id),
+        Some("create") => return create(vault, request, id),
+        _ => {}
     }
     let query = query_of(request)?;
     vault.refresh()?;
@@ -954,14 +972,71 @@ fn write_body(vault: &mut Vault, request: &Value, id: &Value) -> Result<String> 
     set_body(&vault.root().join(&relative), &body)?;
     vault.invalidate(&relative);
     vault.refresh()?;
-    let selection = select(vault.graph(), &Query::Show { note })?;
+    let index = vault.graph().resolve(&note)?;
+    show_line(vault.graph(), &vault.graph().notes[index], id)
+}
+
+/// Create one note through the same path the CLI uses and answer with it in the `show` shape,
+/// so a client needs no follow-up request after it creates.
+///
+/// The note lands in the notes root named by its id, exactly where `onyx new` would put it. The
+/// vault is re-read before answering, so the payload describes the file that was just written
+/// instead of a guess at what it will hold.
+fn create(vault: &mut Vault, request: &Value, id: &Value) -> Result<String> {
+    let title = required(request, "create", "title")?;
+    let body = text(request, "body")?.unwrap_or_default();
+    // An absent type is the same default the CLI spells out for `new`: a plain note.
+    let kind = text(request, "type")?.unwrap_or_else(|| "Note".to_owned());
+    let metadata = Frontmatter {
+        title: Some(title),
+        kind: Some(kind),
+        tags: tags_of(request)?,
+        ..Default::default()
+    };
+    let path = create_note_at(vault.workspace(), vault.notes_root(), metadata, &body)?;
+    // The file name is the relative path the rest of the protocol speaks: a created note is
+    // written directly under the notes root, so its path from there is just its name.
+    let relative = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or("the created note has no UTF-8 file name")?
+        .to_owned();
+    vault.refresh()?;
+    // The note is found by its path rather than by its title: a vault may already hold another
+    // note with the same title, and creating a duplicate must still answer with the new one.
+    let index = vault
+        .graph()
+        .notes
+        .iter()
+        .position(|note| note.relative_path == relative)
+        .ok_or_else(|| format!("the created note {relative} is missing from the vault"))?;
+    show_line(vault.graph(), &vault.graph().notes[index], id)
+}
+
+/// One successful response carrying a note, in the same shape `show` produces.
+fn show_line(graph: &Graph, note: &Note, id: &Value) -> Result<String> {
     let response = ServeResponse {
         id,
         ok: true,
-        result: Some(payload(vault.graph(), selection)),
+        result: Some(payload(graph, Selection::Show(note))),
         error: None,
     };
     Ok(serde_json::to_string(&response)?)
+}
+
+/// The `tags` of a `create` request: an array of strings, absent when the request omits it.
+fn tags_of(request: &Value) -> Result<Vec<String>> {
+    match request.get("tags") {
+        None | Some(Value::Null) => Ok(Vec::new()),
+        Some(Value::Array(values)) => values
+            .iter()
+            .map(|value| match value {
+                Value::String(tag) => Ok(tag.clone()),
+                _ => Err("\"tags\" must be an array of strings".into()),
+            })
+            .collect(),
+        Some(_) => Err("\"tags\" must be an array of strings".into()),
+    }
 }
 
 /// One `ok: false` response line for a request that has no usable id.

@@ -172,6 +172,15 @@ private fun EngineNotice(message: String, onDismiss: () -> Unit) {
 /** The open-vault state: vault bar, error banner, and the three panes. */
 @Composable
 private fun VaultScreen(state: OnyxDesktopState, chrome: OnyxChrome) {
+    // The palette closes on Escape and takes its text field with it, so the list has to be told
+    // when to take the keyboard back; that is the one piece of window state kept here.
+    var focusSignal by remember { mutableStateOf(0) }
+    var paletteWasOpen by remember { mutableStateOf(false) }
+    LaunchedEffect(state.quickSwitcherOpen) {
+        if (!state.quickSwitcherOpen && paletteWasOpen) focusSignal += 1
+        paletteWasOpen = state.quickSwitcherOpen
+    }
+
     // The same top inset as the launcher: the vault bar is drawn under the window's title bar too,
     // so without it the traffic lights would sit on top of the vault's name.
     Column(Modifier.fillMaxSize().padding(top = chrome.contentTopInset)) {
@@ -181,14 +190,20 @@ private fun VaultScreen(state: OnyxDesktopState, chrome: OnyxChrome) {
         }
         state.error?.let { ErrorBanner(it) }
         HorizontalDivider()
-        Row(Modifier.fillMaxSize()) {
-            NotesPane(state, Modifier.width(NOTES_PANE_WIDTH).fillMaxHeight())
-            VerticalDivider()
-            NotePane(state, Modifier.weight(1f).fillMaxHeight())
-            VerticalDivider()
-            BacklinksPane(state, Modifier.width(BACKLINKS_PANE_WIDTH).fillMaxHeight())
+        Box(Modifier.fillMaxSize()) {
+            Row(Modifier.fillMaxSize()) {
+                NotesPane(state, Modifier.width(NOTES_PANE_WIDTH).fillMaxHeight(), focusSignal)
+                VerticalDivider()
+                NotePane(state, Modifier.weight(1f).fillMaxHeight())
+                VerticalDivider()
+                BacklinksPane(state, Modifier.width(BACKLINKS_PANE_WIDTH).fillMaxHeight())
+            }
+            // The palette floats over the panes rather than replacing one: what is behind it is
+            // still the vault the user was reading.
+            if (state.quickSwitcherOpen) QuickSwitcher(state)
         }
     }
+    if (state.creating) CreateNoteDialog(state)
 }
 
 /** The one error surface: the vault screen's banner and the start screen's inline message. */
@@ -205,12 +220,18 @@ internal fun ErrorBanner(message: String) {
 }
 
 @Composable
-private fun NotesPane(state: OnyxDesktopState, modifier: Modifier) {
+private fun NotesPane(state: OnyxDesktopState, modifier: Modifier, focusSignal: Int) {
     Column(modifier) {
-        // The only explicit refresh: it re-lists the vault and re-reads the open note, so a file
-        // edited outside the app reaches the window without reopening the vault.
+        // Creating and refreshing sit together: both change what the list holds, and both are the
+        // pane's own actions rather than the window's.
         PaneHeader("Notes") {
             if (state.isOpen) {
+                TextButton(
+                    onClick = state::beginCreate,
+                    enabled = !state.busy && !state.editing,
+                ) {
+                    Text("New note")
+                }
                 TextButton(onClick = state::refresh, enabled = !state.busy) {
                     Text("Refresh")
                 }
@@ -219,7 +240,7 @@ private fun NotesPane(state: OnyxDesktopState, modifier: Modifier) {
         when {
             !state.isOpen -> PaneMessage("Open a vault to list its notes.")
             state.notes.isEmpty() -> PaneMessage("This vault has no notes.")
-            else -> NoteTree(state)
+            else -> NoteTree(state, focusSignal)
         }
     }
 }
@@ -237,7 +258,7 @@ private fun NotesPane(state: OnyxDesktopState, modifier: Modifier) {
  * ring follows the keyboard only: a pointer click clears the flag, exactly like the vault sidebar.
  */
 @Composable
-private fun NoteTree(state: OnyxDesktopState) {
+private fun NoteTree(state: OnyxDesktopState, focusSignal: Int) {
     val scope = rememberCoroutineScope()
     val listState = rememberLazyListState()
     var expanded by remember(state.openedVault) {
@@ -309,6 +330,17 @@ private fun NoteTree(state: OnyxDesktopState) {
         // The tree starts focused, so the first key press is navigation rather than a no-op in a
         // window with no focus owner. A pointer click takes the focus as well.
         rows.firstOrNull()?.let { focus(it.key) }
+    }
+
+    // The quick switcher took the keyboard while it was open, so once it is gone the row the user
+    // was on — or the first one when nothing is selected — takes it back: Escape returns them to
+    // the list, not to a window with no focus owner.
+    LaunchedEffect(focusSignal) {
+        if (focusSignal == 0) return@LaunchedEffect
+        val key = state.selected?.path?.let { path ->
+            rows.firstOrNull { it is NoteTreeRow.Note && it.note.path == path }?.key
+        } ?: rows.firstOrNull()?.key
+        key?.let { focus(it) }
     }
 
     LazyColumn(

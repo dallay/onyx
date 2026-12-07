@@ -128,6 +128,14 @@ El comando `set-body` también existe en el protocolo. Escribe el cuerpo y respo
 
 Tras guardar, la caché de esa nota se invalida antes de reindexar, así que una reescritura del mismo tamaño jamás devuelve el contenido que se acaba de sustituir. Si la nota no existe o falta `body`, la respuesta es `ok: false` con el motivo y el archivo no se toca.
 
+`create` hace por el protocolo lo mismo que `new` por la línea de comandos: crea la nota en la raíz de notas, con el mismo nombre de archivo y la misma escritura atómica, y responde con la nota en la misma forma que `show`, de modo que un cliente no necesita una segunda petición después de crearla. `title` es obligatorio; `type` es opcional y vale `Note` cuando falta; `tags` es un array de cadenas y `body` es opcional:
+
+```json
+{"id": 8, "cmd": "create", "title": "Mi proyecto", "type": "Project", "tags": ["backend"], "body": "Prototipo local.\n"}
+```
+
+Un título vacío, un `type` en blanco, unos `tags` que no son un array de cadenas o una petición sin `title` responden `ok: false` con el motivo y no crean ningún archivo. Un título repetido no es un problema: el motor nombra los archivos por su id, así que dos notas pueden llamarse igual y cada una conserva su propia ruta. La respuesta es el archivo que acaba de escribirse — `id`, `title`, `kind`, `path`, `tags`, `source`, `links`, `frontmatter` y `warnings` —, no una suposición de lo que contendrá.
+
 
 `onyx serve` atiende un cliente de escritorio sin volver a leer el espacio en cada consulta. El proceso vive hasta que se cierra su entrada estándar y entonces termina con código 0. El protocolo es JSON por líneas: cada línea de la entrada es una petición y genera exactamente una línea de respuesta, en el mismo orden. Por la salida estándar solo salen respuestas; los diagnósticos van a la salida de error.
 
@@ -137,7 +145,7 @@ La raíz de notas se valida al arrancar, antes de leer la primera petición. Si 
 ./target/debug/onyx -w examples/profile-tailors --notes-root notes serve
 ```
 
-Una petición es un objeto con `id`, `cmd` y los parámetros del comando: `query`, para `search`; `note`, para `show`, `graph` y `backlinks`; `left` y `right`, para `shared`; y `type`, `predicate` y `direction`, como filtros opcionales. Los nombres repiten los de la CLI. El campo `id` admite cualquier valor JSON y se devuelve sin cambios, para que el cliente pueda emparejar cada respuesta con su petición:
+Una petición es un objeto con `id`, `cmd` y los parámetros del comando: `query`, para `search`; `note`, para `show`, `graph` y `backlinks`; `left` y `right`, para `shared`; `title`, `type`, `tags` y `body`, para `create`; y `type`, `predicate` y `direction`, como filtros opcionales. Los nombres repiten los de la CLI. El campo `id` admite cualquier valor JSON y se devuelve sin cambios, para que el cliente pueda emparejar cada respuesta con su petición:
 
 ```json
 {"id": 7, "cmd": "graph", "note": "Kotlin", "direction": "incoming"}

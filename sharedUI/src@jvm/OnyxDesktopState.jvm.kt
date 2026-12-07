@@ -18,6 +18,8 @@ import com.dallay.onyx.graphmodel.localNoteGraph
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -46,6 +48,15 @@ const val MAX_RECENT_VAULTS: Int = 8
  * user's own toggle always wins over this default (see [OnyxDesktopState.propertiesExpanded]).
  */
 const val PROPERTIES_EXPANDED_MAX_KEYS: Int = 8
+
+/**
+ * How long the quick switcher waits after a keystroke before it asks the engine for matches.
+ *
+ * Long enough that typing a word is one request instead of one per character, short enough that the
+ * palette still feels like it answers while the user types. It is a constant rather than a value
+ * each composition decides, so a keystroke cannot choose a different pause than its neighbour.
+ */
+const val QUICK_SWITCHER_DEBOUNCE_MS: Long = 140L
 
 /**
  * One entry of the start screen's recent list: a folder the app opened before.
@@ -295,6 +306,13 @@ enum class NotePaneMode {
  * clears the selection so the pane returns to its empty state. Closing the tab of the edited note
  * goes through the draft rule above instead of dropping the text.
  *
+ * **Creating and jumping.** [createNote] writes a new note through the engine and opens it, so the
+ * vault is the only place the note ever lives; a blank title is refused in [createError] before any
+ * request, and a title another note already has is not an error because the engine names the file
+ * by its id. The quick switcher ([openQuickSwitcher], [updateQuickSwitcherQuery]) asks the engine's
+ * own `search` behind a short debounce, and only the newest query may publish: a slow answer for a
+ * query the user already left is dropped instead of filling the list.
+ *
  * **Properties.** A note's frontmatter is published with its `show` payload, so the pane's
  * Properties section is expanded or collapsed per note: [propertiesExpanded] answers the current
  * state and [toggleProperties] remembers the user's choice for the session.
@@ -352,6 +370,54 @@ class OnyxDesktopState(
     /** The notes whose relationships point at [selected]. */
     var backlinks by mutableStateOf<List<Backlink>>(emptyList())
         private set
+
+    /**
+     * Whether the create-note form is on screen.
+     *
+     * The form belongs to the state rather than to the window, so opening it, refusing a blank
+     * title and closing it on success are all testable without a composition: [beginCreate] opens
+     * it, [cancelCreate] drops it and a [createNote] that succeeds closes it.
+     */
+    var creating by mutableStateOf(false)
+        private set
+
+    /** Whether a create request for the form on screen is running. */
+    var createBusy by mutableStateOf(false)
+        private set
+
+    /** Why the form refused the last attempt or the engine rejected it, already described. */
+    var createError by mutableStateOf<String?>(null)
+        private set
+
+    /** Whether the quick switcher palette is on screen. */
+    var quickSwitcherOpen by mutableStateOf(false)
+        private set
+
+    /** What the user typed into the palette; [updateQuickSwitcherQuery] is the only writer. */
+    var quickSwitcherQuery by mutableStateOf("")
+        private set
+
+    /** The notes the last answered search returned, in the shared vault order. */
+    var quickSwitcherResults by mutableStateOf<List<NoteRef>>(emptyList())
+        private set
+
+    /** The index of the highlighted row in [quickSwitcherResults]. */
+    var quickSwitcherSelection by mutableStateOf(0)
+        private set
+
+    /** Whether the palette is waiting for the answer to the query on screen. */
+    var quickSwitcherBusy by mutableStateOf(false)
+        private set
+
+    /** Why the palette's last search failed, if it failed at all. */
+    var quickSwitcherError by mutableStateOf<String?>(null)
+        private set
+
+    /** Bumped by every keystroke and every close, so only the current query may publish. */
+    private var quickSwitcherGeneration = 0
+
+    /** The search waiting out the debounce, so the next keystroke can replace it. */
+    private var quickSwitcherJob: Job? = null
 
     /**
      * Which view of the note pane is on screen: the document, or the local graph.
@@ -539,6 +605,8 @@ class OnyxDesktopState(
         error = null
         notePaneMode = NotePaneMode.Document
         clearGraph()
+        closeQuickSwitcher()
+        cancelCreate()
         clearEdit()
         scope.launch {
             try {
@@ -653,6 +721,8 @@ class OnyxDesktopState(
                 error = null
                 notePaneMode = NotePaneMode.Document
                 clearGraph()
+                closeQuickSwitcher()
+                cancelCreate()
                 // The start screen offers what actually opened, so only a live vault is recorded.
                 // A vault that is already on the list keeps the name the user gave it.
                 val known = recentVaults.firstOrNull { it.path == vault } ?: RecentVault(vault)
@@ -1049,6 +1119,187 @@ class OnyxDesktopState(
             refreshTab(saved.path, fresh)
             clearEdit()
         }
+    }
+
+    /**
+     * The type the create form starts on: the kind this vault uses most, or `Note` when it is not
+     * clear.
+     *
+     * Counting the listing is enough: a vault where most notes are `Project` is one where the next
+     * note probably is too, and a vault that is empty, or whose kinds are all blank, has no
+     * preference to honour. Ties fall back to the alphabetically first kind so the field never
+     * changes between two openings of the same vault.
+     */
+    fun suggestedType(): String =
+        notes
+            .groupingBy { it.kind.trim() }
+            .eachCount()
+            .entries
+            .filter { it.key.isNotEmpty() }
+            .sortedWith(compareByDescending<Map.Entry<String, Int>> { it.value }.thenBy { it.key })
+            .firstOrNull()
+            ?.key
+            ?: "Note"
+
+    /** Opens the create-note form, unless there is no vault or a draft is pinned to the pane. */
+    fun beginCreate() {
+        if (client == null) return
+        if (refuseWhileEditing("creating a note")) return
+        // The form and the palette both own the keyboard, so opening one puts the other away.
+        closeQuickSwitcher()
+        createError = null
+        createBusy = false
+        creating = true
+    }
+
+    /** Closes the create-note form without sending anything. */
+    fun cancelCreate() {
+        if (!creating) return
+        creating = false
+        createBusy = false
+        createError = null
+    }
+
+    /**
+     * Creates a note with [title], an optional [type] and optional [tags], and opens it in a tab.
+     *
+     * The title is validated here, before any request: a blank one is refused in [createError] and
+     * nothing is sent, so the form can say what is missing instead of the engine echoing it back.
+     * A duplicate title is deliberately not checked — the engine names the file by its id, so two
+     * notes may share a title — and a successful create closes the form.
+     *
+     * The answer is the note as `show` publishes it, so the new note is opened from the engine's own
+     * text and the listing is refreshed behind it: the tree gains the note in the folder its path
+     * names, which for a created note is the notes root. A create that fails leaves the form open
+     * with the engine's message in [createError] and opens no tab.
+     */
+    fun createNote(title: String, type: String? = null, tags: List<String> = emptyList()) {
+        val active = client ?: return
+        if (refuseWhileEditing("creating a note")) return
+        val trimmed = title.trim()
+        if (trimmed.isEmpty()) {
+            createError = "A note needs a title."
+            return
+        }
+        val kind = type?.trim()?.takeIf { it.isNotEmpty() }
+        createError = null
+        createBusy = true
+        val mine = begin()
+        scope.launch {
+            try {
+                val created = withContext(Dispatchers.IO) { active.create(trimmed, kind, tags) }
+                if (!isCurrent(mine)) return@launch
+                // The vault holds one more file, so the listing is re-read before the tab opens:
+                // the tree and the switcher both read the vault, not the note that was just made.
+                val listed = withContext(Dispatchers.IO) { active.list() }
+                if (!isCurrent(mine)) return@launch
+                notes = notesInPaneOrder(listed.notes)
+                val fresh = notes.firstOrNull { it.path == created.path } ?: created.note
+                tabs = tabs.filterNot { it.path == fresh.path } + fresh
+                selected = fresh
+                note = created
+                // A note that did not exist a moment ago cannot have backlinks yet.
+                backlinks = emptyList()
+                backlinksError = null
+                creating = false
+                createBusy = false
+                createError = null
+                // The pane keeps its view: a create from the graph replaces what it is centred on.
+                if (notePaneMode == NotePaneMode.Graph) loadGraph()
+            } catch (failure: CancellationException) {
+                throw failure
+            } catch (failure: Exception) {
+                if (isCurrent(mine)) {
+                    // The form stays open with the engine's own words, so the title is not retyped.
+                    createError = describe(failure)
+                    createBusy = false
+                }
+            } finally {
+                end(mine)
+            }
+        }
+    }
+
+    /** Opens the quick switcher, unless there is no vault or a draft is pinned to the pane. */
+    fun openQuickSwitcher() {
+        if (client == null) return
+        if (refuseWhileEditing("opening the quick switcher")) return
+        quickSwitcherOpen = true
+        updateQuickSwitcherQuery("")
+    }
+
+    /** Closes the palette and forgets its query, its results and any answer still in flight. */
+    fun closeQuickSwitcher() {
+        quickSwitcherJob?.cancel()
+        quickSwitcherJob = null
+        // Moving the generation on is what makes an answer already on its way a stale answer.
+        quickSwitcherGeneration += 1
+        quickSwitcherOpen = false
+        quickSwitcherQuery = ""
+        quickSwitcherResults = emptyList()
+        quickSwitcherSelection = 0
+        quickSwitcherBusy = false
+        quickSwitcherError = null
+    }
+
+    /**
+     * Replaces the palette's query and asks the engine for matches once the typing pauses.
+     *
+     * Every keystroke replaces the search it supersedes and moves the generation on, so a slow
+     * answer to an older query is dropped instead of filling the list with notes that do not match
+     * what is on screen. The search runs on [Dispatchers.IO] like every other query, so a large
+     * vault never holds a frame, and an empty query is answered locally instead of asked for.
+     */
+    fun updateQuickSwitcherQuery(text: String) {
+        if (!quickSwitcherOpen) return
+        quickSwitcherQuery = text
+        quickSwitcherJob?.cancel()
+        quickSwitcherJob = null
+        quickSwitcherGeneration += 1
+        val mine = quickSwitcherGeneration
+        quickSwitcherSelection = 0
+        quickSwitcherError = null
+        val query = text.trim()
+        val active = client
+        if (query.isEmpty() || active == null) {
+            quickSwitcherResults = emptyList()
+            quickSwitcherBusy = false
+            return
+        }
+        quickSwitcherBusy = true
+        quickSwitcherJob = scope.launch {
+            delay(QUICK_SWITCHER_DEBOUNCE_MS)
+            if (mine != quickSwitcherGeneration) return@launch
+            try {
+                val found = withContext(Dispatchers.IO) { active.search(query) }
+                if (mine != quickSwitcherGeneration) return@launch
+                quickSwitcherResults = notesInPaneOrder(found.notes)
+                quickSwitcherSelection = 0
+            } catch (failure: CancellationException) {
+                throw failure
+            } catch (failure: Exception) {
+                if (mine == quickSwitcherGeneration) {
+                    quickSwitcherResults = emptyList()
+                    quickSwitcherError = describe(failure)
+                }
+            } finally {
+                if (mine == quickSwitcherGeneration) quickSwitcherBusy = false
+            }
+        }
+    }
+
+    /** Moves the palette's highlight [delta] rows, wrapping at either end. */
+    fun moveQuickSwitcherSelection(delta: Int) {
+        val count = quickSwitcherResults.size
+        if (count == 0) return
+        quickSwitcherSelection = ((quickSwitcherSelection + delta) % count + count) % count
+    }
+
+    /** Opens the note the palette highlights in a tab and closes the palette. */
+    fun openQuickSwitcherSelection() {
+        val target = quickSwitcherResults.getOrNull(quickSwitcherSelection)
+        closeQuickSwitcher()
+        if (target != null) select(target)
     }
 
     /** The note [link] points at, when the `[[...]]` destination names a note of this vault. */

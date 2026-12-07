@@ -6,11 +6,13 @@ import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.add
 import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.put
+import kotlinx.serialization.json.putJsonArray
 
 /**
  * Synchronous client for the `onyx serve` process: the queries a desktop UI needs from a warm
@@ -101,6 +103,36 @@ class OnyxClient(private val transport: EngineTransport) : AutoCloseable {
     fun setBody(note: String, body: String): ShowResult = call("set-body", buildJsonObject {
         put("note", note)
         put("body", body)
+    }) { result ->
+        json.decodeFromJsonElement(ShowResult.serializer(), result)
+    }
+
+    /**
+     * Creates a note with [title], an optional [type], optional [tags] and an optional [body].
+     *
+     * The engine writes the file through the same path its `new` command uses: named by a fresh id
+     * inside the notes root, written atomically, with the id, title, type and tags in its
+     * frontmatter. A title another note already has is not an error, because the file name is the
+     * id rather than the title.
+     *
+     * The answer is the created note in the same shape [show] returns, read from the file that was
+     * just written, so the caller can open it without a second query. A missing `type` becomes
+     * `Note`, exactly as the command line spells it.
+     *
+     * @throws EngineRequestException when the title is blank or the engine refuses the request; no
+     *   file is created in that case.
+     */
+    @Throws(EngineException::class)
+    fun create(
+        title: String,
+        type: String? = null,
+        tags: List<String> = emptyList(),
+        body: String? = null,
+    ): ShowResult = call("create", buildJsonObject {
+        put("title", title)
+        type?.let { put("type", it) }
+        if (tags.isNotEmpty()) putJsonArray("tags") { tags.forEach { add(it) } }
+        body?.let { put("body", it) }
     }) { result ->
         json.decodeFromJsonElement(ShowResult.serializer(), result)
     }

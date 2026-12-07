@@ -62,7 +62,7 @@ fun main() = application {
         },
         // Tab shortcuts are read before anything inside the window sees them, so `Cmd+W` closes a
         // tab even while the body editor holds the keyboard focus.
-        onPreviewKeyEvent = state::handleTabShortcut,
+        onPreviewKeyEvent = state::handleAppShortcut,
         state = rememberWindowState(size = DpSize(1180.dp, 760.dp)),
         title = "Onyx",
     ) {

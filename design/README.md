@@ -130,6 +130,15 @@ region.
 | `vault-graph-isolated.png` | a note with no relationships: one sentence, and no controls for a picture that is not there |
 | `vault-graph-self-link.png` | a note that only links to itself: one sentence, no second node |
 | `vault-graph-back-to-note.png` | back on the document from the same toggle: tabs, Properties and Links untouched |
+| `vault-create-before.png` | the launcher at the start of the live session, still running a release engine older than the sources that added `create` — the strip that asked for the rebuild |
+| `vault-create-dialog.png` | the create form: title focused, Type pre-filled with the vault's commonest kind (`Project`), one optional tags field |
+| `vault-create-filled.png` | the same form filled in: a title, the suggested type, two comma-separated tags |
+| `vault-create-opened.png` | after Create: the new note is listed at the root of the tree, its tab is active, and the pane shows its tags, Properties and empty body |
+| `vault-quick-switcher-open.png` | the palette from `Cmd+O`: the search field focused and the one sentence that says what to do |
+| `vault-quick-switcher-results.png` | four matches for `pro`, each with its title and `kind · path` |
+| `vault-quick-switcher-no-match.png` | a query that matches nothing: the palette says so and stays open for the next keystroke |
+| `vault-quick-switcher-opened.png` | a note opened from the palette in a tab, with its backlinks |
+| `vault-quick-switcher-focus-restored.png` | after Escape: the palette is gone and the keyboard ring is back on the note row it came from |
 
 ## Notes pane: properties and tabs
 
@@ -408,6 +417,62 @@ of it — the binary is resolved once per launch, so the notice cannot repeat.
 
 A binary outside an `engine/` checkout — an installed one, or one named by `ONYX_BIN` from somewhere
 else — has no sources here to be wrong about, and is never reported as stale.
+
+## Creating a note and the quick switcher
+
+Two ways into the vault that were missing: writing a new note, and jumping to one that exists.
+Neither adds a colour, a gap, a radius or a type style — both are built from the tokens above.
+
+### Creating a note
+
+The Notes header gained **New note** beside **Refresh** (`Cmd+N` / `Ctrl+N` do the same), which
+opens a small dialog: a title, a type, and one tags field. The form holds only the text; the state
+owned by `OnyxDesktopState` does everything else, so the window cannot create a note in a way the
+JVM state tests do not cover.
+
+* **Type starts on the vault's own habit.** It is pre-filled with the kind this vault uses most
+  (`Project` in the screenshot), and `Note` when the vault is empty or has no usable kind. The field
+  stays editable, because kinds are open in this engine.
+* **The engine writes the file.** The dialog sends `create`; the engine calls the same
+  `create_note_at` the CLI's `new` uses — id-named file, atomic write, `id`/`title`/`type`/`tags` in
+  the frontmatter — and answers with the note in the `show` shape. Nothing is written by the client
+  and nothing is parsed back from disk to guess the result.
+* **A blank title is refused before any request.** The form shows `A note needs a title.` under the
+  fields and the title keeps the focus. A duplicate title is deliberately *not* checked: the file is
+  named by its id, so two notes may share a title and both keep their own path.
+* **Success opens the note.** The listing is re-read first, then the new note opens in a tab, so the
+tree gains it in the folder its path names — the notes root for a created note — and the note pane,
+  Properties included, comes from the engine's own answer rather than a second `show`.
+* **Failure is text, never a dialog stack.** The form stays open with the engine's message in
+  `dangerText` under the fields (for example `The engine rejected create: A note needs a type`), the
+  title is not lost, and no tab is opened.
+
+The form belongs to the same unsaved-draft rule as the rest of the window: while a body is being
+edited, opening it is refused with a sentence instead of dropping the draft.
+
+### The quick switcher
+
+`Cmd+O` on macOS, `Ctrl+O` elsewhere — and the same state is reachable from the palette's own API —
+opens a 560 dp palette under the vault bar, over a 60% scrim, with the search field already focused.
+
+* **Typing asks the engine after a pause.** `QUICK_SWITCHER_DEBOUNCE_MS` (140 ms) turns a word into
+  one `search` request; an empty field is answered locally with a sentence rather than a query.
+* **Only the newest query may publish.** Every keystroke and every close moves a generation on, so a
+  slow answer for `alp` cannot land in a list now showing `bor`. The search runs on `Dispatchers.IO`,
+  so a large vault never holds a frame, and the palette has its own `quickSwitcherBusy`, independent
+  of the note query's `busy`.
+* **Rows read like the tree.** Title first, then `kind · path`, in the shared vault order.
+* **Keyboard.** Down and Up wrap through the results, Enter opens the highlighted note in a tab (or
+  focuses its tab) and closes the palette, Escape closes it and the note tree takes the keyboard
+  back, with the ring on the row that was selected. Clicking a row is the same outcome as Enter.
+* **Nothing to show is still an answer.** `Type to search the notes of this vault.`, `Searching…`,
+  `No notes match "…"` and the engine's own failure text are the four states; none of them leaves a
+  stale list on screen.
+
+Verified live, from the running app, with real keyboard events: `Cmd+O` opened the palette, `pro`
+typed as keystrokes produced four results, Down then Enter opened `Perfil` in a second tab and
+expanded its folder, and Escape closed the palette with the ring back on a note row (after which
+Down and Enter from the tree opened `Kotlin`).
 
 ## What is deliberately not here
 

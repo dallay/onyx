@@ -16,6 +16,7 @@ import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.add
 import kotlinx.serialization.json.addJsonObject
 import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
@@ -25,6 +26,8 @@ import java.io.File
 import java.nio.file.Files
 import java.nio.file.Path
 import java.nio.file.attribute.PosixFilePermission
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import kotlin.test.AfterTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -1251,6 +1254,186 @@ class OnyxDesktopStateJvmTest {
         assertNull(state.graphError)
     }
 
+    @Test
+    fun `creating a note opens it as a tab and refreshes the listing`() {
+        val transport = ScriptedTransport()
+        transport.results["list"] = notesPayload(ALPINE)
+        val state = state(transport, newVaultDir())
+        state.openVault()
+        awaitIdle(state)
+
+        val created = NoteRef("nuevo", "Kicker", "Project", "nuevo.md", listOf("backend"))
+        transport.results["create"] = shownPayload(
+            source = "---\nid: nuevo\ntitle: Kicker\ntype: Project\n---\n\nFirst body.\n",
+            note = created,
+        )
+        // The listing the next `list` answers with already holds the created note.
+        transport.results["list"] = notesPayload(ALPINE, created)
+
+        state.beginCreate()
+        state.createNote("Kicker", type = "Project", tags = listOf("backend"))
+        awaitIdle(state)
+
+        val request = transport.sent.last { it.getValue("cmd").jsonPrimitive.content == "create" }
+        assertEquals("Kicker", request.getValue("title").jsonPrimitive.content)
+        assertEquals("Project", request.getValue("type").jsonPrimitive.content)
+        assertEquals(
+            listOf("backend"),
+            request.getValue("tags").jsonArray.map { it.jsonPrimitive.content },
+        )
+        // The vault is re-read, so the tree and the switcher both see the note that now exists.
+        assertEquals(listOf(ALPINE, created), state.notes)
+        // The engine's answer is the note, so opening it costs no second `show`.
+        assertEquals(0, transport.commands.count { it == "show" })
+        assertEquals(listOf(created), state.tabs)
+        assertEquals(created, state.selected)
+        assertEquals("First body.\n", noteBody(state.note?.source.orEmpty()))
+        assertFalse(state.creating)
+        assertNull(state.createError)
+        assertNull(state.error)
+        assertFalse(state.busy)
+    }
+
+    @Test
+    fun `the create form suggests the type the vault uses most`() {
+        val otherProject = NoteRef("proyecto", "Proyecto", "Project", "proyecto.md")
+        val transport = ScriptedTransport()
+        transport.results["list"] = notesPayload(ALPINE, BOREAL, otherProject)
+        val state = state(transport, newVaultDir())
+
+        // Before a vault is open there is nothing to count, so the answer is the engine's default.
+        assertEquals("Note", state.suggestedType())
+
+        state.openVault()
+        awaitIdle(state)
+        assertEquals("Project", state.suggestedType())
+    }
+
+    @Test
+    fun `an empty title is refused before any request`() {
+        val transport = ScriptedTransport()
+        transport.results["list"] = notesPayload(ALPINE)
+        val state = state(transport, newVaultDir())
+        state.openVault()
+        awaitIdle(state)
+        state.beginCreate()
+
+        state.createNote("   ", type = "Note")
+        awaitIdle(state)
+
+        assertEquals("A note needs a title.", state.createError)
+        // The form stays open on the field that needs an answer, and nothing was sent.
+        assertTrue(state.creating)
+        assertEquals(listOf("list"), transport.commands)
+        assertTrue(state.tabs.isEmpty())
+        assertNull(state.selected)
+    }
+
+    @Test
+    fun `a failed create surfaces the engine text and opens no tab`() {
+        val transport = ScriptedTransport()
+        transport.results["list"] = notesPayload(ALPINE)
+        val state = state(transport, newVaultDir())
+        state.openVault()
+        awaitIdle(state)
+        transport.rejected["create"] = "A note needs a type"
+
+        state.beginCreate()
+        state.createNote("Kicker")
+        awaitIdle(state)
+
+        assertEquals("The engine rejected create: A note needs a type", state.createError)
+        assertTrue(state.creating)
+        assertFalse(state.createBusy)
+        assertFalse(state.busy)
+        assertTrue(state.tabs.isEmpty())
+        assertNull(state.selected)
+        assertEquals(listOf(ALPINE), state.notes)
+    }
+
+    @Test
+    fun `the quick switcher debounces a burst of keystrokes into one search`() {
+        val transport = ScriptedTransport()
+        transport.results["list"] = notesPayload(ALPINE, BOREAL)
+        transport.results["search"] = notesPayload(BOREAL)
+        val state = state(transport, newVaultDir())
+        state.openVault()
+        awaitIdle(state)
+
+        state.openQuickSwitcher()
+        state.updateQuickSwitcherQuery("b")
+        state.updateQuickSwitcherQuery("bo")
+        state.updateQuickSwitcherQuery("bor")
+        awaitTrue("the debounced search") { "search" in transport.commands }
+        awaitPalette(state)
+
+        // One request for the word, not one for each character.
+        assertEquals(listOf("bor"), searchedQueries(transport))
+        assertEquals(listOf(BOREAL), state.quickSwitcherResults)
+        assertNull(state.quickSwitcherError)
+        assertTrue(state.quickSwitcherOpen)
+    }
+
+    @Test
+    fun `an answer for a query the user replaced never reaches the list`() {
+        val transport = ScriptedTransport()
+        transport.results["list"] = notesPayload(ALPINE, BOREAL)
+        // The slow query answers a note the newest query does not match.
+        transport.results["search"] = notesPayload(ALPINE)
+        val state = state(transport, newVaultDir())
+        state.openVault()
+        awaitIdle(state)
+
+        val slow = CountDownLatch(1)
+        transport.gates["search"] = slow
+        state.openQuickSwitcher()
+        state.updateQuickSwitcherQuery("alp")
+        awaitTrue("the slow search") { "search" in transport.commands }
+
+        // The user keeps typing while that answer is still on its way.
+        transport.gates.clear()
+        transport.results["search"] = notesPayload(BOREAL)
+        state.updateQuickSwitcherQuery("bor")
+        slow.countDown()
+        awaitTrue("the newest answer") { state.quickSwitcherResults == listOf(BOREAL) }
+        awaitPalette(state)
+
+        assertEquals(listOf("alp", "bor"), searchedQueries(transport))
+        assertEquals(listOf(BOREAL), state.quickSwitcherResults)
+    }
+
+    @Test
+    fun `the quick switcher opens the highlighted note in a tab`() {
+        val transport = ScriptedTransport()
+        transport.results["list"] = notesPayload(ALPINE, BOREAL)
+        transport.results["search"] = notesPayload(BOREAL, CYAN)
+        transport.results["show"] = shownPayload(
+            source = "---\nid: cyan\ntitle: Cyan\ntype: Note\n---\n\nCyan body.\n",
+            note = CYAN,
+        )
+        transport.results["backlinks"] = backlinksPayload()
+        val state = state(transport, newVaultDir())
+        state.openVault()
+        awaitIdle(state)
+
+        state.openQuickSwitcher()
+        state.updateQuickSwitcherQuery("c")
+        awaitTrue("the palette results") { state.quickSwitcherResults.size == 2 }
+        awaitPalette(state)
+
+        // The rows keep the shared vault order, so the second one is Cyan.
+        assertEquals(listOf(BOREAL, CYAN), state.quickSwitcherResults)
+        state.moveQuickSwitcherSelection(1)
+        state.openQuickSwitcherSelection()
+        awaitIdle(state)
+
+        assertEquals(CYAN, state.selected)
+        assertEquals(listOf(CYAN), state.tabs)
+        assertFalse(state.quickSwitcherOpen)
+        val shown = transport.sent.last { it.getValue("cmd").jsonPrimitive.content == "show" }
+        assertEquals("Cyan", shown.getValue("note").jsonPrimitive.content)
+    }
+
     private fun freshTransport(): ScriptedTransport = ScriptedTransport().also { transport ->
         transport.results["list"] = notesPayload()
     }
@@ -1302,6 +1485,21 @@ class OnyxDesktopStateJvmTest {
     /** The last `graph` request the pane sent, which is the one that decides the picture. */
     private fun lastGraphRequest(transport: ScriptedTransport): JsonObject =
         transport.sent.last { it.getValue("cmd").jsonPrimitive.content == "graph" }
+
+    /** The queries the palette sent, in order, so a debounce is visible as one entry. */
+    private fun searchedQueries(transport: ScriptedTransport): List<String> =
+        transport.sent
+            .filter { it.getValue("cmd").jsonPrimitive.content == "search" }
+            .map { it.getValue("query").jsonPrimitive.content }
+
+    /** Waits for the palette's own query, which has its own progress flag. */
+    private fun awaitPalette(state: OnyxDesktopState) {
+        val deadline = System.nanoTime() + AWAIT_TIMEOUT_MS * 1_000_000
+        while (state.quickSwitcherBusy) {
+            if (System.nanoTime() > deadline) fail("the quick switcher stayed busy for $AWAIT_TIMEOUT_MS ms")
+            Thread.sleep(2L)
+        }
+    }
 
     /** Waits for the graph query, which has its own progress flag and its own generation. */
     private fun awaitGraph(state: OnyxDesktopState) {
@@ -1368,6 +1566,15 @@ private class ScriptedTransport : EngineTransport {
     val results = mutableMapOf<String, JsonObject>()
     val rejected = mutableMapOf<String, String>()
     val failures = mutableMapOf<String, EngineException>()
+
+    /**
+     * A command whose answer waits for the test to count it down, standing in for a slow query.
+     *
+     * The scripted result is chosen before the wait, so a test can swap in the answer the *next*
+     * call should give while this one is still in flight.
+     */
+    val gates = mutableMapOf<String, CountDownLatch>()
+
     val commands = mutableListOf<String>()
     val sent = mutableListOf<JsonObject>()
     var closeCount = 0
@@ -1388,6 +1595,9 @@ private class ScriptedTransport : EngineTransport {
             }.toString()
         }
         val result = results[command] ?: error("no scripted result for $command")
+        // A gated command holds its answer until the test lets go; the timeout only keeps a bug
+        // from hanging the suite forever.
+        gates.remove(command)?.await(GATE_TIMEOUT_SECONDS, TimeUnit.SECONDS)
         return buildJsonObject {
             put("id", id)
             put("ok", true)
@@ -1397,6 +1607,10 @@ private class ScriptedTransport : EngineTransport {
 
     override fun close() {
         closeCount++
+    }
+
+    private companion object {
+        const val GATE_TIMEOUT_SECONDS = 10L
     }
 }
 

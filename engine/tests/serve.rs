@@ -53,9 +53,21 @@ struct Server {
 
 impl Server {
     fn open(workspace: &Path) -> Self {
-        let mut child = Command::new(env!("CARGO_BIN_EXE_onyx"))
-            .arg("--workspace")
-            .arg(workspace)
+        Self::open_at(workspace, None)
+    }
+
+    /// A server whose notes root is a subdirectory of the workspace.
+    fn open_with_notes_root(workspace: &Path, notes_root: &str) -> Self {
+        Self::open_at(workspace, Some(notes_root))
+    }
+
+    fn open_at(workspace: &Path, notes_root: Option<&str>) -> Self {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_onyx"));
+        command.arg("--workspace").arg(workspace);
+        if let Some(notes_root) = notes_root {
+            command.arg("--notes-root").arg(notes_root);
+        }
+        let mut child = command
             .arg("serve")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -767,4 +779,138 @@ fn set_body_rejects_an_unknown_note_and_a_missing_body() {
 
     let shown = server.request(json!({"id": 3, "cmd": "show", "note": "Alpine"}));
     assert!(shown["result"]["source"].as_str().unwrap().contains("Body."));
+}
+
+#[test]
+fn create_writes_the_note_in_the_notes_root_and_answers_like_show() {
+    let workspace = tempdir().unwrap();
+    let notes = workspace.path().join("notes");
+    fs::create_dir_all(&notes).unwrap();
+    let mut server = Server::open_with_notes_root(workspace.path(), "notes");
+
+    let response = server.request(json!({
+        "id": 1,
+        "cmd": "create",
+        "title": "Mi proyecto",
+        "type": "Project",
+        "tags": ["backend", "local"],
+        "body": "Prototipo local.\n",
+    }));
+    assert_eq!(response["ok"], json!(true), "{response}");
+    let result = response["result"].clone();
+    assert_eq!(result["title"], "Mi proyecto");
+    assert_eq!(result["kind"], "Project");
+    assert_eq!(result["tags"], json!(["backend", "local"]));
+    assert_eq!(result["links"], json!([]));
+
+    // The engine names the file by the id it generated, so `path` is that id and nothing else.
+    let id = result["id"].as_str().unwrap();
+    let path = result["path"].as_str().unwrap();
+    assert_eq!(path, format!("{id}.md"), "{result}");
+    assert!(
+        notes.join(path).is_file(),
+        "a created note belongs in the notes root, not the workspace root"
+    );
+    assert_eq!(
+        fs::read_dir(workspace.path()).unwrap().count(),
+        1,
+        "nothing may land beside the notes root"
+    );
+
+    // The frontmatter carries what the request asked for, plus the generated id.
+    let source = fs::read_to_string(notes.join(path)).unwrap();
+    assert!(source.starts_with("---\n"), "{source}");
+    assert!(source.contains(&format!("id: {id}")), "{source}");
+    assert!(source.contains("title: Mi proyecto"), "{source}");
+    assert!(source.contains("type: Project"), "{source}");
+    assert!(source.contains("backend"), "{source}");
+    assert!(source.contains("local"), "{source}");
+    assert!(source.contains("Prototipo local."), "{source}");
+
+    // The answer is already the note, so the client needs no follow-up request.
+    let shown = server.request(json!({"id": 2, "cmd": "show", "note": path}));
+    assert_eq!(shown["ok"], json!(true), "{shown}");
+    assert_eq!(shown["result"], result);
+    let listed = server.request(json!({"id": 3, "cmd": "list"}));
+    assert_eq!(listed["result"]["notes"].as_array().unwrap().len(), 1);
+    assert_eq!(listed["result"]["notes"][0]["title"], "Mi proyecto");
+
+    let (status, stderr, stray) = server.close();
+    assert!(status.success());
+    assert_eq!(stderr, "");
+    assert_eq!(stray, "");
+}
+
+#[test]
+fn create_accepts_a_duplicate_title_and_defaults_the_type() {
+    let workspace = tempdir().unwrap();
+    let mut server = Server::open(workspace.path());
+
+    let first = server.request(json!({"id": 1, "cmd": "create", "title": "Kicker"}));
+    assert_eq!(first["ok"], json!(true), "{first}");
+    assert_eq!(first["result"]["kind"], "Note", "an omitted type is Note");
+    assert_eq!(first["result"]["tags"], json!([]));
+
+    // Two notes share a title on purpose: the engine names files by id, so this is not an error.
+    let second = server.request(json!({"id": 2, "cmd": "create", "title": "Kicker"}));
+    assert_eq!(second["ok"], json!(true), "{second}");
+    assert_ne!(
+        first["result"]["path"], second["result"]["path"],
+        "a duplicate title must still be a distinct note"
+    );
+    assert_eq!(
+        fs::read_dir(workspace.path()).unwrap().count(),
+        2,
+        "both notes are real files"
+    );
+
+    let listed = server.request(json!({"id": 3, "cmd": "list"}));
+    let titles = listed["result"]["notes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|note| note["title"].as_str().unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(titles, vec!["Kicker", "Kicker"]);
+
+    let (status, _, _) = server.close();
+    assert!(status.success());
+}
+
+#[test]
+fn create_rejects_a_request_it_cannot_honour_without_writing_a_file() {
+    let workspace = tempdir().unwrap();
+    let empty = fs::read_dir(workspace.path()).unwrap().count();
+    let mut server = Server::open(workspace.path());
+
+    let blank = server.request(json!({"id": 1, "cmd": "create", "title": "   "}));
+    assert_eq!(blank["ok"], json!(false), "{blank}");
+    assert!(
+        blank["error"].as_str().unwrap().contains("title"),
+        "{blank}"
+    );
+
+    let missing = server.request(json!({"id": 2, "cmd": "create"}));
+    assert_eq!(missing["ok"], json!(false), "{missing}");
+    assert!(
+        missing["error"].as_str().unwrap().contains("title"),
+        "{missing}"
+    );
+
+    let bad_tags = server.request(json!({
+        "id": 3, "cmd": "create", "title": "Kicker", "tags": "backend"
+    }));
+    assert_eq!(bad_tags["ok"], json!(false), "{bad_tags}");
+    assert!(
+        bad_tags["error"].as_str().unwrap().contains("tags"),
+        "{bad_tags}"
+    );
+
+    // None of the refused requests left anything behind, and the session still answers.
+    assert_eq!(fs::read_dir(workspace.path()).unwrap().count(), empty);
+    let listed = server.request(json!({"id": 4, "cmd": "list"}));
+    assert_eq!(listed["result"]["notes"], json!([]));
+
+    let (status, _, _) = server.close();
+    assert!(status.success());
 }
