@@ -23,6 +23,9 @@ struct NoteDetailView: View {
     var body: some View {
         VStack(spacing: 0) {
             paneSwitch
+            if let notice = model.renameNotice {
+                QuietNotice(text: notice) { model.dismissRenameNotice() }
+            }
             Divider()
             if model.notePaneMode == .graph {
                 GraphPane(model: model, note: note, open: open)
@@ -40,6 +43,27 @@ struct NoteDetailView: View {
                     Button("Edit body") { model.startEdit() }
                         .disabled(shown == nil || model.busy)
                 }
+            }
+            ToolbarItem(placement: .primaryAction) {
+                // Rename and delete are the note's own lifecycle, so they are on the note: the
+                // list offers the same two a swipe away, for a note that is not open.
+                Menu {
+                    Button {
+                        model.beginRename(note)
+                    } label: {
+                        Label("Rename\u{2026}", systemImage: "pencil")
+                    }
+                    Button(role: .destructive) {
+                        // Nothing asks first: the engine moves the note to the vault's trash, so a
+                        // mistake is recoverable by hand.
+                        Task { await model.delete(note) }
+                    } label: {
+                        Label("Delete", systemImage: "trash")
+                    }
+                } label: {
+                    Label("Note actions", systemImage: "ellipsis.circle")
+                }
+                .disabled(model.editing)
             }
         }
         .task(id: note.path) { await model.select(note) }

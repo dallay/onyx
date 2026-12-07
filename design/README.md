@@ -439,6 +439,9 @@ is the measurement and the paint, and both hosts draw exactly the chips the one 
 
 | File | What it shows |
 | --- | --- |
+| `ios-launcher.png` | the launcher on a fresh install: the mark, the name, the one panel that opens the vault the app ships, and the sentence where a folder picker would be |
+| `ios-launcher-recent-vault.png` | the launcher after that vault was opened: the same panel, and the recent vault below it with its label and its path |
+| `ios-vault-notes.png` | the note list: the vault's own name as the title, the search field over the engine's `search`, the create action, the vault bar with the path and the note count, and the vault's three notes |
 | `ios-note-pane.png` | the note screen's document view with the Note/Graph switch above it: its title, body, links and backlinks, untouched by the graph |
 | `ios-graph-light.png` | the graph of *Bienvenido*: two `LINKS` edges with arrowheads at the target end, a chip masking its own line, the legend, the `−`/`+`/Reset view controls |
 | `ios-graph-dark.png` | the same picture in dark mode: every colour is a semantic one, resolved per appearance |
@@ -451,6 +454,53 @@ menu item, no button, no flag in the model, and it takes the same path a person 
 note, then switch the pane). The whole route is inside `#if DEBUG`, so a release build compiles none
 of it and a launch argument cannot open a screen there. Drag, pinch, tap on a node and the keyboard
 were therefore **not** verified by hand.
+
+### The launcher, and creating, renaming and deleting a note
+
+With no vault open the app shows the launcher the desktop shows, in one column because a phone has
+one: the mark and the name, the panel that opens a vault, and the recent vaults under it. Tapping a
+recent row opens it; a row whose folder is gone says **Missing** and can be swiped away; opening a
+vault that fails puts the engine's own text in the banner rather than leaving an empty note screen.
+
+It offers one way in, because that is the one this platform has: a vault lives in the app's
+Documents folder. Picking a folder from Files or iCloud Drive needs a security-scoped bookmark and a
+place for the engine to keep it, so it is a feature of its own — the panel says so where a person
+would look for a picker, which is the rule `HostServices.folderPickingLimitation` already states for
+Android.
+
+**Where the rules live.** The launcher's recents used to be `sharedUI`'s, a JVM-only Compose module
+iOS cannot link. The Compose-free part is now `sharedLogic/src/RecentVaults.kt`: the ordering, the
+deduplication by normalised path, the 8-entry cap, the display-name override and its fallback to
+the folder name, the availability states and the `recent-vaults.properties` codec. **All three hosts
+call it**: the iOS launcher directly, and the desktop and Android through the one thing they have
+that a string path does not — `sharedUI`'s `RecentVault(path: Path, displayName)`, a facade whose
+labels are the shared rules and whose store is the shared codec. There is one implementation of each
+rule; the desktop keeps only the `Path` its rows open and reveal. The iOS app keeps its list in
+`Documents/recent-vaults.properties`, in the format the desktop and Android already write, so it can
+be read — or cleared — by hand.
+
+**The note's own lifecycle** is on the note and on its row: create from the list's `+` (a title, a
+type pre-filled with the vault's commonest kind, optional tags; the created note opens), rename from
+a row's swipe or the note's menu (seeded with the current title, and the count of rewritten links is
+left as a quiet line), and delete from either place — to `<vault>/.trash`, with nothing asking
+first, because the engine moves the file instead of destroying it. A delete closes the note if it
+was open; a rename moves the pushed screen and the row to the new path. The search field is the
+platform's natural one (`.searchable`) over the engine's own `search`, with a 140 ms pause so a word
+is one request.
+
+| File | What it shows |
+| --- | --- |
+| `ios-launcher.png` | a first launch: the mark, the name, the panel that opens the vault the app ships, and "No vault has been opened yet" |
+| `ios-launcher-recent-vault.png` | the same launcher after the vault was opened, with the remembered row |
+| `ios-launcher-missing-vault.png` | a list whose newest entry points at a folder that is gone: the row says **Missing**, and the vault that is still there is drawn without a mark |
+| `ios-vault-notes.png` | the note list with its search field, its create action and the vault bar |
+
+The launcher pictures are also reached through `GraphScreenshotRoute`, by `--vault-screen`, which
+opens the first recent vault the way a tap does and stops there. The create, rename and delete
+flows themselves were **not** touched by hand: this environment has no way to inject touches, so
+their gestures (swipe, sheet, keyboard in a field) and the pictures they would produce are unverified
+here — what is verified is everything under them: the engine calls, the shared rules, and the states
+the screen draws from.
 
 ## The vault bar
 

@@ -13,6 +13,15 @@ import com.dallay.onyx.engine.ShowResult
 import com.dallay.onyx.engine.notesInPaneOrder
 import com.dallay.onyx.graphmodel.LocalNoteGraph
 import com.dallay.onyx.graphmodel.localNoteGraph
+import com.dallay.onyx.recents.MAX_RECENT_VAULTS
+import com.dallay.onyx.recents.RecentVault as SharedRecentVault
+import com.dallay.onyx.recents.RecentVaultAvailability as SharedRecentVaultAvailability
+import com.dallay.onyx.recents.decodeRecentVaults
+import com.dallay.onyx.recents.encodeRecentVaults
+import com.dallay.onyx.recents.recentVaultAvailability
+import com.dallay.onyx.recents.recentVaultsAfterOpening
+import com.dallay.onyx.recents.recentVaultsAfterRemoving
+import com.dallay.onyx.recents.recentVaultsAfterRenaming
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -27,10 +36,6 @@ import java.nio.file.Files
 import java.nio.file.InvalidPathException
 import java.nio.file.Path
 import java.nio.file.Paths
-import java.util.Properties
-
-/** How many recent vaults the start screen keeps, newest first. */
-const val MAX_RECENT_VAULTS: Int = 8
 
 /**
  * How many properties a note can hold and still open its Properties section expanded.
@@ -53,39 +58,50 @@ const val QUICK_SWITCHER_DEBOUNCE_MS: Long = 140L
 /**
  * One entry of the start screen's recent list: a folder the app opened before.
  *
+ * It is this window's view of `sharedLogic`'s `RecentVault`, not a second copy of it. The label, its
+ * fallback to the folder's own name, whether the name is the user's, the ordering, the deduplication
+ * and the cap are all the shared rules (`com.dallay.onyx.recents`), which the desktop, Android and
+ * the iOS launcher apply, so the same list cannot be read three ways. This type adds the one thing a
+ * JVM host has and the others do not: the folder as a [Path], which is what the window opens, reveals
+ * and compares.
+ *
  * [path] is the vault itself and is never rewritten; [displayName] is the optional label the user
- * gave it and is the only part a rename touches. Without one, [name] is the folder's own name, so a
- * vault is recognisable by the folder the user picked rather than by its full path.
+ * gave it and is the only part a rename touches.
  */
 data class RecentVault(val path: Path, val displayName: String? = null) {
+    /** The same entry as the shared model names it, which is where every rule about it lives. */
+    internal fun shared(): SharedRecentVault = SharedRecentVault(path.toString(), displayName)
+
     /** The last segment of [path]: what the vault is called on disk. */
-    val folderName: String
-        get() = path.fileName?.toString()?.takeIf { it.isNotBlank() } ?: path.toString()
+    val folderName: String get() = shared().folderName
 
     /** The label a row shows: the display name if the user set one, else [folderName]. */
-    val name: String
-        get() = displayName?.trim()?.takeIf { it.isNotEmpty() } ?: folderName
+    val name: String get() = shared().name
 
     /** Whether [name] is a name the user chose rather than the folder's own. */
-    val hasCustomName: Boolean get() = displayName?.isNotBlank() == true
+    val hasCustomName: Boolean get() = shared().hasCustomName
 }
+
+/**
+ * The same row as this window keeps it: the folder back as the [Path] the window opens.
+ *
+ * The text came from a `Path.toString()`, so reading it back is lossless, and the normalisation is
+ * the one every other path in this file takes before it is compared.
+ */
+private fun SharedRecentVault.toDesktopVault(): RecentVault = RecentVault(
+    path = Paths.get(path).toAbsolutePath().normalize(),
+    displayName = displayName,
+)
 
 /**
  * What the sidebar can say about a remembered vault without touching it.
  *
- * [Available] is the only state a vault can be opened from; the other two are drawn differently so
- * a folder that moved or lost its permissions does not look like one that would open.
+ * The states are `sharedLogic`'s, and only its: `Available` is the only one a vault can be opened
+ * from, and the rule that turns what a host observed about a folder into one of the three
+ * (`recentVaultAvailability`) is shared too, so a folder that moved or lost its permissions does not
+ * look like one that would open on any host. The alias keeps the name the screen and its tests read.
  */
-enum class RecentVaultAvailability {
-    /** The folder is there and can be listed. */
-    Available,
-
-    /** The folder is gone, or is no longer a folder. */
-    Missing,
-
-    /** The folder is there but this user may not read it. */
-    Unreadable,
-}
+typealias RecentVaultAvailability = SharedRecentVaultAvailability
 
 /** Remembers the recent vaults between launches. */
 interface RecentVaultsStore {
@@ -135,8 +151,10 @@ class InMemoryRecentVaultsStore(initial: List<Path> = emptyList()) : RecentVault
  * Stores the recent vaults as a `java.util.Properties` file, one `vault.N` path per entry with an
  * optional `name.N` display name beside it, most recent first.
  *
- * The file is plain text under the host's application-data directory (`defaultRecentVaultsFile`
- * on desktop, `filesDir` on Android), so the list survives a restart without adding a persistence
+ * The format and its reader/writer are `sharedLogic`'s (`encodeRecentVaults` / `decodeRecentVaults`),
+ * so this class is only the file: which file, and the `Path` each entry needs when it comes back. The
+ * file is plain text under the host's application-data directory (`defaultRecentVaultsFile` on
+ * desktop, `filesDir` on Android), so the list survives a restart without adding a persistence
  * dependency and anyone can inspect or clear it by hand. An unreadable, malformed or absent file is
  * an empty list: a start screen with no history beats a window that will not open. A file written
  * before display names existed still loads, with the folder names.
@@ -148,32 +166,17 @@ class PropertiesRecentVaultsStore(private val file: Path) : RecentVaultsStore {
         if (!Files.isRegularFile(file)) {
             emptyList()
         } else {
-            val properties = Properties()
-            Files.newInputStream(file).use(properties::load)
-            // Keys are read in order rather than counted, so a gap a user left while editing the
-            // file skips one entry instead of hiding the rest.
-            val vaults = mutableListOf<RecentVault>()
-            var index = 1
-            while (true) {
-                val value = properties.getProperty("$VAULT_KEY_PREFIX$index")?.trim()
-                if (value == null) break
-                if (value.isNotEmpty()) {
-                    try {
-                        vaults.add(
-                            RecentVault(
-                                path = Paths.get(value).toAbsolutePath().normalize(),
-                                displayName = properties.getProperty("$NAME_KEY_PREFIX$index")
-                                    ?.trim()
-                                    ?.takeIf { it.isNotEmpty() },
-                            ),
-                        )
-                    } catch (_: InvalidPathException) {
-                        // A hand-edited line that is no longer a path is skipped, not fatal.
-                    }
+            // A properties file is Latin-1, and everything the shared codec writes outside printable
+            // ASCII it writes as an escape, so the bytes are the same text either way.
+            val text = String(Files.readAllBytes(file), Charsets.UTF_8)
+            decodeRecentVaults(text).mapNotNull { entry ->
+                try {
+                    entry.toDesktopVault()
+                } catch (_: InvalidPathException) {
+                    // A hand-edited line that is no longer a path is skipped, not fatal.
+                    null
                 }
-                index += 1
             }
-            vaults
         }
     } catch (_: IOException) {
         emptyList()
@@ -187,24 +190,11 @@ class PropertiesRecentVaultsStore(private val file: Path) : RecentVaultsStore {
     }
 
     override fun saveEntries(vaults: List<RecentVault>) {
-        val properties = Properties()
-        vaults.forEachIndexed { index, vault ->
-            properties.setProperty("$VAULT_KEY_PREFIX${index + 1}", vault.path.toString())
-            // Only a name the user chose is written, so the folder rename on disk keeps showing
-            // through until the user overrides it.
-            vault.displayName?.takeIf { it.isNotBlank() }?.let { name ->
-                properties.setProperty("$NAME_KEY_PREFIX${index + 1}", name.trim())
-            }
-        }
+        // Only a name the user chose is written, so a folder renamed on disk keeps showing through
+        // until the user overrides it; that rule is the codec's.
+        val text = encodeRecentVaults(vaults.map { it.shared() })
         file.parent?.let { Files.createDirectories(it) }
-        Files.newOutputStream(file).use { output ->
-            properties.store(output, "Onyx recent vaults, most recent first.")
-        }
-    }
-
-    private companion object {
-        const val VAULT_KEY_PREFIX = "vault."
-        const val NAME_KEY_PREFIX = "name."
+        Files.write(file, text.toByteArray(Charsets.UTF_8))
     }
 }
 
@@ -248,6 +238,12 @@ enum class NotePaneMode {
  * path that really opened is recorded; a path that has disappeared stays listed, reports itself in
  * [error] when clicked and is marked in [recentAvailability], and [removeRecent] is how it goes
  * away. [renameRecent] changes the label the sidebar shows and nothing on disk.
+ *
+ * Those rules — the order, the deduplication by normalised path, the cap, the label and its
+ * fallback, the availability states and the file format — are `sharedLogic`'s
+ * (`com.dallay.onyx.recents`), because the iOS launcher cannot link this module and a second
+ * transcription of them in Swift would drift. What stays here is the window's: when a vault is
+ * recorded, which file the list is written to, and the `Path` each row opens.
  *
  * **Threading.** Every engine call runs on [Dispatchers.IO] inside a coroutine of [scope], which is
  * the UI scope, so the window never blocks on a query. Calls are serialized on the client and the
@@ -625,9 +621,10 @@ class OnyxDesktopState(
     /** Drops [vault] from [recentVaults]; a path that no longer exists is removed the same way. */
     fun removeRecent(vault: Path) {
         val target = vault.toAbsolutePath().normalize()
-        val remaining = recentVaults.filterNot { it.path == target }
+        // Which row goes is the shared rule, so two spellings of one folder cannot both stay.
+        val remaining = recentVaultsAfterRemoving(recentVaults.map { it.shared() }, target.toString())
         if (remaining.size == recentVaults.size) return
-        setRecents(remaining)
+        setRecents(remaining.map { it.toDesktopVault() })
     }
 
     /**
@@ -639,10 +636,13 @@ class OnyxDesktopState(
      */
     fun renameRecent(vault: Path, displayName: String) {
         val target = vault.toAbsolutePath().normalize()
-        val index = recentVaults.indexOfFirst { it.path == target }
-        if (index < 0) return
-        val renamed = recentVaults.toMutableList()
-        renamed[index] = recentVaults[index].copy(displayName = displayName.trim().ifEmpty { null })
+        // Trimming the name, clearing the override for a blank one and keeping the order are the
+        // shared rules; this window only decides which file the list is written to.
+        val renamed = recentVaultsAfterRenaming(
+            entries = recentVaults.map { it.shared() },
+            path = target.toString(),
+            displayName = displayName,
+        ).map { it.toDesktopVault() }
         if (renamed == recentVaults) return
         setRecents(renamed)
     }
@@ -729,11 +729,14 @@ class OnyxDesktopState(
                 cancelRename()
                 renameNotice = null
                 // The start screen offers what actually opened, so only a live vault is recorded.
-                // A vault that is already on the list keeps the name the user gave it.
-                val known = recentVaults.firstOrNull { it.path == vault } ?: RecentVault(vault)
+                // The ordering, the deduplication by normalised path and the cap are the shared
+                // rules, and a vault that is already on the list keeps the name the user gave it.
                 setRecents(
-                    (listOf(known) + recentVaults.filterNot { it.path == vault })
-                        .take(MAX_RECENT_VAULTS),
+                    recentVaultsAfterOpening(
+                        entries = recentVaults.map { it.shared() },
+                        opened = RecentVault(vault).shared(),
+                        cap = MAX_RECENT_VAULTS,
+                    ).map { it.toDesktopVault() },
                 )
             } catch (failure: CancellationException) {
                 throw failure
@@ -808,19 +811,24 @@ class OnyxDesktopState(
      * Probes [vault] for the sidebar: present, a folder, and listable by this user.
      *
      * Opening the folder is the honest test: the read bit alone does not tell whether an ACL will
-     * refuse the listing the engine is about to do.
+     * refuse the listing the engine is about to do. What those observations *mean* — a folder that
+     * is gone or is a file is `Missing`, one that cannot be listed is `Unreadable` — is the shared
+     * rule, so a host cannot answer differently from another about the same folder.
      */
     private fun availabilityOf(vault: Path): RecentVaultAvailability {
-        if (!Files.exists(vault) || !Files.isDirectory(vault)) return RecentVaultAvailability.Missing
-        if (!Files.isReadable(vault)) return RecentVaultAvailability.Unreadable
-        return try {
+        val listable = Files.isReadable(vault) && try {
             Files.newDirectoryStream(vault).use { }
-            RecentVaultAvailability.Available
+            true
         } catch (_: IOException) {
-            RecentVaultAvailability.Unreadable
+            false
         } catch (_: SecurityException) {
-            RecentVaultAvailability.Unreadable
+            false
         }
+        return recentVaultAvailability(
+            exists = Files.exists(vault),
+            isDirectory = Files.isDirectory(vault),
+            isListable = listable,
+        )
     }
 
     /**

@@ -1,32 +1,36 @@
 import SwiftUI
 
-/// The window the app opens: the vault bar, the notes of the vault, and the note that is selected.
+/// The window the app opens: the launcher while no vault is open, and otherwise the vault bar, the
+/// notes of the vault and the note that is selected.
 ///
 /// The whole view layer is SwiftUI. Kotlin owns the queries (`OnyxClient`), the document model
-/// (`parseMarkdown`) and the body trimming (`noteBody`); this file only presents what they answer.
+/// (`parseMarkdown`), the body trimming (`noteBody`) and the launcher's recent-vaults rules
+/// (`androidx`-free `sharedLogic`); this file only presents what they answer.
+///
+/// **One source of truth.** The pushed screen follows `OnyxModel.selected` instead of being decided
+/// here: a created note opens because the model selects it, a deleted one closes because the model
+/// clears the selection, and a renamed one stays open because the model selects the note at the path
+/// it moved to. Back pops the stack, so the model's selection is cleared to match.
 struct RootView: View {
     @ObservedObject var model: OnyxModel
 
-    /// The navigation stack, so a wikilink, a link row or a backlink can push a note of its own.
+    /// The pushed notes, outermost first. One note at a time: pushing another replaces the stack, so
+    /// the path is always what the model's selection says it is.
     @State private var path: [NoteSummary] = []
+
+    /// The search field's text, which is the engine query it produces.
+    @State private var query = ""
 
     var body: some View {
         NavigationStack(path: $path) {
-            VStack(spacing: 0) {
-                VaultBar(model: model)
-                if model.busy {
-                    ProgressView()
-                        .progressViewStyle(.linear)
-                        .padding(.horizontal, 16)
-                        .padding(.bottom, 4)
+            Group {
+                if model.isOpen {
+                    notesScreen
+                } else {
+                    LauncherView(model: model)
+                        .navigationTitle("")
                 }
-                if let message = model.error {
-                    ErrorBanner(text: message)
-                }
-                Divider()
-                notes
             }
-            .navigationTitle("Onyx")
             .navigationBarTitleDisplayMode(.inline)
             .navigationDestination(for: NoteSummary.self) { note in
                 NoteDetailView(model: model, note: note) { target in
@@ -38,10 +42,21 @@ struct RootView: View {
             NoteEditorView(model: model)
         }
         .task {
-            await model.openIfNeeded()
-            // A plain launch opens the notes list; see `GraphScreenshotRoute` for the one argument
-            // that opens a note's graph instead, so the drawing can be captured without touches.
+            model.prepareLauncher()
+            // A plain launch opens the launcher. `GraphScreenshotRoute` is the one developer entry
+            // point that opens a vault (and a note) from a launch argument, so the pictures in
+            // `design/` can be taken without a way to inject touches.
             await GraphScreenshotRoute.show(in: model, path: $path)
+        }
+        .onChange(of: model.selected) { _, selection in
+            syncPath(with: selection)
+        }
+        .onChange(of: path) { _, stack in
+            // Back leaves the note: the pane shows the selection, so it goes with the stack.
+            if stack.isEmpty, model.selected != nil { model.clearSelection() }
+        }
+        .onChange(of: model.isOpen) { _, open in
+            if !open { path = [] }
         }
     }
 
@@ -54,14 +69,134 @@ struct RootView: View {
             })
     }
 
+    /// The create and rename forms, as the one sheet the notes screen presents.
+    ///
+    /// They are one sheet rather than two because a phone can only show one at a time, and the model
+    /// already refuses to open one while the other is up. The sheet's identity is the note being
+    /// renamed, so a rename of another note is a new presentation instead of a stale title.
+    private enum NoteForm: Identifiable {
+        case create
+        case rename(NoteSummary)
+
+        var id: String {
+            switch self {
+            case .create: return "create"
+            case .rename(let note): return "rename:\(note.path)"
+            }
+        }
+    }
+
+    private var form: Binding<NoteForm?> {
+        Binding(
+            get: {
+                if model.creating { return .create }
+                if let target = model.renameTarget { return .rename(target) }
+                return nil
+            },
+            set: { presented in
+                guard presented == nil else { return }
+                if model.creating { model.cancelCreate() }
+                if model.renameTarget != nil { model.cancelRename() }
+            })
+    }
+
+    /// Makes the pushed stack agree with the note the model has selected.
+    private func syncPath(with selection: NoteSummary?) {
+        guard model.isOpen else {
+            if !path.isEmpty { path = [] }
+            return
+        }
+        guard let selection else {
+            if !path.isEmpty { path = [] }
+            return
+        }
+        if path.last?.path != selection.path { path = [selection] }
+    }
+
+    // MARK: - The vault
+
+    private var notesScreen: some View {
+        VStack(spacing: 0) {
+            VaultBar(model: model)
+            if model.busy {
+                ProgressView()
+                    .progressViewStyle(.linear)
+                    .padding(.horizontal, 16)
+                    .padding(.bottom, 4)
+            }
+            if let message = model.error {
+                ErrorBanner(text: message)
+            }
+            if let notice = model.renameNotice {
+                QuietNotice(text: notice) { model.dismissRenameNotice() }
+            }
+            Divider()
+            notes
+        }
+        .navigationTitle(model.vaultName)
+        .searchable(
+            text: $query,
+            placement: .navigationBarDrawer(displayMode: .always),
+            prompt: "Search notes")
+        .task(id: query) { await search(query) }
+        .toolbar {
+            ToolbarItem(placement: .topBarLeading) {
+                Menu {
+                    Button {
+                        Task { await model.reopenVault() }
+                    } label: {
+                        Label("Reopen vault", systemImage: "arrow.clockwise")
+                    }
+                    Button {
+                        Task { await model.closeVault() }
+                    } label: {
+                        Label("Close vault", systemImage: "xmark.circle")
+                    }
+                } label: {
+                    Label("Vault actions", systemImage: "ellipsis.circle")
+                }
+                .disabled(model.editing)
+            }
+            ToolbarItem(placement: .primaryAction) {
+                Button {
+                    model.beginCreate()
+                } label: {
+                    Label("New note", systemImage: "square.and.pencil")
+                }
+                .disabled(model.editing)
+            }
+        }
+        .sheet(item: form) { presented in
+            switch presented {
+            case .create:
+                NewNoteView(model: model)
+            case .rename(let note):
+                RenameNoteView(model: model, note: note)
+            }
+        }
+    }
+
+    /// The search asks the engine once the typing pauses, so a word is one request rather than one
+    /// per character; a keystroke cancels the query it supersedes by cancelling this task.
+    private func search(_ text: String) async {
+        if !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            try? await Task.sleep(nanoseconds: 140_000_000)
+            if Task.isCancelled { return }
+        }
+        await model.search(text)
+    }
+
     @ViewBuilder
     private var notes: some View {
-        if !model.isOpen {
-            PlaceholderText("Open a vault to list its notes.")
-        } else if model.notes.isEmpty {
+        let rows = model.searchResults ?? model.notes
+        if model.searchResults == nil && model.notes.isEmpty {
             PlaceholderText("This vault has no notes.")
+        } else if let message = model.searchError {
+            PlaceholderText("The search failed: \(message)")
+        } else if rows.isEmpty {
+            PlaceholderText("No note matches that search.")
         } else {
-            List(model.notes) { note in
+            List(rows) { note in
                 NavigationLink(value: note) {
                     NoteRow(note: note, selected: model.selected?.path == note.path)
                 }
@@ -69,47 +204,57 @@ struct RootView: View {
                     model.selected?.path == note.path
                         ? Color.accentColor.opacity(0.12)
                         : Color(.systemBackground))
+                // Delete and rename are a swipe away, and nothing asks before a delete: a note goes
+                // to the vault's trash, where it can be taken back, rather than being destroyed.
+                .swipeActions(edge: .trailing, allowsFullSwipe: false) {
+                    Button(role: .destructive) {
+                        Task { await model.delete(note) }
+                    } label: {
+                        Label("Delete", systemImage: "trash")
+                    }
+                    Button {
+                        model.beginRename(note)
+                    } label: {
+                        Label("Rename", systemImage: "pencil")
+                    }
+                }
+                .contextMenu {
+                    Button {
+                        model.beginRename(note)
+                    } label: {
+                        Label("Rename…", systemImage: "pencil")
+                    }
+                    Button(role: .destructive) {
+                        Task { await model.delete(note) }
+                    } label: {
+                        Label("Delete", systemImage: "trash")
+                    }
+                }
             }
             .listStyle(.plain)
         }
     }
 }
 
-/// The vault the app has open: its path and the one action that re-opens it.
+/// The vault the app has open: its path and how many notes it holds.
 private struct VaultBar: View {
     @ObservedObject var model: OnyxModel
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            HStack(alignment: .center) {
-                Text("Vault")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                Spacer(minLength: 8)
-                Button {
-                    Task { await model.openVault() }
-                } label: {
-                    Label("Reopen", systemImage: "arrow.clockwise")
-                }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
-                .disabled(model.busy || model.editing)
-            }
-            Text(model.vaultPath.isEmpty ? "No vault is open." : model.vaultPath)
+        VStack(alignment: .leading, spacing: 4) {
+            Text(model.vaultPath)
                 .font(.system(.caption, design: .monospaced))
-                .foregroundStyle(model.vaultPath.isEmpty ? .secondary : .primary)
-                .lineLimit(2)
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
                 .truncationMode(.middle)
                 .textSelection(.enabled)
-            if model.isOpen {
-                Text("\(model.notes.count) notes")
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
-            }
+            Text("\(model.notes.count) notes")
+                .font(.caption2)
+                .foregroundStyle(.secondary)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(.horizontal, 16)
-        .padding(.vertical, 10)
+        .padding(.vertical, 8)
         .background(Color(.secondarySystemBackground))
     }
 }
@@ -153,6 +298,36 @@ struct ErrorBanner: View {
             .padding(.vertical, 10)
             .background(Color.red.opacity(0.12))
             .foregroundStyle(Color.red)
+    }
+}
+
+/// One quiet line about what just happened — a rename's rewritten-links count — with its dismiss.
+///
+/// It is a strip rather than a dialog on purpose: the rename already happened and the vault already
+/// agrees with it, so the count is information, not a decision to make.
+struct QuietNotice: View {
+    let text: String
+    let dismiss: () -> Void
+
+    var body: some View {
+        HStack(alignment: .firstTextBaseline, spacing: 8) {
+            Text(text)
+                .font(.footnote)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            Spacer(minLength: 0)
+            Button(action: dismiss) {
+                Image(systemName: "xmark")
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(.secondary)
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Dismiss")
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.horizontal, 16)
+        .padding(.vertical, 8)
+        .background(Color(.secondarySystemBackground))
     }
 }
 

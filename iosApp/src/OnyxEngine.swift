@@ -155,6 +155,29 @@ struct BacklinkSummary: Identifiable, Hashable, Sendable {
     var id: String { "\(source.path)|\(predicate)" }
 }
 
+/// A rename's answer: the note as it now reads, where it came from, and what followed it.
+///
+/// The engine edits references as text, so a rename moves the file, retitles the note and rewrites
+/// every note that linked here. `previousPath` is the path the note **had**, which is the only way to
+/// find the pushed screen still holding it now that the file has moved; `rewritten` is how many other
+/// notes followed the new name, and `brokenLinks` how many links the rename could not make resolve
+/// again.
+struct NoteRename: Sendable {
+    let document: NoteDocument
+    let previousPath: String
+    let rewritten: Int
+    let brokenLinks: Int
+}
+
+/// Where a deleted note's bytes now sit.
+///
+/// The engine never deletes a file: it moves it into the vault's `.trash`, so `trashed` is where the
+/// note landed, relative to the vault, and the delete is recoverable from the Files app.
+struct NoteDeletion: Sendable {
+    let path: String
+    let trashed: String
+}
+
 // MARK: - The engine
 
 /// The engine behind the screen: one client, and the serial queue every query runs on.
@@ -194,6 +217,26 @@ final class VaultEngine: @unchecked Sendable {
     /// Replaces the body of `target` and answers the note as it now reads, or the engine's message.
     func saveBody(_ target: String, body: String) async -> EngineAnswer<NoteDocument> {
         await perform { $0.saveBody(target, body: body) }
+    }
+
+    /// Creates a note in the open vault and answers it as it now reads, or the engine's message.
+    func create(title: String, type: String?, tags: [String]) async -> EngineAnswer<NoteDocument> {
+        await perform { $0.create(title: title, type: type, tags: tags) }
+    }
+
+    /// Retitles `target` and answers the moved note with what followed it, or the engine's message.
+    func rename(_ target: String, title: String) async -> EngineAnswer<NoteRename> {
+        await perform { $0.rename(target, title: title) }
+    }
+
+    /// Moves `target` to the vault's trash and answers where it landed, or the engine's message.
+    func delete(_ target: String) async -> EngineAnswer<NoteDeletion> {
+        await perform { $0.delete(target) }
+    }
+
+    /// The notes whose title, path or text matches `query`, or the engine's message.
+    func search(_ query: String) async -> EngineAnswer<[NoteSummary]> {
+        await perform { $0.search(query) }
     }
 
     /// The blocks of one note body, parsed on the engine's own queue.
@@ -270,6 +313,45 @@ private final class EngineCore: @unchecked Sendable {
 
     func saveBody(_ target: String, body: String) -> EngineAnswer<NoteDocument> {
         answer { client in NoteDocument(try client.setBody(note: target, body: body)) }
+    }
+
+    /// Creates a note and answers the file the engine wrote, not a guess at it.
+    ///
+    /// The title is validated by the screen before this is called, so the engine's own refusal here
+    /// is the one thing the form cannot check: a title nothing can be named after, or a vault that
+    /// refuses the write. Both arrive as the engine's message.
+    func create(title: String, type: String?, tags: [String]) -> EngineAnswer<NoteDocument> {
+        answer { client in
+            NoteDocument(try client.create(title: title, type: type, tags: tags, body: nil))
+        }
+    }
+
+    /// Retitles a note and answers the moved note with the paths and counts only a rename publishes.
+    func rename(_ target: String, title: String) -> EngineAnswer<NoteRename> {
+        answer { client in
+            let renamed = try client.rename(note: target, title: title)
+            return NoteRename(
+                document: NoteDocument(renamed),
+                previousPath: renamed.previousPath ?? target,
+                rewritten: Int(renamed.rewritten),
+                brokenLinks: Int(renamed.brokenLinks))
+        }
+    }
+
+    /// Moves a note into the vault's trash, keeping its bytes.
+    func delete(_ target: String) -> EngineAnswer<NoteDeletion> {
+        answer { client in
+            let deleted = try client.delete(note: target)
+            return NoteDeletion(path: deleted.path, trashed: deleted.trashed)
+        }
+    }
+
+    /// A literal, case-insensitive search over titles, paths and text, in the one pane order.
+    func search(_ query: String) -> EngineAnswer<[NoteSummary]> {
+        answer { client in
+            NoteOrderKt.notesInPaneOrder(notes: try client.search(query: query, type: nil).notes)
+                .map { NoteSummary($0) }
+        }
     }
 
     /// The relationships of one note, focused on it and in both directions.
