@@ -17,6 +17,63 @@ struct NoteDetailView: View {
     }
 
     var body: some View {
+        VStack(spacing: 0) {
+            paneSwitch
+            Divider()
+            if model.notePaneMode == .graph {
+                GraphPane(model: model, note: note, open: open)
+            } else {
+                document
+            }
+        }
+        .navigationTitle(note.title)
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            ToolbarItem(placement: .primaryAction) {
+                // The editor writes the note body, which the graph does not show, so it belongs to
+                // the document: the graph keeps the pane's header and nothing else of the document.
+                if model.notePaneMode == .document {
+                    Button("Edit body") { model.startEdit() }
+                        .disabled(shown == nil || model.busy)
+                }
+            }
+        }
+        .task(id: note.path) { await model.select(note) }
+    }
+
+    /// The pane's own view switch: the note, or the notes around it.
+    ///
+    /// The desktop puts this in the note pane's header, and the iOS screen puts it in the same place
+    /// — above the content, below the navigation bar. It is disabled while the editor holds the pane:
+    /// a switch to the graph there would hide Save and Cancel along with the text they act on.
+    private var paneSwitch: some View {
+        Picker("View", selection: paneMode) {
+            Text("Note").tag(NotePaneMode.document)
+            Text("Graph").tag(NotePaneMode.graph)
+        }
+        .pickerStyle(.segmented)
+        .disabled(model.editing || model.selected?.path != note.path)
+        .accessibilityLabel("Note view")
+        .padding(.horizontal, 16)
+        .padding(.vertical, 8)
+    }
+
+    /// The pane mode, as the switch edits it: switching reads the graph, switching back drops it.
+    private var paneMode: Binding<NotePaneMode> {
+        Binding(
+            get: { model.notePaneMode },
+            set: { mode in
+                switch mode {
+                case .document:
+                    model.showDocument()
+                case .graph:
+                    Task { await model.showGraph() }
+                }
+            })
+    }
+
+    /// The note: its fields, its body drawn from `parseMarkdown`, its link targets and its backlinks.
+    private var document: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 16) {
                 if let shown {
@@ -35,15 +92,6 @@ struct NoteDetailView: View {
             .padding(20)
             .frame(maxWidth: .infinity, alignment: .leading)
         }
-        .navigationTitle(note.title)
-        .navigationBarTitleDisplayMode(.inline)
-        .toolbar {
-            ToolbarItem(placement: .primaryAction) {
-                Button("Edit body") { model.startEdit() }
-                    .disabled(shown == nil || model.busy)
-            }
-        }
-        .task(id: note.path) { await model.select(note) }
     }
 
     // MARK: - The note

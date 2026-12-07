@@ -290,6 +290,62 @@ to the note it came from. No drawing and no hit testing is left in it.
 * A re-centre is a new note in the middle, so the pan and zoom are dropped with it; the same view
   state is shared with the toolbar, so the two cannot disagree about whether the view has moved.
 
+## iOS: the same graph, drawn by SwiftUI
+
+The note screen has the same two views as the pane: **Note** and **Graph**, switched by a segmented
+control in the pane header, above the content. It is the model's state (`OnyxModel.notePaneMode`),
+not a view's, exactly as it is the window's state on the desktop — so opening a note from a node keeps
+the graph on screen, centred on the note that was opened, instead of dropping back to the document.
+The query is the same one: `graph <note> --direction both`.
+
+**What draws it.** `iosApp/module.yaml` links `//graphModel` over Kotlin/Native, and the SwiftUI canvas
+(`iosApp/src/GraphView.swift`) draws what that module computes. Nothing about the picture is decided
+in Swift: `graphMetrics(densityScale:)` (at density 1, because SwiftUI's points are already device
+independent), `graphFrame(size:metrics:)`, `GraphScene.plot` for the culled, projected scene — dot
+positions and radii, edge ends, the three corners of every arrowhead, label boxes and their
+visibility — `hitTest` and `labelHitTest` for a tap, `GraphViewport.pannedBy` / `zoomedAbout` /
+`zoomed` / `isMoved` for the view, and `visiblePredicateChips` + `placePredicateChips` for the
+chips. The node colours, the legend order and the six-colour palette are the app's own, derived from
+the system's semantic colours the way the desktop derives them from `OnyxColors`.
+
+**The frame path.** One `Canvas`, as on the desktop: dots batched into one path per kind, the quiet
+edges and the raised ones into one path each, names drawn as text in the same pass — no view and no
+text element per node. A frame reads the model's flat arrays directly (Kotlin/Native exposes them as
+primitive-typed arrays, not boxed numbers), and everything expensive is hoisted off it: the Kotlin
+`GraphNode`/`GraphEdge_` lists and the node lookup are built once per picture, each name is fitted to
+its 96 × 16 pt box once per picture, and the predicate chips are placed only when the view comes to
+rest — a pan slides the plan it already has, a zoom shows none until it settles.
+
+**What the phone does not have.** A pointer, so nothing is raised until something is hovered: the
+edges of the node under a pointer (on an iPad with one) and its name and chips are drawn raised, and
+with no pointer the picture is the quiet one. A tip for a shortened chip is not offered — a touch has
+nothing to rest on it. The keyboard is the platform's own: `← ↑ → ↓` pan, `=`/`-` zoom, `0` resets
+while the canvas has focus, and every note on the pane is a named VoiceOver action on the canvas
+rather than an element per node, which replaces the desktop's `Tab` cursor.
+
+**The one standing cost.** Two adapters the desktop has in Kotlin have no iOS-capable home, so they
+are written in Swift and must be kept in step: the neighbourhood itself — which notes are drawn, the
+ring they sit on, their label sides, the 10-neighbour cap — transcribed from
+`sharedUI/src@jvm/OnyxNoteGraph.jvm.kt` into `GraphPictureLayout`, and the chip half that needs text
+measurement, transcribed from `graphCanvas/src/GraphChips.kt` into `GraphChips` (the placement
+itself is the model's). Both modules are Compose-only (`platforms: [android, jvm]`); moving those two
+functions into `graphModel`, which is Compose-free and already linked here, would leave one
+implementation for all three hosts.
+
+| File | What it shows |
+| --- | --- |
+| `ios-note-pane.png` | the note screen's document view with the Note/Graph switch above it: its title, body, links and backlinks, untouched by the graph |
+| `ios-graph-light.png` | the graph of *Bienvenido*: two `LINKS` edges with arrowheads at the target end, a chip masking its own line, the legend, the `−`/`+`/Reset view controls |
+| `ios-graph-dark.png` | the same picture in dark mode: every colour is a semantic one, resolved per appearance |
+
+These were captured from the running app on an iPhone 18 Pro simulator. This environment has no way
+to inject touches (no Simulator window to click in, no touch automation installed), so the screens
+were reached through a developer entry point rather than by hand: launching with `--graph-screen`
+opens the first note's graph, and `--note-screen` opens the note. It is `GraphScreenshotRoute` — no
+menu item, no button, no flag in the model — and it takes the same path a person does (select the
+note, then switch the pane). Drag, pinch, tap on a node and the keyboard were therefore **not**
+verified by hand.
+
 ## The vault bar
 
 The bar above the three panes names the open vault; it does not hold a path. A vault path is

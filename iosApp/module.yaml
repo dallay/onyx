@@ -1,6 +1,10 @@
 product: ios/app
 
 dependencies:
-  # The iOS app draws native SwiftUI, so it links the logic module only: pulling in sharedUI would
-  # put the Compose runtime in every iOS build for no UI that uses it.
+  # The iOS app draws native SwiftUI, so it links the logic modules only: pulling in sharedUI or
+  # graphCanvas would put the Compose runtime in every iOS build for no UI that uses it.
   - //sharedLogic
+  # The graph's own maths — the culled scene, the viewport, hit testing and the predicate chip
+  # placement — is Compose-free precisely so this host can draw it: the picture on iOS is a SwiftUI
+  # canvas over exactly the arrays the desktop Compose canvas reads.
+  - //graphModel

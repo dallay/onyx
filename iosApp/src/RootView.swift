@@ -37,7 +37,12 @@ struct RootView: View {
         .sheet(isPresented: editorPresented) {
             NoteEditorView(model: model)
         }
-        .task { await model.openIfNeeded() }
+        .task {
+            await model.openIfNeeded()
+            // A plain launch opens the notes list; see `GraphScreenshotRoute` for the one argument
+            // that opens a note's graph instead, so the drawing can be captured without touches.
+            await GraphScreenshotRoute.show(in: model, path: $path)
+        }
     }
 
     /// The editor sheet follows `model.editing`; a dismissal with no unsaved text is a cancel.

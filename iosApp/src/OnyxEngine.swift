@@ -178,6 +178,11 @@ final class VaultEngine: @unchecked Sendable {
         await perform { $0.backlinks(target) }
     }
 
+    /// The directed relationships of `target`, in both directions, or the engine's message.
+    func graph(_ target: String) async -> EngineAnswer<[GraphEdge]> {
+        await perform { $0.graph(target) }
+    }
+
     /// Replaces the body of `target` and answers the note as it now reads, or the engine's message.
     func saveBody(_ target: String, body: String) async -> EngineAnswer<NoteDocument> {
         await perform { $0.saveBody(target, body: body) }
@@ -243,6 +248,17 @@ private final class EngineCore: @unchecked Sendable {
 
     func saveBody(_ target: String, body: String) -> EngineAnswer<NoteDocument> {
         answer { client in NoteDocument(try client.setBody(note: target, body: body)) }
+    }
+
+    /// The relationships of one note, focused on it and in both directions.
+    ///
+    /// The query is always narrowed to one note: an unfiltered `graph` is the whole vault, which is
+    /// tens of megabytes on a real one and a different picture from this pane's.
+    func graph(_ target: String) -> EngineAnswer<[GraphEdge]> {
+        answer { client in
+            try client.graph(note: target, direction: EdgeDirection.both, predicate: nil, type: nil)
+                .edges
+        }
     }
 
     func close() {

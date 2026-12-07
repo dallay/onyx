@@ -2,6 +2,20 @@ import Combine
 import Foundation
 import SwiftUI
 
+/// Which of the note screen's two views is on screen.
+///
+/// The screen reads one note either way; the mode only decides whether it draws the note's document or
+/// the neighbourhood around it, so links and backlinks are untouched by it. It is the model's state
+/// rather than a view's, because it is the pane's: opening a note from a node keeps the graph on
+/// screen, centred on the note that was opened, exactly as the desktop pane keeps its mode.
+enum NotePaneMode {
+    /// The note itself: title, properties, body and links.
+    case document
+
+    /// The note in the middle of the notes it links to and the notes that link to it.
+    case graph
+}
+
 /// The state of the whole screen: the open vault, its notes, the selected note and its body draft.
 ///
 /// Every mutation happens on the main actor. Every engine call is awaited from here and runs on
@@ -31,6 +45,18 @@ final class OnyxModel: ObservableObject {
     /// Why the backlinks section is empty although a note is selected, if it failed at all.
     @Published private(set) var backlinksError: String?
 
+    /// Which of the pane's two views the note screen is showing.
+    @Published private(set) var notePaneMode: NotePaneMode = .document
+
+    /// The note in the middle of its neighbourhood, or `nil` while it loads or could not be read.
+    @Published private(set) var graph: GraphPicture?
+
+    /// Whether a `graph` query of the current generation is still running.
+    @Published private(set) var graphBusy = false
+
+    /// Why the graph is missing although the pane is showing it, if the query failed.
+    @Published private(set) var graphError: String?
+
     /// The last failure, already worded for a human and rendered as an inline banner.
     @Published private(set) var error: String?
 
@@ -54,6 +80,9 @@ final class OnyxModel: ObservableObject {
 
     /// Increases with every query, so an answer for an older selection is dropped.
     private var generation = 0
+
+    /// Increases with every graph load, so an answer for a view that has moved on is dropped.
+    private var graphGeneration = 0
 
     /// Whether the bundled vault has been installed and opened once already.
     private var opened = false
@@ -85,6 +114,10 @@ final class OnyxModel: ObservableObject {
             error = "Save or cancel the body of \(editedTitle) before reopening the vault."
             return
         }
+        // A new session is a new vault: the pane starts on the document with nothing drawn around a
+        // note that belonged to the vault that has gone.
+        notePaneMode = .document
+        clearGraph()
         let mine = begin()
         defer { end(mine) }
         do {
@@ -156,6 +189,81 @@ final class OnyxModel: ObservableObject {
         case let .value(listed):
             backlinks = listed
         }
+
+        // The graph is the pane's other view of the same note, so it follows the same selection: a
+        // click in the notes list — or on a node of the canvas — re-centres it on the note that is
+        // now open.
+        if notePaneMode == .graph {
+            await loadGraph()
+        }
+    }
+
+    // MARK: - The graph
+
+    /// Switches the note pane to the graph of `selected` and reads its neighbourhood.
+    ///
+    /// Nothing is asked of the engine until a note is open, and the query is always focused on one
+    /// note and in both directions: an unfiltered `graph` is the whole vault, which is a different
+    /// feature with different data.
+    func showGraph() async {
+        if notePaneMode == .graph {
+            // Asking again is a reload of the same view, which is what a failed attempt needs.
+            if graph == nil, graphError != nil { await loadGraph() }
+            return
+        }
+        notePaneMode = .graph
+        await loadGraph()
+    }
+
+    /// Switches the note pane back to the document.
+    ///
+    /// The graph is dropped rather than kept: an answer still in flight belongs to a view that is no
+    /// longer on screen, so the generation moves on and the pane stops waiting for it.
+    func showDocument() {
+        guard notePaneMode == .graph else { return }
+        notePaneMode = .document
+        clearGraph()
+    }
+
+    /// Reads the neighbourhood of `selected` again, for the pane's `Try again`.
+    func reloadGraph() async {
+        await loadGraph()
+    }
+
+    /// Reads the neighbourhood of `selected` and lays it out, replacing the current graph.
+    ///
+    /// A failed `graph` fills `graphError` and leaves the note, its links and the rest of the screen
+    /// exactly as they were: only the pane's graph is missing its data.
+    private func loadGraph() async {
+        guard let target = selected else {
+            clearGraph()
+            return
+        }
+        graphGeneration += 1
+        let mine = graphGeneration
+        graphBusy = true
+        graphError = nil
+        let answer = await engine.graph(target.title)
+        guard mine == graphGeneration else { return }
+        switch answer {
+        case let .failure(message):
+            graphError = message
+        case let .value(edges):
+            // The vault's own listing is what makes a neighbour outside it visibly unknown.
+            graph = GraphPictureLayout.build(focus: target, edges: edges, known: notes)
+        }
+        graphBusy = false
+    }
+
+    /// Forgets the graph and stops waiting for one.
+    ///
+    /// The generation moves on first, so an answer that arrives afterwards cannot repopulate a pane
+    /// that has already moved on.
+    private func clearGraph() {
+        graphGeneration += 1
+        graphBusy = false
+        graph = nil
+        graphError = nil
     }
 
     /// The note `link` points at, when the `[[...]]` destination names a note of this vault.
