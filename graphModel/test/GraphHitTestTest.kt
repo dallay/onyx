@@ -54,6 +54,31 @@ class GraphHitTestTest {
         assertEquals("close", hitTest(nodes, point, FRAME, VIEW, METRICS)?.id)
     }
 
+    @Test
+    fun `a point on a node's label belongs to that node`() {
+        // The neighbour's label is drawn to its right, so the box is where the words are and not
+        // where the dot is: a click on the name opens the note, exactly as a click on the dot does.
+        val at = FRAME.place(NEIGHBOUR.position, VIEW)
+        val box = titleRect(NEIGHBOUR, at, PANE, METRICS)
+        val onLabel = GraphOffset(box.left + 8f, box.top + 4f)
+
+        assertEquals("neighbour", labelHitTest(NODES, onLabel, FRAME, VIEW, PANE, METRICS)?.id)
+    }
+
+    @Test
+    fun `a point between a label's words and its own dot belongs to neither`() {
+        val at = FRAME.place(NEIGHBOUR.position, VIEW)
+        val box = titleRect(NEIGHBOUR, at, PANE, METRICS)
+
+        // Left of the box and right of the dot: empty canvas, so nothing opens.
+        assertNull(labelHitTest(NODES, GraphOffset(box.left - 1f, box.top + 4f), FRAME, VIEW, PANE, METRICS))
+    }
+
+    @Test
+    fun `a point on no label belongs to no node`() {
+        assertNull(labelHitTest(NODES, GraphOffset(4f, 4f), FRAME, VIEW, PANE, METRICS))
+    }
+
     private companion object {
         val METRICS = GraphMetrics(
             labelInsetX = 96f,

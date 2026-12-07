@@ -3,21 +3,14 @@ package com.dallay.onyx.graphcanvas
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.focusable
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.detectTransformGestures
-import androidx.compose.foundation.interaction.MutableInteractionSource
-import androidx.compose.foundation.interaction.collectIsFocusedAsState
-import androidx.compose.foundation.interaction.collectIsHoveredAsState
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Text
@@ -27,7 +20,9 @@ import androidx.compose.runtime.Stable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.compose.ui.Modifier
@@ -36,57 +31,43 @@ import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
-import androidx.compose.ui.geometry.CornerRadius
-import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
-import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.StrokeCap
-import androidx.compose.ui.graphics.drawscope.DrawScope
-import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.isShiftPressed
 import androidx.compose.ui.input.key.key
 import androidx.compose.ui.input.key.onKeyEvent
 import androidx.compose.ui.input.key.type
 import androidx.compose.ui.input.pointer.PointerEventType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalDensity
-import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.CustomAccessibilityAction
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.customActions
 import androidx.compose.ui.semantics.scrollBy
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.rememberTextMeasurer
-import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
-import androidx.compose.ui.unit.Constraints
-import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
-import com.dallay.onyx.graphmodel.CHIP_PAD_X_DP
-import com.dallay.onyx.graphmodel.CHIP_PAD_Y_DP
-import com.dallay.onyx.graphmodel.GRAPH_CHIP_POSITION
 import com.dallay.onyx.graphmodel.GRAPH_PAN_STEP
 import com.dallay.onyx.graphmodel.GRAPH_ZOOM_STEP
 import com.dallay.onyx.graphmodel.GraphEdge
-import com.dallay.onyx.graphmodel.GraphLabelSide
 import com.dallay.onyx.graphmodel.GraphNode
+import com.dallay.onyx.graphmodel.GraphNodeLookup
 import com.dallay.onyx.graphmodel.GraphOffset
-import com.dallay.onyx.graphmodel.GraphPredicateChip
-import com.dallay.onyx.graphmodel.GraphRect
-import com.dallay.onyx.graphmodel.GraphSize
+import com.dallay.onyx.graphmodel.GraphScene
 import com.dallay.onyx.graphmodel.GraphViewport
-import com.dallay.onyx.graphmodel.LABEL_HEIGHT_DP
-import com.dallay.onyx.graphmodel.LABEL_WIDTH_DP
 import com.dallay.onyx.graphmodel.graphFrame
 import com.dallay.onyx.graphmodel.hitTest
-import com.dallay.onyx.graphmodel.placePredicateChips
-import com.dallay.onyx.graphmodel.titleRect
-import kotlin.math.roundToInt
+import com.dallay.onyx.graphmodel.labelHitTest
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.collectLatest
 
-/** Where along an edge its arrowhead goes, clear of the node it points at. */
-private const val ARROW_POSITION = 0.82f
+/** How long the view stands still before the predicate chips are placed for where it came to rest. */
+private const val CHIP_SETTLE_MILLIS = 90L
 
-/** The corner of a predicate chip: a rectangle with the corners taken off, never a pill. */
-private val CHIP_CORNER = 2.dp
+/** How many laid-out names the text measurer keeps for itself, over and above the ones we keep. */
+private const val TEXT_CACHE = 32
 
 /** How far the hover card keeps off the pane's own corner. */
 private val CARD_MARGIN = 8.dp
@@ -130,6 +111,24 @@ class GraphCanvasState {
 }
 
 /**
+ * What the pointer and the keyboard are on, kept apart from the picture.
+ *
+ * The drawing reads these and nothing else composes on them: a hover changes a colour in the draw
+ * pass rather than recomposing a label, which is what a picture of fifteen thousand nodes needs.
+ */
+@Stable
+private class GraphPointers {
+    /** The node under the pointer, if any. */
+    var hovered: String? by mutableStateOf(null)
+
+    /** The node the keyboard's cursor is on: what `Tab` moves and `Enter` opens. */
+    var cursor: String? by mutableStateOf(null)
+
+    /** The whole predicate under the pointer, for the tip a shortened chip cannot show itself. */
+    var tip: String? by mutableStateOf(null)
+}
+
+/**
  * Draws [nodes] at their own positions, joined by [edges].
  *
  * This is the whole renderer: the dots, their labels, the lines, their arrowheads and their
@@ -140,15 +139,28 @@ class GraphCanvasState {
  * Positions are inputs: they are placed from a unit square into the pane and then scaled and panned
  * by [state], and nothing here computes a layout.
  *
- * The labels are elements rather than paint: each is a focus target with its node's name, so the
- * picture is reachable from the keyboard and a screen reader, and a click on either the dot or its
- * label activates the node. The predicate chips are elements too, so the whole text of a shortened
- * predicate is on a tooltip. Hover, drag-to-pan, wheel and pinch to zoom are handled on the canvas,
- * which asks the same geometry where the nodes are.
+ * **Everything on the pane is paint.** One `Canvas` draws the edges, the arrowheads, the dots, the
+ * chips and the names in a single pass, from a [GraphScene] that `graphModel` has already projected
+ * and culled — there is no composable and no text element per node. The element per node is what
+ * made this renderer cost ten microseconds a node whatever the viewport showed, and it is what the
+ * scale measurement found first.
  *
- * [description] is the canvas's own accessible name; [nodeDescription] names a node's label.
- * [onNodeActivate] fires for a click or an Enter on a node that is not a [GraphNode.placeholder],
- * and [onNodeHover] with the node under the pointer, or `null` when it leaves.
+ * What that changes for a reader:
+ *
+ * - The drawing is invalidated by a pan and by a hover, and nothing is recomposed by them: a frame
+ *   of a drag fills the same buffers the previous one did.
+ * - The names are laid out once each, by the text measurer, and kept until the picture does.
+ * - The predicate chips are placed only when the view comes to rest, for the nodes and edges it
+ *   shows and at most [com.dallay.onyx.graphmodel.GRAPH_CHIP_LIMIT] of them; a zoom shows none until
+ *   it settles, a pan drags the ones it has along with the picture.
+ * - A name is still a target: a click on a name opens its node and hovering a name raises its edges,
+ *   because the canvas asks the model which label box the pointer is in. Each node is also a named
+ *   accessibility action on the canvas, and `Tab` walks the nodes with `Enter` opening the one the
+ *   cursor is on, so the keyboard still reaches every note on the pane.
+ *
+ * [description] is the canvas's own accessible name; [nodeDescription] names a node. [onNodeActivate]
+ * fires for a click or an Enter on a node that is not a [GraphNode.placeholder], and [onNodeHover]
+ * with the node under the pointer, or `null` when it leaves.
  */
 @OptIn(ExperimentalComposeUiApi::class)
 @Composable
@@ -165,25 +177,41 @@ fun GraphCanvas(
 ) {
     val density = LocalDensity.current
     val metrics = remember(density) { graphMetrics(density) }
-    val measurer = rememberTextMeasurer()
+    val measurer = rememberTextMeasurer(cacheSize = TEXT_CACHE)
     // The node in the middle is the picture's identity: a different one is a different picture, so
-    // the hover and the keyboard start over with it.
+    // the hover, the keyboard's cursor and the placed chips start over with it.
     val focusId = remember(nodes) { nodes.firstOrNull { it.focused }?.id }
     val byId = remember(nodes) { nodes.associateBy { it.id } }
-    // Hover comes from two places — the canvas when the pointer is on a dot, the label when it is on
-    // a name — so they are kept apart and the label wins while it holds the pointer.
-    var canvasHover by remember(focusId) { mutableStateOf<String?>(null) }
-    var labelHover by remember(focusId) { mutableStateOf<String?>(null) }
-    val hoveredId = labelHover ?: canvasHover
+    val lookup = remember(nodes) { GraphNodeLookup(nodes) }
+    val pointers = remember(focusId) { GraphPointers() }
+    val typography = remember(nodes, style, metrics, measurer) { GraphTypography(nodes, style, metrics, measurer) }
+    val ink = remember { GraphInk() }
+    val scene = remember { GraphScene() }
+    val chipPlan = remember(focusId) { mutableStateOf<GraphChipPlan?>(null) }
     var hasFocus by remember { mutableStateOf(false) }
     val focusRequester = remember { FocusRequester() }
+
+    val activate by rememberUpdatedState(onNodeActivate)
+    val describe by rememberUpdatedState(nodeDescription)
+    // Every node is a named action on the canvas rather than an element of its own: a screen reader
+    // can still reach each note on the pane, and there is nothing per node to compose.
+    val actions = remember(nodes) {
+        nodes.filterNot { it.placeholder }.map { node ->
+            CustomAccessibilityAction(label = describe(node)) {
+                activate(node)
+                true
+            }
+        }
+    }
 
     LaunchedEffect(focusId) {
         // The pane is what the user just switched to, so the keyboard belongs to it: arrows pan and
         // `0` resets without a click first. Tab still leaves it for the next control.
         focusRequester.requestFocus()
     }
-    LaunchedEffect(hoveredId) { onNodeHover(hoveredId?.let(byId::get)) }
+    LaunchedEffect(pointers, byId) {
+        snapshotFlow { pointers.hovered }.collect { id -> onNodeHover(id?.let(byId::get)) }
+    }
 
     BoxWithConstraints(modifier) {
         val pane = with(density) { Size(maxWidth.toPx(), maxHeight.toPx()) }
@@ -191,420 +219,234 @@ fun GraphCanvas(
         // nowhere else: every number below is the model's, converted once.
         val modelPane = pane.toGraphSize()
         val frame = graphFrame(modelPane, metrics)
-        val positions = nodes.associate { node ->
-            node.id to frame.place(node.position, state.viewport).toOffset()
-        }
 
-        /** The radius a node is drawn with, so its box is the size the eye sees. */
-        fun drawnRadius(node: GraphNode): Float =
-            if (node.focused) metrics.focusRadius else metrics.nodeRadius
+        // Chips are placed when the view comes to rest, never on the frame path: a placement is the
+        // one part of this drawing that costs more than a draw call, and a drag changes the viewport
+        // on every frame. Every change of viewport restarts the wait, so a pan in progress places
+        // nothing and a still view places once.
+        LaunchedEffect(state, nodes, edges, style, metrics, measurer, frame) {
+            // A scene of its own, so planning never rewrites the one the drawing is reading.
+            val scratch = GraphScene()
+            var first = true
+            snapshotFlow { state.viewport }.collectLatest { viewport ->
+                if (!first) delay(CHIP_SETTLE_MILLIS)
+                first = false
+                chipPlan.value = planPredicateChips(
+                    nodes = nodes,
+                    lookup = lookup,
+                    edges = edges,
+                    frame = frame,
+                    viewport = viewport,
+                    pane = modelPane,
+                    metrics = metrics,
+                    style = style,
+                    measurer = measurer,
+                    scratch = scratch,
+                )
+            }
+        }
 
         /** Zooms by [factor] keeping [pivot] where it is on screen. */
-        fun zoomAbout(pivot: Offset, factor: Float) {
-            state.viewport = state.viewport.zoomedAbout(pivot.toGraphOffset(), frame.centre, factor)
+        fun zoomAbout(pivot: GraphOffset, factor: Float) {
+            state.viewport = state.viewport.zoomedAbout(pivot, frame.centre, factor)
         }
 
-        // Predicates are laid out here rather than in the draw pass: a chip is an element, so its box
-        // has to be decided before it is composed, and the same boxes are what the pointer hovers.
-        val obstacles = nodes.flatMap { node ->
-            val at = positions.getValue(node.id).toGraphOffset()
-            listOf(
-                GraphRect(center = at, radius = drawnRadius(node) + metrics.chipGap),
-                titleRect(node, at, modelPane, metrics),
-            )
-        }
-        val bounds = GraphRect(GraphOffset.Zero, modelPane).deflate(metrics.hairline)
-        val chips = edges.mapNotNull { edge ->
-            // An edge from a node to itself is a loop above it; there is no line to write on.
-            if (edge.sourceId == edge.targetId) return@mapNotNull null
-            val text = edge.label?.takeIf { it.isNotBlank() } ?: return@mapNotNull null
-            val from = positions[edge.sourceId] ?: return@mapNotNull null
-            val to = positions[edge.targetId] ?: return@mapNotNull null
-            val span = to - from
-            val length = span.getDistance()
-            if (length <= 0f) return@mapNotNull null
-            val natural = measurer.measure(text = text, style = style.chipStyle, maxLines = 1)
-            val textWidth = natural.size.width.coerceAtMost(metrics.chipMaxWidth)
-            // A long predicate is measured again with the ellipsis it is drawn with, so the box the
-            // placement reserves is the box the chip actually takes.
-            val layout = if (textWidth < natural.size.width) {
-                measurer.measure(
-                    text = text,
-                    style = style.chipStyle,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    constraints = Constraints(maxWidth = textWidth),
-                )
-            } else {
-                natural
+        /** Moves the keyboard's cursor [direction] nodes along, skipping the ones that cannot open. */
+        fun stepCursor(direction: Int): Boolean {
+            if (nodes.isEmpty()) return false
+            val current = nodes.indexOfFirst { it.id == pointers.cursor }
+            var next = when {
+                current < 0 -> if (direction > 0) 0 else nodes.lastIndex
+                else -> current + direction
             }
-            GraphPredicateChip(
-                sourceId = edge.sourceId,
-                targetId = edge.targetId,
-                text = text,
-                anchor = (from + span * GRAPH_CHIP_POSITION).toGraphOffset(),
-                direction = (span / length).toGraphOffset(),
-                size = GraphSize(
-                    layout.size.width + metrics.chipPadX * 2f,
-                    layout.size.height + metrics.chipPadY * 2f,
-                ),
-            )
+            while (next in nodes.indices && nodes[next].placeholder) next += direction
+            // Off either end the cursor stays put and the key is not ours: Tab leaves the canvas
+            // for the next control instead of being swallowed by a picture with nothing left to walk.
+            if (next !in nodes.indices) return false
+            pointers.cursor = nodes[next].id
+            return true
         }
-        val placements = placePredicateChips(
-            chips = chips,
-            obstacles = obstacles,
-            bounds = bounds,
-            // Half a chip apart, so a chip slides into a gap narrower than a whole chip — the usual
-            // case between the centre node and a neighbour close to it — instead of being thrown a
-            // full chip off its line.
-            step = ((chips.maxOfOrNull { it.size.height } ?: 0f) + metrics.chipGap) / 2f,
-            gap = metrics.chipGap,
-        )
 
-        // Clipped to the pane: a label dragged towards the edge is cut by the frame instead of drawn
-        // over whatever the caller put beside it.
+        // Clipped to the pane: nothing is drawn over whatever the caller put beside it.
         Box(Modifier.fillMaxSize().clipToBounds()) {
-            Canvas(
-                Modifier
-                    .fillMaxSize()
-                    .semantics {
-                        contentDescription = description
-                        // Panning is a gesture on the canvas, so it is published as a scroll action
-                        // too: an accessibility service — and any host that drives the window
-                        // without a pointer — moves the view the same way a drag does.
-                        scrollBy { x, y ->
-                            state.viewport = state.viewport.pannedBy(GraphOffset(x, y))
-                            true
+            ChipTooltip(
+                modifier = Modifier.fillMaxSize(),
+                tip = { ChipTip(pointers, style) },
+            ) {
+                Canvas(
+                    Modifier
+                        .fillMaxSize()
+                        .semantics {
+                            contentDescription = description
+                            customActions = actions
+                            // Panning is a gesture on the canvas, so it is published as a scroll
+                            // action too: an accessibility service — and any host that drives the
+                            // window without a pointer — moves the view the same way a drag does.
+                            scrollBy { x, y ->
+                                state.viewport = state.viewport.pannedBy(GraphOffset(x, y))
+                                true
+                            }
                         }
-                    }
-                    .focusRequester(focusRequester)
-                    .onFocusChanged { hasFocus = it.isFocused }
-                    .focusable()
-                    .onKeyEvent { event ->
-                        if (event.type != KeyEventType.KeyDown) return@onKeyEvent false
-                        when (event.key) {
-                            Key.DirectionLeft -> {
-                                state.viewport = state.viewport.pannedBy(GraphOffset(-GRAPH_PAN_STEP, 0f))
-                                true
-                            }
+                        .focusRequester(focusRequester)
+                        .onFocusChanged { hasFocus = it.isFocused }
+                        .focusable()
+                        .onKeyEvent { event ->
+                            if (event.type != KeyEventType.KeyDown) return@onKeyEvent false
+                            when (event.key) {
+                                Key.DirectionLeft -> {
+                                    state.viewport = state.viewport.pannedBy(GraphOffset(-GRAPH_PAN_STEP, 0f))
+                                    true
+                                }
 
-                            Key.DirectionRight -> {
-                                state.viewport = state.viewport.pannedBy(GraphOffset(GRAPH_PAN_STEP, 0f))
-                                true
-                            }
+                                Key.DirectionRight -> {
+                                    state.viewport = state.viewport.pannedBy(GraphOffset(GRAPH_PAN_STEP, 0f))
+                                    true
+                                }
 
-                            Key.DirectionUp -> {
-                                state.viewport = state.viewport.pannedBy(GraphOffset(0f, -GRAPH_PAN_STEP))
-                                true
-                            }
+                                Key.DirectionUp -> {
+                                    state.viewport = state.viewport.pannedBy(GraphOffset(0f, -GRAPH_PAN_STEP))
+                                    true
+                                }
 
-                            Key.DirectionDown -> {
-                                state.viewport = state.viewport.pannedBy(GraphOffset(0f, GRAPH_PAN_STEP))
-                                true
-                            }
+                                Key.DirectionDown -> {
+                                    state.viewport = state.viewport.pannedBy(GraphOffset(0f, GRAPH_PAN_STEP))
+                                    true
+                                }
 
-                            Key.Equals -> {
-                                zoomAbout(frame.centre.toOffset(), GRAPH_ZOOM_STEP)
-                                true
-                            }
+                                Key.Equals -> {
+                                    zoomAbout(frame.centre, GRAPH_ZOOM_STEP)
+                                    true
+                                }
 
-                            Key.Minus -> {
-                                zoomAbout(frame.centre.toOffset(), 1f / GRAPH_ZOOM_STEP)
-                                true
-                            }
+                                Key.Minus -> {
+                                    zoomAbout(frame.centre, 1f / GRAPH_ZOOM_STEP)
+                                    true
+                                }
 
-                            Key.Zero -> {
-                                state.reset()
-                                true
-                            }
+                                Key.Zero -> {
+                                    state.reset()
+                                    true
+                                }
 
-                            else -> false
-                        }
-                    }
-                    // The tap detector comes first: a click that never travels is a click, and the
-                    // gesture detector below only claims the pointer once it has moved.
-                    .pointerInput(focusId) {
-                        detectTapGestures { position ->
-                            hitTest(nodes, position.toGraphOffset(), frame, state.viewport, metrics)
-                                ?.takeIf { node -> !node.placeholder }
-                                ?.let(onNodeActivate)
-                        }
-                    }
-                    .pointerInput(focusId) {
-                        detectTransformGestures { centroid, pan, zoom, _ ->
-                            val moved = state.viewport.pannedBy(pan.toGraphOffset())
-                            state.viewport = moved.zoomedAbout(centroid.toGraphOffset(), frame.centre, zoom)
-                        }
-                    }
-                    // Hover and the wheel are read from the pointer stream itself rather than from
-                    // a desktop-only modifier, so the same canvas works on a host without one.
-                    .pointerInput(focusId) {
-                        awaitPointerEventScope {
-                            while (true) {
-                                val event = awaitPointerEvent()
-                                when (event.type) {
-                                    PointerEventType.Move ->
-                                        canvasHover = event.changes.firstOrNull()?.position?.let { position ->
-                                            hitTest(
-                                                nodes = nodes,
-                                                point = position.toGraphOffset(),
-                                                frame = frame,
-                                                viewport = state.viewport,
-                                                metrics = metrics,
-                                            )?.id
-                                        }
+                                // Tab walks the nodes where it used to walk the label elements, so
+                                // the keyboard still reaches every note on the pane.
+                                Key.Tab -> stepCursor(if (event.isShiftPressed) -1 else 1)
 
-                                    PointerEventType.Exit -> canvasHover = null
-
-                                    PointerEventType.Scroll -> {
-                                        val change = event.changes.firstOrNull()
-                                        if (change != null) {
-                                            // A wheel notch towards the user zooms out, the way
-                                            // every canvas behaves.
-                                            val factor = if (change.scrollDelta.y < 0f) {
-                                                GRAPH_ZOOM_STEP
-                                            } else {
-                                                1f / GRAPH_ZOOM_STEP
-                                            }
-                                            zoomAbout(change.position, factor)
+                                Key.Enter, Key.NumPadEnter, Key.Spacebar -> {
+                                    val node = pointers.cursor?.let(byId::get)
+                                    when {
+                                        node == null -> false
+                                        node.placeholder -> true
+                                        else -> {
+                                            onNodeActivate(node)
+                                            true
                                         }
                                     }
-
-                                    else -> Unit
                                 }
+
+                                Key.Escape -> {
+                                    if (pointers.cursor == null) false else {
+                                        pointers.cursor = null
+                                        true
+                                    }
+                                }
+
+                                else -> false
                             }
                         }
-                    },
-            ) {
-                val hairline = metrics.hairline
+                        // The tap detector comes first: a click that never travels is a click, and
+                        // the gesture detector below only claims the pointer once it has moved.
+                        .pointerInput(focusId, frame, modelPane) {
+                            detectTapGestures { position ->
+                                val point = position.toGraphOffset()
+                                val node = hitTest(nodes, point, frame, state.viewport, metrics)
+                                    ?: labelHitTest(nodes, point, frame, state.viewport, modelPane, metrics)
+                                node?.takeIf { !it.placeholder }?.let(onNodeActivate)
+                            }
+                        }
+                        .pointerInput(focusId, frame, modelPane) {
+                            detectTransformGestures { centroid, pan, zoom, _ ->
+                                val moved = state.viewport.pannedBy(pan.toGraphOffset())
+                                state.viewport = moved.zoomedAbout(centroid.toGraphOffset(), frame.centre, zoom)
+                            }
+                        }
+                        // Hover and the wheel are read from the pointer stream itself rather than
+                        // from a desktop-only modifier, so the same canvas works on a host without
+                        // one.
+                        .pointerInput(focusId, frame, modelPane) {
+                            awaitPointerEventScope {
+                                while (true) {
+                                    val event = awaitPointerEvent()
+                                    when (event.type) {
+                                        PointerEventType.Move -> {
+                                            val position = event.changes.firstOrNull()?.position
+                                            if (position != null) {
+                                                val point = position.toGraphOffset()
+                                                val node = hitTest(nodes, point, frame, state.viewport, metrics)
+                                                    ?: labelHitTest(nodes, point, frame, state.viewport, modelPane, metrics)
+                                                pointers.hovered = node?.id
+                                                pointers.tip = if (node == null) {
+                                                    chipTextAt(chipPlan.value, state.viewport, point)
+                                                } else {
+                                                    null
+                                                }
+                                            }
+                                        }
 
-                // Edges first, so the nodes and their labels sit on top of the lines.
-                edges.forEach { edge ->
-                    val from = positions[edge.sourceId] ?: return@forEach
-                    val to = positions[edge.targetId] ?: return@forEach
-                    val raised = hoveredId != null &&
-                        (edge.sourceId == hoveredId || edge.targetId == hoveredId)
-                    val colour = if (raised) style.edgeRaised else style.edge
-                    val stroke = (if (raised) 2f else 1.2f) * hairline
-                    if (edge.sourceId == edge.targetId) {
-                        // A node's relationship with itself is a loop above its own dot.
-                        val loop = metrics.focusRadius * 1.9f
-                        drawArc(
-                            color = colour,
-                            startAngle = 200f,
-                            sweepAngle = 140f,
-                            useCenter = false,
-                            topLeft = Offset(from.x - loop, from.y - loop),
-                            size = Size(loop * 2f, loop * 2f),
-                            style = Stroke(width = stroke),
-                        )
-                    } else {
-                        drawLine(colour, from, to, strokeWidth = stroke, cap = StrokeCap.Round)
-                        drawArrowhead(from, to, colour, stroke)
-                    }
+                                        PointerEventType.Exit -> {
+                                            pointers.hovered = null
+                                            pointers.tip = null
+                                        }
+
+                                        PointerEventType.Scroll -> {
+                                            val change = event.changes.firstOrNull()
+                                            if (change != null) {
+                                                // A wheel notch towards the user zooms out, the
+                                                // way every canvas behaves.
+                                                val factor = if (change.scrollDelta.y < 0f) {
+                                                    GRAPH_ZOOM_STEP
+                                                } else {
+                                                    1f / GRAPH_ZOOM_STEP
+                                                }
+                                                zoomAbout(change.position.toGraphOffset(), factor)
+                                            }
+                                        }
+
+                                        else -> Unit
+                                    }
+                                }
+                            }
+                        },
+                ) {
+                    // The viewport is read here, in the draw phase, and nowhere in composition: a
+                    // pan invalidates the drawing and nothing else, so a frame of a drag recomposes
+                    // no part of this pane. The scene is filled again for that viewport into arrays
+                    // it already has, so the frame allocates nothing either.
+                    val viewport = state.viewport
+                    scene.plot(nodes, lookup, edges, frame, viewport, modelPane, metrics)
+                    val hovered = pointers.hovered
+                    drawEdges(scene, edges, style, ink, hovered, metrics)
+                    drawNodes(scene, nodes, style, ink, hovered, metrics)
+                    drawChips(chipPlan.value, viewport, modelPane, style, hovered, metrics)
+                    drawLabels(scene, nodes, style, typography, hovered, pointers.cursor, metrics)
+                    if (hasFocus) drawFocusRing(modelPane, style, metrics)
                 }
-
-                nodes.forEach { node ->
-                    val at = positions[node.id] ?: return@forEach
-                    val radius = drawnRadius(node)
-                    // A rim in the background colour separates a node from the lines running into it.
-                    drawCircle(style.background, radius = radius + 1.5f * hairline, center = at)
-                    when {
-                        node.placeholder -> drawCircle(
-                            color = style.placeholderNode,
-                            radius = radius,
-                            center = at,
-                            style = Stroke(width = 1.5f * hairline),
-                        )
-
-                        node.focused -> drawCircle(style.focusNode, radius = radius, center = at)
-
-                        else -> drawCircle(
-                            color = style.colorOf(node.styleKey),
-                            radius = radius,
-                            center = at,
-                        )
-                    }
-                    // The focused node and the one under the pointer carry a ring of their own.
-                    if (node.focused || node.id == hoveredId) {
-                        drawCircle(
-                            color = style.nodeRing,
-                            radius = radius + 3f * hairline,
-                            center = at,
-                            style = Stroke(width = 1.5f * hairline),
-                        )
-                    }
-                }
-
-                if (hasFocus) {
-                    drawRoundRect(
-                        color = style.focusRing,
-                        cornerRadius = CornerRadius(6f * hairline),
-                        style = Stroke(width = hairline * 1.5f),
-                        topLeft = Offset(hairline, hairline),
-                        size = Size(pane.width - 2f * hairline, pane.height - 2f * hairline),
-                    )
-                }
             }
 
-            // Each predicate is a flat chip placed clear of every node, every label and every other
-            // chip, so it reads left to right wherever its edge happens to point.
-            placements.forEach { placement ->
-                PredicateChipLabel(
-                    chip = placement.chip,
-                    at = placement.topLeft.toOffset(),
-                    style = style,
-                    raised = hoveredId != null &&
-                        (placement.chip.sourceId == hoveredId || placement.chip.targetId == hoveredId),
-                )
-            }
-
-            nodes.forEach { node ->
-                val at = positions[node.id] ?: return@forEach
-                val title = titleRect(node, at.toGraphOffset(), modelPane, metrics)
-                NodeLabel(
-                    node = node,
-                    style = style,
-                    description = nodeDescription(node),
-                    modifier = Modifier
-                        .offset { IntOffset(title.left.roundToInt(), title.top.roundToInt()) }
-                        .width(LABEL_WIDTH_DP.dp)
-                        .height(LABEL_HEIGHT_DP.dp),
-                    highlighted = node.id == hoveredId,
-                    onHover = { hovering -> labelHover = if (hovering) node.id else null },
-                    onClick = { if (!node.placeholder) onNodeActivate(node) },
-                )
-            }
-
-            hoveredId?.let(byId::get)?.let { node ->
-                GraphHoverCard(node, style, Modifier.align(Alignment.BottomStart).padding(CARD_MARGIN))
-            }
+            HoverCard(pointers, byId, style, Modifier.align(Alignment.BottomStart).padding(CARD_MARGIN))
         }
     }
 }
 
-/** A small V at [ARROW_POSITION] along the line, pointing at [to]. */
-private fun DrawScope.drawArrowhead(from: Offset, to: Offset, colour: Color, stroke: Float) {
-    val span = to - from
-    val length = span.getDistance()
-    if (length <= 0f) return
-    val direction = span / length
-    val tip = from + span * ARROW_POSITION
-    val back = tip - direction * (stroke * 6f)
-    val side = Offset(-direction.y, direction.x) * (stroke * 3.2f)
-    drawLine(colour, tip, back + side, strokeWidth = stroke, cap = StrokeCap.Round)
-    drawLine(colour, tip, back - side, strokeWidth = stroke, cap = StrokeCap.Round)
-}
-
 /**
- * One node's label, drawn where the geometry put it and acting as the node's keyboard handle.
+ * The node under the pointer, in full: the name a truncated label could only hint at.
  *
- * It is an element rather than paint because a label is the thing a reader aims at: a click on it
- * activates the node exactly as a click on the dot does, hovering it raises the same edges, and Tab
- * moves from label to label with Enter activating the one that has the ring.
+ * A composable of its own so that only it recomposes when the pointer moves: the picture's other
+ * fifteen thousand elements are paint.
  */
 @Composable
-private fun NodeLabel(
-    node: GraphNode,
-    style: GraphStyle,
-    description: String,
-    modifier: Modifier,
-    highlighted: Boolean,
-    onHover: (Boolean) -> Unit,
-    onClick: () -> Unit,
-) {
-    val shape = RoundedCornerShape(style.labelRadius)
-    val interaction = remember(node.id) { MutableInteractionSource() }
-    val hovered by interaction.collectIsHoveredAsState()
-    val focused by interaction.collectIsFocusedAsState()
-
-    LaunchedEffect(hovered) { onHover(hovered) }
-
-    Text(
-        text = node.label,
-        modifier = modifier
-            .clip(shape)
-            .background(if (hovered || focused) style.labelHover else Color.Transparent)
-            .then(if (focused) Modifier.border(1.dp, style.focusRing, shape) else Modifier)
-            .semantics { contentDescription = description }
-            .clickable(
-                interactionSource = interaction,
-                indication = null,
-                role = Role.Button,
-                onClick = onClick,
-            ),
-        style = style.labelStyle.copy(
-            color = if (highlighted) style.labelRaised else style.label,
-        ),
-        textAlign = when (node.labelSide) {
-            GraphLabelSide.Left -> TextAlign.End
-            GraphLabelSide.Right -> TextAlign.Start
-            GraphLabelSide.Above, GraphLabelSide.Below -> TextAlign.Center
-        },
-        maxLines = 1,
-        overflow = TextOverflow.Ellipsis,
-    )
-}
-
-/**
- * One relationship's name, written flat on a chip of the background colour that masks the line it
- * names.
- *
- * The words are ellipsised so a long predicate cannot run across its neighbours, and the whole of it
- * is on a tooltip where the host has one, so shortening costs a hover and not the text. The chip
- * takes no click: a click beside it falls through to the canvas and activates nothing by accident.
- */
-@Composable
-private fun PredicateChipLabel(
-    chip: GraphPredicateChip,
-    at: Offset,
-    style: GraphStyle,
-    raised: Boolean,
-) {
-    val width = with(LocalDensity.current) { chip.size.width.toDp() }
-    val height = with(LocalDensity.current) { chip.size.height.toDp() }
-    ChipTooltip(
-        modifier = Modifier.offset { IntOffset(at.x.roundToInt(), at.y.roundToInt()) },
-        tip = {
-            Box(
-                modifier = Modifier
-                    .clip(RoundedCornerShape(style.panelRadius))
-                    .background(style.cardSurface)
-                    .border(1.dp, style.cardBorder, RoundedCornerShape(style.panelRadius))
-                    .padding(horizontal = TOOLTIP_PAD_X, vertical = TOOLTIP_PAD_Y),
-            ) {
-                Text(
-                    text = chip.text,
-                    style = style.cardDetailStyle,
-                    color = style.cardTitle,
-                )
-            }
-        },
-    ) {
-        Box(
-            modifier = Modifier
-                .width(width)
-                .height(height)
-                .clip(RoundedCornerShape(CHIP_CORNER))
-                .background(style.background)
-                .padding(horizontal = CHIP_PAD_X_DP.dp, vertical = CHIP_PAD_Y_DP.dp),
-            contentAlignment = Alignment.Center,
-        ) {
-            Text(
-                text = chip.text,
-                style = style.chipStyle.copy(
-                    color = if (raised) style.chipTextRaised else style.chipText,
-                ),
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
-        }
-    }
-}
-
-/** The node under the pointer, in full: the name a truncated label could only hint at. */
-@Composable
-private fun GraphHoverCard(node: GraphNode, style: GraphStyle, modifier: Modifier) {
+private fun HoverCard(pointers: GraphPointers, byId: Map<String, GraphNode>, style: GraphStyle, modifier: Modifier) {
+    val node = pointers.hovered?.let(byId::get) ?: return
     Box(
         modifier = modifier
             .widthIn(max = CARD_MAX_WIDTH)
@@ -631,5 +473,30 @@ private fun GraphHoverCard(node: GraphNode, style: GraphStyle, modifier: Modifie
                 )
             }
         }
+    }
+}
+
+/**
+ * The whole of the predicate under the pointer, where a chip has been shortened by the pane's width.
+ *
+ * It is the tip of the canvas rather than of each chip, because a chip is paint: the canvas knows
+ * which chip the pointer is on, and the tip is shown for that one. A chip that fits shows nothing new
+ * over itself — its own words are already the whole predicate.
+ */
+@Composable
+private fun ChipTip(pointers: GraphPointers, style: GraphStyle) {
+    val text = pointers.tip
+    if (text == null) {
+        Box(Modifier)
+        return
+    }
+    Box(
+        modifier = Modifier
+            .clip(RoundedCornerShape(style.panelRadius))
+            .background(style.cardSurface)
+            .border(1.dp, style.cardBorder, RoundedCornerShape(style.panelRadius))
+            .padding(horizontal = TOOLTIP_PAD_X, vertical = TOOLTIP_PAD_Y),
+    ) {
+        Text(text = text, style = style.cardDetailStyle, color = style.cardTitle)
     }
 }

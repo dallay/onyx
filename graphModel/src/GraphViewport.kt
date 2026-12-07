@@ -79,6 +79,10 @@ fun graphFrame(size: GraphSize, metrics: GraphMetrics): GraphFrame {
  * label gap, so the target is the size the eye sees rather than the size of a hairline. When two
  * nodes are both within reach the nearer one wins; the first in the list wins a tie, so the answer
  * is stable. A click between two nodes — outside both reaches — opens nothing.
+ *
+ * The walk is one pass over the list with no intermediate list of candidates: this runs on every
+ * pointer move, and at fifteen thousand nodes the two lists the obvious version builds are the
+ * difference between a sub-frame answer and a visible one.
  */
 fun hitTest(
     nodes: List<GraphNode>,
@@ -88,11 +92,54 @@ fun hitTest(
     metrics: GraphMetrics,
 ): GraphNode? {
     val reach = metrics.focusRadius * viewport.scale + metrics.labelGap
-    return nodes
-        .map { node -> node to (frame.place(node.position, viewport) - point).getDistance() }
-        .filter { (_, distance) -> distance <= reach }
-        .minByOrNull { (_, distance) -> distance }
-        ?.first
+    val reachSquared = reach * reach
+    var found: GraphNode? = null
+    var nearest = Float.MAX_VALUE
+    for (index in nodes.indices) {
+        val node = nodes[index]
+        val at = frame.place(node.position, viewport)
+        val dx = at.x - point.x
+        val dy = at.y - point.y
+        val distance = dx * dx + dy * dy
+        if (distance > reachSquared || distance >= nearest) continue
+        found = node
+        nearest = distance
+    }
+    return found
+}
+
+/**
+ * The node whose label is under [point], or `null` when the pointer is on none of them.
+ *
+ * A label is a target in its own right: clicking a node's name opens it and hovering its name raises
+ * its edges, exactly as the dot does. The nearer dot wins when two labels overlap, so the answer is
+ * the node the words most obviously belong to.
+ */
+fun labelHitTest(
+    nodes: List<GraphNode>,
+    point: GraphOffset,
+    frame: GraphFrame,
+    viewport: GraphViewport,
+    pane: GraphSize,
+    metrics: GraphMetrics,
+): GraphNode? {
+    var found: GraphNode? = null
+    var nearest = Float.MAX_VALUE
+    for (index in nodes.indices) {
+        val node = nodes[index]
+        val at = frame.place(node.position, viewport)
+        val left = titleLeft(node, at.x, pane, metrics)
+        val top = titleTop(node, at.y, pane, metrics)
+        if (point.x < left || point.x >= left + metrics.labelWidth) continue
+        if (point.y < top || point.y >= top + metrics.labelHeight) continue
+        val dx = at.x - point.x
+        val dy = at.y - point.y
+        val distance = dx * dx + dy * dy
+        if (distance >= nearest) continue
+        found = node
+        nearest = distance
+    }
+    return found
 }
 
 /**
@@ -102,17 +149,28 @@ fun hitTest(
  * label's own offset to the pixel. A label is pulled inside the pane rather than drawn over its
  * edge, which is why the box is clamped on both axes.
  */
-fun titleRect(node: GraphNode, at: GraphOffset, pane: GraphSize, metrics: GraphMetrics): GraphRect {
+fun titleRect(node: GraphNode, at: GraphOffset, pane: GraphSize, metrics: GraphMetrics): GraphRect =
+    GraphRect(
+        GraphOffset(titleLeft(node, at.x, pane, metrics), titleTop(node, at.y, pane, metrics)),
+        GraphSize(metrics.labelWidth, metrics.labelHeight),
+    )
+
+/** Where a label's box starts horizontally, for a node drawn with its middle at [x]. */
+internal fun titleLeft(node: GraphNode, x: Float, pane: GraphSize, metrics: GraphMetrics): Float {
     val radius = if (node.focused) metrics.focusRadius else metrics.nodeRadius
-    val left = when (node.labelSide) {
-        GraphLabelSide.Right -> at.x + radius + metrics.labelGap
-        GraphLabelSide.Left -> at.x - radius - metrics.labelGap - metrics.labelWidth
-        GraphLabelSide.Above, GraphLabelSide.Below -> at.x - metrics.labelWidth / 2f
+    return when (node.labelSide) {
+        GraphLabelSide.Right -> x + radius + metrics.labelGap
+        GraphLabelSide.Left -> x - radius - metrics.labelGap - metrics.labelWidth
+        GraphLabelSide.Above, GraphLabelSide.Below -> x - metrics.labelWidth / 2f
     }.coerceIn(0f, (pane.width - metrics.labelWidth).coerceAtLeast(0f))
-    val top = when (node.labelSide) {
-        GraphLabelSide.Above -> at.y - radius - metrics.labelGap - metrics.labelHeight
-        GraphLabelSide.Below -> at.y + radius + metrics.labelGap
-        GraphLabelSide.Left, GraphLabelSide.Right -> at.y - metrics.labelHeight / 2f
+}
+
+/** Where a label's box starts vertically, for a node drawn with its middle at [y]. */
+internal fun titleTop(node: GraphNode, y: Float, pane: GraphSize, metrics: GraphMetrics): Float {
+    val radius = if (node.focused) metrics.focusRadius else metrics.nodeRadius
+    return when (node.labelSide) {
+        GraphLabelSide.Above -> y - radius - metrics.labelGap - metrics.labelHeight
+        GraphLabelSide.Below -> y + radius + metrics.labelGap
+        GraphLabelSide.Left, GraphLabelSide.Right -> y - metrics.labelHeight / 2f
     }.coerceIn(0f, (pane.height - metrics.labelHeight).coerceAtLeast(0f))
-    return GraphRect(GraphOffset(left, top), GraphSize(metrics.labelWidth, metrics.labelHeight))
 }

@@ -84,6 +84,39 @@ class PredicateChipPlacementTest {
     }
 
     @Test
+    fun `placing stops at the limit the pane can draw and keeps the first chips in edge order`() {
+        val limited = placePredicateChips(CROWDED_CHIPS, CROWDED_OBSTACLES, BOUNDS, step = STEP, gap = GAP, limit = 4)
+
+        assertEquals(4, limited.size)
+        assertEquals(CROWDED_CHIPS.take(4).map { it.text }, limited.map { it.chip.text })
+        // The ones it does place are placed where the unbounded pass puts them: a cap changes how
+        // many chips a pane carries, never where one of them sits.
+        val all = placePredicateChips(CROWDED_CHIPS, CROWDED_OBSTACLES, BOUNDS, step = STEP, gap = GAP)
+        assertEquals(all.take(4).map { it.topLeft }, limited.map { it.topLeft })
+    }
+
+    @Test
+    fun `only the chips whose own line is on the pane are offered to the placement`() {
+        val onPane = chip("focus", "a", "links", anchor = GraphOffset(300f, 200f), direction = GraphOffset(1f, 0f))
+        val offPane = chip("focus", "b", "cites", anchor = GraphOffset(4_000f, 200f), direction = GraphOffset(1f, 0f))
+
+        val visible = visiblePredicateChips(listOf(onPane, offPane), BOUNDS)
+
+        assertEquals(listOf(onPane), visible)
+    }
+
+    @Test
+    fun `the offered chips stop at the pane's own limit this time as well`() {
+        val chips = List(GRAPH_CHIP_LIMIT + 10) { index ->
+            chip("focus", "n$index", "links", anchor = GraphOffset(300f, 200f), direction = GraphOffset(1f, 0f))
+        }
+
+        assertEquals(GRAPH_CHIP_LIMIT, visiblePredicateChips(chips, BOUNDS).size)
+        assertEquals(3, visiblePredicateChips(chips, BOUNDS, limit = 3).size)
+        assertEquals(emptyList(), visiblePredicateChips(chips, BOUNDS, limit = 0))
+    }
+
+    @Test
     fun `the same graph places its chips the same way every time`() {
         val once = placePredicateChips(CROWDED_CHIPS, CROWDED_OBSTACLES, BOUNDS, step = STEP, gap = GAP)
         val twice = placePredicateChips(CROWDED_CHIPS, CROWDED_OBSTACLES, BOUNDS, step = STEP, gap = GAP)

@@ -121,6 +121,7 @@ region.
 | `vault-graph-capped.png` | the graph view on a hub note: 10 neighbours drawn, the rest counted in the sentence above it |
 | `vault-graph-neighbourhood.png` | a note with eight neighbours at every angle: every predicate reads horizontally, arrowheads on the target end |
 | `vault-graph-crowded.png` | the crowded case: ten neighbours, eleven edges, predicates slid along or beside their own line, the long one ellipsised |
+| `vault-graph-canvas-paint.png` | the same picture after the drawing became one canvas pass: dots, rims, arrowheads, names and chips painted rather than composed — for comparison against the row above |
 | `vault-graph-node-opened.png` | the same graph after a click on a node: that note's tab is open and the ring re-centred on it |
 | `vault-graph-zoomed.png` | one zoom step in, from the toolbar's `+` |
 | `vault-graph-panned.png` | the view panned: the note titles crowd the pane's own edge |
@@ -217,10 +218,22 @@ the look. Positions are inputs; the module never computes a layout.
 One composable draws it: `GraphCanvas(nodes, edges, style, state, onNodeActivate, onNodeHover, …)`.
 It owns the pan and zoom (`GraphCanvasState`, `GraphViewport`), reset, hit testing, the canvas focus
 ring and its keyboard handling, the edges and arrowheads, the node dots, the labels, the predicate
-chips and the hover card. The maths that used to live inside the `DrawScope` is now plain functions
-with tests in the module's own source set: `graphFrame`/`GraphFrame.place`, `GraphViewport.zoomed`,
-`.zoomedAbout`, `.pannedBy`, `hitTest`, `titleRect`, `predicateChipCandidates` and
-`placePredicateChips`.
+chips and the hover card. The maths is plain functions with tests in the module's own source set:
+`graphFrame`/`GraphFrame.place`, `GraphViewport.zoomed`, `.zoomedAbout`, `.pannedBy`, `hitTest`,
+`labelHitTest`, `titleRect`, `predicateChipCandidates`, `placePredicateChips`,
+`visiblePredicateChips` and the scene.
+
+**Everything on the pane is paint, and the maths is shared.** `graphModel` plots a `GraphScene` for
+one viewport — every node, edge and label the pane shows, already projected into pixels, arrowheads
+included, culled to the pane and written into flat arrays it fills again instead of reallocating — and
+`graphCanvas` draws that scene in a single canvas pass: one batched call per kind of dot, one per kind
+of edge, a `drawText` per name that survives culling. There is no composable and no text element per
+node, which is what the first scale measurement found to be the renderer's floor: ten microseconds a
+node, whatever the viewport showed. A canvas on Android, a Skia canvas on the JVM and a SwiftUI canvas
+on iOS draw exactly the same arrays and the same arrowhead geometry, so the drawing layer is the only
+part a platform has to write. The measured result of that change is in
+[`docs/graph-scale-measurements.md`](../docs/graph-scale-measurements.md): 13.7 → 58.7 fps at 1,000
+nodes, 0.8 → 51.7 at 5,000, 0.1 → 20.8 at 15,000.
 
 Why the boundary exists: the graph is going to change — forces, semantic zoom, larger data — and none
 of that should reach into the window. The renderer can be replaced behind `GraphCanvas`, and the
@@ -240,12 +253,16 @@ to the note it came from. No drawing and no hit testing is left in it.
   the window colour that masks the line beneath its words. Nodes are dots coloured by `kind`; the
   focused note is larger, filled with the accent and ringed; the node under the pointer gets a ring
   and raises its edges.
-* A predicate chip starts at 60% along its edge and is placed before it is composed, so the boxes are
-  known: it slides **along its own line** first, then beside it, in half-chip steps, and never lands
-  on a node, a title, the centre note's label or another chip. Two edges that leave the centre close
-  in angle therefore get two readable labels instead of one over the other. A chip near the pane's
-  edge is nudged inside rather than clipped, and one whose line has been panned clear out of the pane
-  is not drawn at all.
+* A predicate chip starts at 60% along its edge: it slides **along its own line** first, then beside
+  it, in half-chip steps, and never lands on a node, a drawn title or another chip. Two edges that
+  leave the centre close in angle therefore get two readable labels instead of one over the other. A
+  chip near the pane's edge is nudged inside rather than clipped, and one whose line has been panned
+  clear out of the pane is not drawn at all.
+* Chips are placed when the view **comes to rest**, not on every frame: at most `GRAPH_CHIP_LIMIT`
+  (36) of them, for the edges the pane shows, with the obstacles binned in a grid so a candidate
+  corner asks only about the cells it lands on. While the view pans, the placement made at rest slides
+  with the picture (a pan moves everything, chips included); while it zooms, the chips wait — a box
+  measured at one scale is not the box at another — and reappear when it settles.
 * A predicate wider than 84 dp of text is ellipsised; the whole of it is on a tooltip, so shortening
   costs a hover and not the text. Ten neighbours and eleven edges still read at the default window
   size: each chip takes its own line where it can and its own lane where it cannot, and stays inside
@@ -253,9 +270,18 @@ to the note it came from. No drawing and no hit testing is left in it.
 * The palette is derived from the tokens, never invented: the accent, then the accent taken towards
   `textPrimary`, `textSecondary`, `dangerText` and `borderStrong`, sampled across the kinds on screen
   so a graph with more kinds than usual still tells them apart. The legend names every kind drawn.
-* Every title is a real element, not paint: it is a focus target with the note's own name, opens the
-  note when clicked or activated, and raises the same edges when hovered. The full title of the node
-  under the pointer is a card in the pane's corner, because a label is ellipsised to 96 dp.
+* A title is paint, laid out once by the text measurer and drawn where the geometry puts it, but it
+  is still a target: a click on a name opens its node and hovering a name raises its edges, because
+  the canvas asks the model which label box the pointer is in. The full title of the node under the
+  pointer is a card in the pane's corner, because a label is ellipsised to 96 dp.
+* A name is drawn only where it does not land on one already drawn: at a whole vault, fifteen thousand
+  fixed-size names are a smear, and eight hundred readable ones are the picture. The test is an
+  occupancy grid at 8 dp taken in node order, so the focused note keeps its name first; at a
+  neighbourhood of a dozen notes nothing is culled and the pane looks exactly as it did.
+* Keyboard and screen reader reach every node without an element per node: `Tab` and `Shift`+`Tab`
+  walk the nodes (a ring marks the one the cursor is on), `Enter` or `Space` opens it, `Escape` drops
+  the cursor, and each node is a named accessibility action on the canvas itself. The tooltip for a
+  shortened predicate follows the pointer on the canvas rather than belonging to a chip element.
 * Pan and zoom: drag to pan, wheel or pinch to zoom around the pointer, `← ↑ → ↓` to pan and `=`/`-`
   to zoom from the keyboard, `0` to reset; a **Reset view** button, a `−` and a `+` are real focus
   targets, and the canvas publishes a scroll action so the view can be moved without a pointer at all.
