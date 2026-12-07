@@ -107,6 +107,38 @@ fn restores_graph_from_markdown_after_an_external_edit() {
 }
 
 #[test]
+fn new_names_the_file_after_the_title_as_it_was_written() {
+    let workspace = tempdir().unwrap();
+    let root = workspace.path();
+
+    // Capitals, spaces and accents are the title, so they are the file name.
+    let first = successful(run(root, &["new", "Reunión de Equipo"]));
+    assert!(
+        first.trim().ends_with("Reunión de Equipo.md"),
+        "{first}"
+    );
+    assert!(root.join("Reunión de Equipo.md").is_file());
+
+    // The name is taken, so the next one is numbered beside it and nothing is overwritten.
+    let second = successful(run(root, &["new", "Reunión de Equipo"]));
+    assert!(
+        second.trim().ends_with("Reunión de Equipo 1.md"),
+        "{second}"
+    );
+    assert!(root.join("Reunión de Equipo 1.md").is_file());
+
+    // A title nothing can be made of is still refused, and writes nothing.
+    let refused = run(root, &["new", "???"]);
+    assert!(!refused.status.success());
+    assert!(
+        String::from_utf8_lossy(&refused.stderr).contains("A note title needs a letter or a number"),
+        "{}",
+        String::from_utf8_lossy(&refused.stderr)
+    );
+    assert_eq!(fs::read_dir(root).unwrap().count(), 2, "only the two notes");
+}
+
+#[test]
 fn queries_the_sample_graph_and_intersects_typed_targets() {
     let example = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/profile-tailors");
     assert_eq!(
@@ -604,36 +636,36 @@ fn rename_names_the_file_after_the_title_and_rewrites_the_links_to_it() {
         "",
         "a rename that fixes every link has nothing to warn about"
     );
-    assert_eq!(successful(output).trim(), "kotlin-jvm.md");
+    assert_eq!(successful(output).trim(), "Kotlin JVM.md");
     assert!(!root.join("k1.md").exists(), "the file is named after the title");
     assert_eq!(
-        fs::read_to_string(root.join("kotlin-jvm.md")).unwrap(),
+        fs::read_to_string(root.join("Kotlin JVM.md")).unwrap(),
         "---\nid: kotlin\ntitle: Kotlin JVM\nstatus: active\n---\n\nCuerpo.\n"
     );
     assert_eq!(
         fs::read_to_string(root.join("cortex.md")).unwrap(),
-        "---\ntitle: Cortex\n---\n\nUsa [[kotlin-jvm]].\n"
+        "---\ntitle: Cortex\n---\n\nUsa [[Kotlin JVM]].\n"
     );
 
     // `--json` publishes the same answer the protocol does, the rewritten notes included.
     let json = successful(run(root, &["--json", "rename", "Kotlin JVM", "Kotlin VM"]));
     let payload: serde_json::Value = serde_json::from_str(&json).unwrap();
     assert_eq!(payload["title"], "Kotlin VM");
-    assert_eq!(payload["path"], "kotlin-vm.md");
-    assert_eq!(payload["previous_path"], "kotlin-jvm.md");
+    assert_eq!(payload["path"], "Kotlin VM.md");
+    assert_eq!(payload["previous_path"], "Kotlin JVM.md");
     assert_eq!(payload["rewritten"], 1);
     assert_eq!(payload["rewritten_paths"], serde_json::json!(["cortex.md"]));
     assert_eq!(payload["broken_links"], 0);
     assert_eq!(
         fs::read_to_string(root.join("cortex.md")).unwrap(),
-        "---\ntitle: Cortex\n---\n\nUsa [[kotlin-vm]].\n"
+        "---\ntitle: Cortex\n---\n\nUsa [[Kotlin VM]].\n"
     );
 
     // An empty title is refused with a nonzero exit code and the file is untouched.
     let blank = run(root, &["rename", "Kotlin VM", "   "]);
     assert!(!blank.status.success());
     assert!(String::from_utf8_lossy(&blank.stderr).contains("A note needs a title"));
-    assert!(fs::read_to_string(root.join("kotlin-vm.md"))
+    assert!(fs::read_to_string(root.join("Kotlin VM.md"))
         .unwrap()
         .contains("title: Kotlin VM"));
 }

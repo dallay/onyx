@@ -309,7 +309,7 @@ enum class NotePaneMode {
  * **Creating and jumping.** [createNote] writes a new note through the engine and opens it, so the
  * vault is the only place the note ever lives; a blank title is refused in [createError] before any
  * request, and a title another note already has is not an error because the engine names the new
- * file `<name>-2.md` instead of replacing the one already there. The quick switcher ([openQuickSwitcher], [updateQuickSwitcherQuery]) asks the engine's
+ * file `<name> 1.md` instead of replacing the one already there. The quick switcher ([openQuickSwitcher], [updateQuickSwitcherQuery]) asks the engine's
  * own `search` behind a short debounce, and only the newest query may publish: a slow answer for a
  * query the user already left is dropped instead of filling the list.
  *

@@ -39,13 +39,13 @@ class RenameDeleteEndToEndJvmTest {
 
                 assertEquals("Alpine ridge", renamed.title)
                 assertEquals("alpine", renamed.id, "the id is not rewritten")
-                assertEquals("alpine-ridge.md", renamed.path, "the file is named after the title")
+                assertEquals("Alpine ridge.md", renamed.path, "the file is named after the title")
                 assertEquals("a1.md", renamed.previousPath)
                 assertEquals(1, renamed.rewritten, "the one note that linked here")
                 assertEquals(listOf("other.md"), renamed.rewrittenPaths)
                 assertEquals(0, renamed.brokenLinks, "every reference was rewritten")
                 // Only the title line moved: the id, the type, the status and the body are kept.
-                val renamedFile = vault.resolve("alpine-ridge.md")
+                val renamedFile = vault.resolve("Alpine ridge.md")
                 assertFalse(Files.exists(note), "the old file is gone")
                 val onDisk = Files.readString(renamedFile)
                 assertEquals(FRONTMATTER_RENAMED + "\nBody text.\n", onDisk)
@@ -56,9 +56,9 @@ class RenameDeleteEndToEndJvmTest {
 
                 val deleted = client.delete("Alpine ridge")
 
-                assertEquals("alpine-ridge.md", deleted.path)
+                assertEquals("Alpine ridge.md", deleted.path)
                 assertTrue(deleted.trashed.startsWith(".trash/"), deleted.trashed)
-                assertTrue(deleted.trashed.endsWith("-alpine-ridge.md"), deleted.trashed)
+                assertTrue(deleted.trashed.endsWith("-Alpine ridge.md"), deleted.trashed)
                 assertFalse(Files.exists(renamedFile), "the note left the notes root")
                 // The bytes are untouched, in a dot-directory the indexer never reads.
                 val trashed = vault.resolve(deleted.trashed)
@@ -88,20 +88,20 @@ class RenameDeleteEndToEndJvmTest {
         ).use { transport ->
             OnyxClient(transport).use { client ->
                 val first = client.create("Kotlin JVM")
-                assertEquals("kotlin-jvm.md", first.path, "the file is named after the title")
+                assertEquals("Kotlin JVM.md", first.path, "the file is named after the title")
                 assertEquals("Kotlin JVM", first.title)
-                assertTrue(Files.exists(vault.resolve("notes/kotlin-jvm.md")))
+                assertTrue(Files.exists(vault.resolve("notes/Kotlin JVM.md")))
 
                 // The title is taken, so the next file is numbered instead of replacing the first.
                 val second = client.create("Kotlin JVM")
-                assertEquals("kotlin-jvm-2.md", second.path)
+                assertEquals("Kotlin JVM 1.md", second.path)
                 assertEquals("Kotlin JVM", second.title)
                 assertEquals(
-                    listOf("kotlin-jvm-2.md", "kotlin-jvm.md"),
+                    listOf("Kotlin JVM 1.md", "Kotlin JVM.md"),
                     client.list().notes.map { it.path }.sorted(),
                 )
                 assertTrue(
-                    Files.readString(vault.resolve("notes/kotlin-jvm.md")).contains("title: Kotlin JVM"),
+                    Files.readString(vault.resolve("notes/Kotlin JVM.md")).contains("title: Kotlin JVM"),
                     "the first note is still there",
                 )
 
@@ -157,7 +157,7 @@ class RenameDeleteEndToEndJvmTest {
             title: Other
             ---
 
-            Links [[alpine-ridge]].
+            Links [[Alpine ridge]].
         """.trimIndent() + "\n"
     }
 }

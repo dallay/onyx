@@ -111,10 +111,10 @@ class OnyxClient(private val transport: EngineTransport) : AutoCloseable {
      * Creates a note with [title], an optional [type], optional [tags] and an optional [body].
      *
      * The engine writes the file through the same path its `new` command uses: named after the
-     * title (lowercase, accents folded, unsafe characters collapsed into `-`) inside the notes root,
-     * written atomically, with the id, title, type and tags in its frontmatter. A title another note
-     * already has is not an error: the second note becomes `<name>-2.md` instead of replacing the
-     * first, so nothing is ever overwritten.
+     * title as it was written — case, spaces and accents kept, with only the characters a file name
+     * cannot hold dropped — inside the notes root, written atomically, with the id, title, type and
+     * tags in its frontmatter. A title another note already has is not an error: the second note
+     * becomes `<name> 1.md` instead of replacing the first, so nothing is ever overwritten.
      *
      * The answer is the created note in the same shape [show] returns, read from the file that was
      * just written, so the caller can open it without a second query. A missing `type` becomes

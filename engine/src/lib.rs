@@ -480,7 +480,7 @@ impl Vault {
         if title.is_empty() {
             return Err("A note needs a title".into());
         }
-        let slug = note_file_name(title)?;
+        let file_name = note_file_name(title)?;
         self.refresh()?;
 
         // Everything the rename needs from the vault before it writes anything: which note it is,
@@ -489,7 +489,7 @@ impl Vault {
             let graph = self.graph();
             let index = graph.resolve(reference)?;
             let previous_path = graph.notes[index].relative_path.clone();
-            let new_path = free_note_path(&self.root, graph, &previous_path, &slug)?;
+            let new_path = free_note_path(&self.root, graph, &previous_path, &file_name)?;
             let new_stem = stem_of(&new_path);
             let mut pending: Vec<(String, String)> = Vec::new();
             for (position, note) in graph.notes.iter().enumerate() {
@@ -654,23 +654,23 @@ pub struct Renamed {
     pub broken_links: usize,
 }
 
-/// Where a note's file goes when it is renamed after [slug], and what an existing name wins.
+/// Where a note's file goes when it is renamed after [name], and what an existing name wins.
 ///
 /// The new name sits beside the old one, so a renamed note never changes folder. A name another
-/// note or another file already holds is not taken: the same `-2`, `-3` … numbering a create uses
+/// note or another file already holds is not taken: the same ` 1`, ` 2` … numbering a create uses
 /// asks for the next free one, and a name that is already the note's own is left alone.
 fn free_note_path(
     root: &Path,
     graph: &Graph,
     previous_path: &str,
-    slug: &str,
+    name: &str,
 ) -> Result<String> {
     let directory = match previous_path.rfind('/') {
         Some(slash) => &previous_path[..=slash],
         None => "",
     };
     for attempt in 0..MAX_NAME_ATTEMPTS {
-        let candidate = format!("{directory}{}", file_with_number(slug, attempt));
+        let candidate = format!("{directory}{}", file_with_number(name, attempt));
         if candidate == previous_path {
             return Ok(candidate);
         }
@@ -683,7 +683,7 @@ fn free_note_path(
             return Ok(candidate);
         }
     }
-    Err(format!("Cannot find a free file name for {slug:?}").into())
+    Err(format!("Cannot find a free file name for {name:?}").into())
 }
 
 /// The name [name] becomes after a note's file is renamed to [new_stem].
@@ -924,7 +924,7 @@ pub fn create_note_at(
 /// Move [temporary] into [root] as `<file_name>.md`, adding a number until nothing is there.
 ///
 /// A note never replaces another one: the first `file_name.md` wins, the next becomes
-/// `file_name-2.md`, then `file_name-3.md`, and so on. The write is still a rename of a synced
+/// `file_name 1.md`, then `file_name 2.md`, and so on. The write is still a rename of a synced
 /// temporary file, so a create is either on disk whole or not at all.
 fn persist_named(
     mut temporary: NamedTempFile,
@@ -948,105 +948,76 @@ fn persist_named(
 /// How many numbered spellings of one name a create or a rename will try before giving up.
 const MAX_NAME_ATTEMPTS: u32 = 10_000;
 
-/// `<name>.md` for the first attempt, `<name>-2.md`, `<name>-3.md` … for the ones after it.
+/// `<name>.md` for the first attempt, `<name> 1.md`, `<name> 2.md` … for the ones after it.
 fn file_with_number(name: &str, attempt: u32) -> String {
     match attempt {
         0 => format!("{name}.md"),
-        number => format!("{name}-{}.md", number + 1),
+        number => format!("{name} {number}.md"),
     }
 }
 
 /// The file name a title asks for, or the refusal that says why no file can carry it.
+///
+/// The one rule `new`, `create` and `rename` share: a title that cannot name a file a note can be
+/// read back from is refused here, before anything is written.
 fn note_file_name(title: &str) -> Result<String> {
-    slug(title).ok_or_else(|| "A note title needs a letter or a number".into())
+    let name = note_name(title).ok_or("A note title needs a letter or a number")?;
+    // The indexer skips every hidden entry, so a name that starts with a dot would be a note the
+    // vault writes and can never see again. A dot inside the name is part of the title.
+    if name.starts_with('.') {
+        return Err(format!(
+            "A note title cannot begin with a dot: {name:?} names a hidden file, which the vault does not index"
+        )
+        .into());
+    }
+    Ok(name)
 }
 
-/// The longest file name, in characters, that a title becomes.
-const SLUG_MAX_CHARS: usize = 64;
-
-/// The file name a title becomes: lowercase, accents folded, everything that is not a letter or a
-/// digit collapsed into a single `-` and trimmed, capped at [`SLUG_MAX_CHARS`].
+/// The longest file name, in bytes, that a title becomes.
 ///
-/// `None` when the title holds nothing a file name can be made of, so an empty or all-punctuation
-/// title is refused instead of becoming a meaningless `-.md`.
-pub fn slug(title: &str) -> Option<String> {
-    let mut slug = String::with_capacity(title.len());
-    let mut separator = false;
-    for character in title.chars() {
-        let folded = match character {
-            'æ' | 'Æ' => "ae".to_owned(),
-            'œ' | 'Œ' => "oe".to_owned(),
-            'ß' => "ss".to_owned(),
-            'þ' | 'Þ' => "th".to_owned(),
-            other => fold_accent(other).unwrap_or(other).to_lowercase().collect(),
-        };
-        for character in folded.chars() {
-            if character.is_alphanumeric() {
-                if separator && !slug.is_empty() {
-                    slug.push('-');
-                }
-                separator = false;
-                slug.push(character);
-            } else {
-                separator = true;
-            }
+/// Every platform caps one file name component at 255: 255 bytes on Linux and macOS, 255 UTF-16
+/// units on Windows, which a UTF-8 name of this length never exceeds. With `.md` and a collision
+/// number added, a name this long stays under every one of them.
+const NAME_MAX_BYTES: usize = 200;
+
+/// The file name a title becomes: the title itself, trimmed, with only the characters a file name
+/// cannot hold dropped, and its trailing dots and spaces trimmed, capped at [`NAME_MAX_BYTES`]
+/// bytes.
+///
+/// Case, spaces, accents and non-Latin scripts are kept exactly as they were written, the way a
+/// note is named in Obsidian. `None` when nothing is left to name a file — an empty title, or one
+/// made only of characters a file name cannot hold — or when what is left holds no letter and no
+/// digit, so a title of `!!!` is refused instead of becoming a meaningless `!!!.md`.
+fn note_name(title: &str) -> Option<String> {
+    let mut name = String::with_capacity(title.len());
+    for character in title.trim().chars() {
+        if !forbidden_in_file_name(character) {
+            name.push(character);
         }
     }
-    if slug.chars().count() > SLUG_MAX_CHARS {
-        slug = slug.chars().take(SLUG_MAX_CHARS).collect();
-        while slug.ends_with('-') {
-            slug.pop();
-        }
-    }
-    (!slug.is_empty()).then_some(slug)
+    let name = cap_name(name.trim_end_matches(['.', ' ']));
+    name.chars().any(char::is_alphanumeric).then_some(name)
 }
 
-/// The ASCII spelling of an accented Latin letter, or `None` for every other character.
-///
-/// Latin-1 Supplement and Latin Extended-A cover the names a note realistically carries, and a
-/// table keeps the engine free of a Unicode normalisation dependency for one file name.
-fn fold_accent(character: char) -> Option<char> {
-    Some(match character {
-        'à' | 'á' | 'â' | 'ã' | 'ä' | 'å' | 'ā' | 'ă' | 'ą' => 'a',
-        'À' | 'Á' | 'Â' | 'Ã' | 'Ä' | 'Å' | 'Ā' | 'Ă' | 'Ą' => 'a',
-        'ç' | 'ć' | 'ĉ' | 'ċ' | 'č' => 'c',
-        'Ç' | 'Ć' | 'Ĉ' | 'Ċ' | 'Č' => 'c',
-        'ď' | 'đ' | 'ð' => 'd',
-        'Ď' | 'Đ' | 'Ð' => 'd',
-        'è' | 'é' | 'ê' | 'ë' | 'ē' | 'ĕ' | 'ė' | 'ę' | 'ě' => 'e',
-        'È' | 'É' | 'Ê' | 'Ë' | 'Ē' | 'Ĕ' | 'Ė' | 'Ę' | 'Ě' => 'e',
-        'ĝ' | 'ğ' | 'ġ' | 'ģ' => 'g',
-        'Ĝ' | 'Ğ' | 'Ġ' | 'Ģ' => 'g',
-        'ĥ' | 'ħ' => 'h',
-        'Ĥ' | 'Ħ' => 'h',
-        'ì' | 'í' | 'î' | 'ï' | 'ĩ' | 'ī' | 'ĭ' | 'į' | 'ı' => 'i',
-        'Ì' | 'Í' | 'Î' | 'Ï' | 'Ĩ' | 'Ī' | 'Ĭ' | 'Į' | 'İ' => 'i',
-        'ĵ' => 'j',
-        'Ĵ' => 'j',
-        'ķ' => 'k',
-        'Ķ' => 'k',
-        'ĺ' | 'ļ' | 'ľ' | 'ł' => 'l',
-        'Ĺ' | 'Ļ' | 'Ľ' | 'Ł' => 'l',
-        'ñ' | 'ń' | 'ņ' | 'ň' | 'ŉ' => 'n',
-        'Ñ' | 'Ń' | 'Ņ' | 'Ň' => 'n',
-        'ò' | 'ó' | 'ô' | 'õ' | 'ö' | 'ø' | 'ō' | 'ŏ' | 'ő' => 'o',
-        'Ò' | 'Ó' | 'Ô' | 'Õ' | 'Ö' | 'Ø' | 'Ō' | 'Ŏ' | 'Ő' => 'o',
-        'ŕ' | 'ŗ' | 'ř' => 'r',
-        'Ŕ' | 'Ŗ' | 'Ř' => 'r',
-        'ś' | 'ŝ' | 'ş' | 'š' | 'ſ' => 's',
-        'Ś' | 'Ŝ' | 'Ş' | 'Š' => 's',
-        'ţ' | 'ť' | 'ŧ' => 't',
-        'Ţ' | 'Ť' | 'Ŧ' => 't',
-        'ù' | 'ú' | 'û' | 'ü' | 'ũ' | 'ū' | 'ŭ' | 'ů' | 'ű' | 'ų' => 'u',
-        'Ù' | 'Ú' | 'Û' | 'Ü' | 'Ũ' | 'Ū' | 'Ŭ' | 'Ů' | 'Ű' | 'Ų' => 'u',
-        'ŵ' => 'w',
-        'Ŵ' => 'w',
-        'ý' | 'ÿ' | 'ŷ' => 'y',
-        'Ý' | 'Ÿ' | 'Ŷ' => 'y',
-        'ź' | 'ż' | 'ž' => 'z',
-        'Ź' | 'Ż' | 'Ž' => 'z',
-        _ => return None,
-    })
+/// Whether [character] is one a file name cannot carry on Windows, macOS or Linux.
+fn forbidden_in_file_name(character: char) -> bool {
+    matches!(
+        character,
+        '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|'
+    ) || character.is_control()
+}
+
+/// [name] cut to at most [`NAME_MAX_BYTES`] bytes, on a character boundary, without a trailing dot
+/// or space left at the end.
+fn cap_name(name: &str) -> String {
+    if name.len() <= NAME_MAX_BYTES {
+        return name.to_owned();
+    }
+    let mut end = NAME_MAX_BYTES;
+    while !name.is_char_boundary(end) {
+        end -= 1;
+    }
+    name[..end].trim_end_matches(['.', ' ']).to_owned()
 }
 
 pub fn normalize(text: &str) -> String {
@@ -2256,24 +2227,74 @@ Proyecto SaaS renovado.
     }
 
     #[test]
-    fn a_title_becomes_a_file_name_and_punctuation_alone_does_not() {
-        assert_eq!(slug("Kotlin JVM").as_deref(), Some("kotlin-jvm"));
+    fn a_title_becomes_a_file_name_as_it_was_written() {
+        // Case, spaces and accents are what the title was: nothing is folded or lowercased.
+        assert_eq!(note_file_name("Kotlin JVM").unwrap(), "Kotlin JVM");
         assert_eq!(
-            slug("  Diseño Ágil: café & código / 2024  ").as_deref(),
-            Some("diseno-agil-cafe-codigo-2024")
+            note_file_name("Reunión de Equipo").unwrap(),
+            "Reunión de Equipo"
         );
-        assert_eq!(slug("A--b___c").as_deref(), Some("a-b-c"));
-        assert_eq!(slug("Ring of Æsir").as_deref(), Some("ring-of-aesir"));
-        // Nothing a file name can be made of is refused, not slugged into `-.md`.
-        assert_eq!(slug(""), None);
-        assert_eq!(slug("   "), None);
-        assert_eq!(slug("!!! ?? --"), None);
-        // The cap keeps a file name usable and never ends it on the separator.
-        let capped = slug(&format!("{}-tail", "a".repeat(200))).unwrap();
-        assert_eq!(capped.chars().count(), SLUG_MAX_CHARS);
-        // A cap that lands on a separator trims it instead of ending the name with `-`.
-        let split = slug(&format!("{}-b", "a".repeat(SLUG_MAX_CHARS - 1))).unwrap();
-        assert_eq!(split.chars().count(), SLUG_MAX_CHARS - 1);
+        assert_eq!(note_file_name("Ring of Æsir").unwrap(), "Ring of Æsir");
+        // Only the ends are trimmed; the spacing inside is exactly what the title asked for.
+        assert_eq!(
+            note_file_name("  Dos  espacios  ").unwrap(),
+            "Dos  espacios"
+        );
+        // Every character a file name cannot hold is dropped, and nothing else is touched.
+        assert_eq!(
+            note_file_name("A/B\\C:D*E?F\"G<H>I|J").unwrap(),
+            "ABCDEFGHIJ"
+        );
+        assert_eq!(
+            note_file_name("Diseño Ágil: café & código / 2024").unwrap(),
+            "Diseño Ágil café & código  2024"
+        );
+        assert_eq!(note_file_name("Tab\there").unwrap(), "Tabhere");
+        // A trailing dot or space is not part of a name on every platform, so it is trimmed.
+        assert_eq!(note_file_name("Cierre.").unwrap(), "Cierre");
+        assert_eq!(note_file_name("Cierre . . ").unwrap(), "Cierre");
+        // A non-Latin title keeps its own script.
+        assert_eq!(note_file_name("日本語のノート").unwrap(), "日本語のノート");
+        assert_eq!(note_file_name("ملاحظة").unwrap(), "ملاحظة");
+        // A dot inside the name is part of the title; only one at the front is refused.
+        assert_eq!(note_file_name("Kotlin 1.8").unwrap(), "Kotlin 1.8");
+        assert_eq!(note_file_name("v1.2 notas").unwrap(), "v1.2 notas");
+        assert_eq!(
+            note_file_name(".NET").err().unwrap().to_string(),
+            "A note title cannot begin with a dot: \".NET\" names a hidden file, which the vault does not index"
+        );
+        // Dropping the escape before the dot leaves the same hidden name, and is refused alike.
+        assert!(note_file_name("/.NET").is_err());
+        // Nothing nameable is still refused, never written as `-.md`.
+        assert_eq!(
+            note_file_name("").err().unwrap().to_string(),
+            "A note title needs a letter or a number"
+        );
+        assert!(note_file_name("   ").is_err());
+        assert!(note_file_name("???").is_err());
+        assert!(note_file_name("!!! ?? --").is_err());
+    }
+
+    #[test]
+    fn a_long_title_is_capped_in_bytes_without_splitting_a_character() {
+        // The cap counts the bytes every filesystem limits, so a long name stays writable.
+        let plain = note_file_name(&"a".repeat(500)).unwrap();
+        assert_eq!(plain.len(), NAME_MAX_BYTES);
+        // A cap that lands inside a multi-byte character steps back to its boundary.
+        let accented = note_file_name(&"é".repeat(200)).unwrap();
+        assert_eq!(accented.len(), NAME_MAX_BYTES);
+        assert_eq!(accented.chars().count(), NAME_MAX_BYTES / 2);
+        // A cap that lands on a trailing dot trims it instead of ending the name with one.
+        let dotted = note_file_name(&format!("{}.tail", "a".repeat(NAME_MAX_BYTES - 1))).unwrap();
+        assert_eq!(dotted.len(), NAME_MAX_BYTES - 1);
+        assert!(!dotted.ends_with('.'));
+    }
+
+    #[test]
+    fn a_taken_name_is_numbered_after_the_name_it_never_replaces() {
+        assert_eq!(file_with_number("Note", 0), "Note.md");
+        assert_eq!(file_with_number("Note", 1), "Note 1.md");
+        assert_eq!(file_with_number("Note", 2), "Note 2.md");
     }
 
     #[test]

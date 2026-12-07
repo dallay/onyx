@@ -33,7 +33,7 @@ La demo incluye seis notas y seis relaciones. Profile Tailors y Cortex usan Kotl
 ./target/debug/onyx -w /tmp/onyx-demo graph "Mi proyecto"
 ```
 
-`new` crea la nota en la raíz de notas con el nombre de archivo que dicta el título y le asigna un ID persistente; si el directorio no existe, lo crea, y es el único comando que lo hace. El nombre es el título en minúsculas, con los acentos desplegados y todo lo que no sea una letra o un dígito reducido a un `-` (sin repetirlos ni dejarlos en los extremos), recortado a 64 caracteres: `Kotlin JVM` escribe `kotlin-jvm.md` y `Diseño Ágil: café & código / 2024` escribe `diseno-agil-cafe-codigo-2024.md`. Un título que no deja nada con lo que nombrar el archivo —vacío o solo signos— se rechaza con `Error: A note title needs a letter or a number` y no escribe nada. Si el nombre ya existe no se sobrescribe nada: la nota siguiente es `kotlin-jvm-2.md`, después `kotlin-jvm-3.md`, y así sucesivamente. Con `--notes-root <DIR>` la nota nace dentro de ese subdirectorio, que también se crea si falta. `edit` abre el Markdown desde esa misma raíz en el ejecutable indicado por `--editor`, `VISUAL` o `EDITOR`, con `vi` como valor por defecto. Si el editor necesita argumentos, puedes pasar la ruta de un script que lo invoque. También puedes editar los archivos directamente. Para crear una relación en una nota existente, añádela al campo `relations` y guarda el archivo.
+`new` crea la nota en la raíz de notas con el nombre de archivo que dicta el título y le asigna un ID persistente; si el directorio no existe, lo crea, y es el único comando que lo hace. El nombre es el título tal como se escribió, recortado en los extremos y sin ningún otro cambio: se conservan las mayúsculas, los espacios, los acentos y cualquier alfabeto, así que `Reunión de Equipo` escribe `Reunión de Equipo.md` y `日本語のノート` escribe `日本語のノート.md`. Solo desaparecen los caracteres que ningún sistema de archivos admite —`/`, `\`, `:`, `*`, `?`, `"`, `<`, `>`, `|` y los de control— y un punto o un espacio final, que no forma parte de un nombre en todas las plataformas: `Diseño Ágil: café & código / 2024` escribe `Diseño Ágil café & código  2024.md` y `Cierre.` escribe `Cierre.md`. Los acentos ya no se despliegan ni se recorta nada más: un espacio doble del título sigue siendo un espacio doble. El nombre se limita a 200 bytes de UTF-8, sin partir un carácter, para que con `.md` y un número de colisión siga por debajo del límite de 255 que imponen APFS, ext4 y NTFS. Un título que no deja nada con lo que nombrar el archivo —vacío, solo caracteres prohibidos o sin ninguna letra ni ningún número— se rechaza con `Error: A note title needs a letter or a number` y no escribe nada. Un título que empieza por un punto también se rechaza, con `Error: A note title cannot begin with a dot: ".NET" names a hidden file, which the vault does not index`, porque el indexador ignora todo lo que empieza por un punto: nombrar así la nota escribiría un archivo que el vault no vuelve a ver. Los puntos interiores no son un problema: `Kotlin 1.8` escribe `Kotlin 1.8.md`. Si el nombre ya existe no se sobrescribe nada: la nota siguiente es `Kotlin JVM 1.md`, después `Kotlin JVM 2.md`, y así sucesivamente. Con `--notes-root <DIR>` la nota nace dentro de ese subdirectorio, que también se crea si falta. `edit` abre el Markdown desde esa misma raíz en el ejecutable indicado por `--editor`, `VISUAL` o `EDITOR`, con `vi` como valor por defecto. Si el editor necesita argumentos, puedes pasar la ruta de un script que lo invoque. También puedes editar los archivos directamente. Para crear una relación en una nota existente, añádela al campo `relations` y guarda el archivo.
 
 ```markdown
 ---
@@ -126,20 +126,20 @@ printf 'Cuerpo nuevo.\n' | ./target/debug/onyx -w /tmp/onyx-demo set-body "Mi pr
 
 ```sh
 ./target/debug/onyx -w /tmp/onyx-demo rename "Mi proyecto" "Mi primer proyecto"
-# mi-primer-proyecto.md
+# Mi primer proyecto.md
 ```
 
-El nombre nuevo sigue la misma regla que `new`, y nunca pisa un archivo que ya exista: `kotlin-jvm.md` pasa a `kotlin-jvm-2.md` si el primero está ocupado. El nombre se resuelve dentro de la carpeta de la nota, así que un renombrado nunca la mueve de sitio. El `id` no cambia nunca: sigue siendo la referencia estable que el frontmatter guarda.
+El nombre nuevo sigue la misma regla que `new`, y nunca pisa un archivo que ya exista: `Kotlin JVM.md` pasa a `Kotlin JVM 1.md` si el primero está ocupado. El nombre se resuelve dentro de la carpeta de la nota, así que un renombrado nunca la mueve de sitio. El `id` no cambia nunca: sigue siendo la referencia estable que el frontmatter guarda.
 
-Los enlaces que se reescriben son los que **resolvían a esta nota antes del renombrado**, en el cuerpo y en el `target` de las `relations` del frontmatter, en cualquiera de sus formas: `[[Kotlin]]`, `[[Kotlin|el lenguaje]]` (el alias se conserva), `[[Kotlin#Uso]]` y `[[Kotlin^bloque]]` (el sufijo se conserva), y también cuando el destino es una ruta o el nombre del archivo sin extensión (`[[tech/kotlin]]` pasa a `[[tech/kotlin-jvm]]`). Un `[[Kotlin]]` que apuntaba a otra nota, o que ya estaba roto, no se toca: solo cambia lo que resolvía aquí. Los enlaces se editan como texto, nunca reconstruyendo el documento, así que las claves que el motor no modela, los finales de línea (incluido CRLF) y el formato del cuerpo quedan byte a byte como estaban. Los `[[enlaces]]` dentro de un bloque de código o entre acentos graves tampoco se tocan, igual que en el grafo.
+Los enlaces que se reescriben son los que **resolvían a esta nota antes del renombrado**, en el cuerpo y en el `target` de las `relations` del frontmatter, en cualquiera de sus formas: `[[Kotlin]]`, `[[Kotlin|el lenguaje]]` (el alias se conserva), `[[Kotlin#Uso]]` y `[[Kotlin^bloque]]` (el sufijo se conserva), y también cuando el destino es una ruta o el nombre del archivo sin extensión (`[[tech/Kotlin]]` pasa a `[[tech/Kotlin JVM]]`). Un `[[Kotlin]]` que apuntaba a otra nota, o que ya estaba roto, no se toca: solo cambia lo que resolvía aquí. Los enlaces se editan como texto, nunca reconstruyendo el documento, así que las claves que el motor no modela, los finales de línea (incluido CRLF) y el formato del cuerpo quedan byte a byte como estaban. Los `[[enlaces]]` dentro de un bloque de código o entre acentos graves tampoco se tocan, igual que en el grafo.
 
 El renombrado escribe primero el archivo movido y después las notas que lo enlazan. Si una escritura falla, se detiene y responde con la lista exacta de lo que sí cambió y lo que no, para que un renombrado a medias nunca sea silencioso:
 
 ```
-Error: Rename stopped: Permission denied (os error 13). The note is kotlin-jvm.md (was k1.md). Changed: kotlin-jvm.md; not changed: cortex.md, profile.md
+Error: Rename stopped: Permission denied (os error 13). The note is Kotlin JVM.md (was k1.md). Changed: Kotlin JVM.md; not changed: cortex.md, profile.md
 ```
 
-Una nota sin `title` en el frontmatter no recibe la clave: su título es el nombre del archivo, que es justo lo que el renombrado cambia, así que el archivo se mueve y su bloque queda intacto. Una nota nombrada con un uuid sigue funcionando sin tocarla y gana un nombre propio la primera vez que se renombra. Un título vacío se rechaza con `Error: A note needs a title`, y uno sin letras ni números con `Error: A note title needs a letter or a number`; en los dos casos no se escribe nada.
+Una nota sin `title` en el frontmatter no recibe la clave: su título es el nombre del archivo, que es justo lo que el renombrado cambia, así que el archivo se mueve y su bloque queda intacto. Una nota nombrada con un uuid sigue funcionando sin tocarla y gana un nombre propio la primera vez que se renombra. Un título vacío se rechaza con `Error: A note needs a title`, uno sin letras ni números con `Error: A note title needs a letter or a number` y uno que empieza por un punto con `Error: A note title cannot begin with a dot: ...`, la misma regla que aplica `new`; en todos los casos no se escribe nada.
 
 `broken_links` sigue existiendo y cuenta las notas que tienen un enlace al nombre nuevo que aun así no resuelve —una ambigüedad con otra nota, por ejemplo—; cuando el renombrado puede reescribirlo todo vale `0`, y en la CLI el aviso `Warning: ...` solo aparece si no lo es.
 
@@ -147,7 +147,7 @@ Una nota sin `title` en el frontmatter no recibe la clave: su título es el nomb
 
 ```sh
 ./target/debug/onyx -w /tmp/onyx-demo delete "Mi primer proyecto"
-# .trash/2026-06-01T120000-mi-primer-proyecto.md
+# .trash/2026-06-01T120000-Mi primer proyecto.md
 ```
 
 Se rechazan las rutas que se salen de la raíz de notas y una raíz de notas que quede fuera del vault, porque mover una nota a un vault del que no salió no es un borrado. Con `--json`, los dos comandos publican el mismo objeto que el protocolo (ver más abajo).
@@ -170,7 +170,7 @@ Tras guardar, la caché de esa nota se invalida antes de reindexar, así que una
 
 ```json
 {"id": 9, "ok": true, "result": {"id": "mi-proyecto", "title": "Mi primer proyecto", "kind": "Project",
-  "path": "mi-primer-proyecto.md", "previous_path": "mi-proyecto.md", "tags": ["backend"],
+  "path": "Mi primer proyecto.md", "previous_path": "Mi proyecto.md", "tags": ["backend"],
   "source": "---\nid: mi-proyecto\n...", "links": [], "frontmatter": {},
   "rewritten": 2, "rewritten_paths": ["cortex.md", "profile.md"], "broken_links": 0, "warnings": []}}
 ```
@@ -184,7 +184,7 @@ La respuesta publica `id`, `title`, `kind`, `path`, `tags`, `source`, `links`, `
 ```
 
 ```json
-{"id": 10, "ok": true, "result": {"path": "mi-proyecto.md", "trashed": ".trash/2026-06-01T120000-mi-proyecto.md", "warnings": []}}
+{"id": 10, "ok": true, "result": {"path": "Mi proyecto.md", "trashed": ".trash/2026-06-01T120000-Mi proyecto.md", "warnings": []}}
 ```
 
 El archivo conserva sus bytes; solo cambia de sitio. La nota desaparece del árbol, del grafo y de la búsqueda en la misma respuesta, porque la papelera es un directorio oculto que el indexador nunca lee. Una nota que no existe o una ruta que se sale del vault responden `ok: false` y nada se mueve.
@@ -195,7 +195,7 @@ El archivo conserva sus bytes; solo cambia de sitio. La nota desaparece del árb
 {"id": 8, "cmd": "create", "title": "Mi proyecto", "type": "Project", "tags": ["backend"], "body": "Prototipo local.\n"}
 ```
 
-Un título vacío, un título que no deja nada con lo que nombrar el archivo, un `type` en blanco, unos `tags` que no son un array de cadenas o una petición sin `title` responden `ok: false` con el motivo y no crean ningún archivo. Un título repetido no es un problema: la segunda nota se llama `<nombre>-2.md` en vez de pisar a la primera, así que dos notas pueden llamarse igual y cada una conserva su propia ruta. La respuesta es el archivo que acaba de escribirse — `id`, `title`, `kind`, `path`, `tags`, `source`, `links`, `frontmatter` y `warnings` —, no una suposición de lo que contendrá.
+Un título vacío, un título que no deja nada con lo que nombrar el archivo, un título que empieza por un punto, un `type` en blanco, unos `tags` que no son un array de cadenas o una petición sin `title` responden `ok: false` con el motivo y no crean ningún archivo. Un título repetido no es un problema: la segunda nota se llama `<nombre> 1.md` en vez de pisar a la primera, así que dos notas pueden llamarse igual y cada una conserva su propia ruta. La respuesta es el archivo que acaba de escribirse — `id`, `title`, `kind`, `path`, `tags`, `source`, `links`, `frontmatter` y `warnings` —, no una suposición de lo que contendrá.
 
 
 `onyx serve` atiende un cliente de escritorio sin volver a leer el espacio en cada consulta. El proceso vive hasta que se cierra su entrada estándar y entonces termina con código 0. El protocolo es JSON por líneas: cada línea de la entrada es una petición y genera exactamente una línea de respuesta, en el mismo orden. Por la salida estándar solo salen respuestas; los diagnósticos van a la salida de error.

@@ -19,7 +19,7 @@ class EngineClientRenameDeleteJvmTest {
     fun `rename sends the note and its new title and maps the answered note`() {
         val transport = RenameDeleteRecordingTransport(
             "{\"id\":1,\"ok\":true,\"result\":{\"id\":\"a\",\"title\":\"Alpine ridge\",\"kind\":\"Note\"," +
-                "\"path\":\"alpine-ridge.md\",\"tags\":[]," +
+                "\"path\":\"Alpine ridge.md\",\"tags\":[]," +
                 "\"source\":\"---\\nid: a\\ntitle: Alpine ridge\\n---\\n\\nBody.\\n\"," +
                 "\"links\":[],\"frontmatter\":{\"id\":\"a\",\"title\":\"Alpine ridge\"}," +
                 "\"previous_path\":\"a.md\",\"rewritten\":2," +
@@ -31,7 +31,7 @@ class EngineClientRenameDeleteJvmTest {
             val renamed = client.rename("Alpine", "Alpine ridge")
 
             assertEquals(
-                NoteRef("a", "Alpine ridge", "Note", "alpine-ridge.md"),
+                NoteRef("a", "Alpine ridge", "Note", "Alpine ridge.md"),
                 renamed.note,
             )
             assertEquals("---\nid: a\ntitle: Alpine ridge\n---\n\nBody.\n", renamed.source)

@@ -1551,7 +1551,7 @@ class OnyxDesktopStateJvmTest {
         state.select(ALPINE)
         awaitIdle(state)
 
-        val renamed = ALPINE.copy(title = "Alpine ridge", path = "alpine-ridge.md")
+        val renamed = ALPINE.copy(title = "Alpine ridge", path = "Alpine ridge.md")
         val source = FRONTMATTER.replace("title: Alpine", "title: Alpine ridge") + "\nBody text.\n"
         transport.results["rename"] = renamedPayload(
             note = renamed,
@@ -1596,7 +1596,7 @@ class OnyxDesktopStateJvmTest {
         state.select(ALPINE)
         awaitIdle(state)
 
-        val renamed = ALPINE.copy(title = "Alpine ridge", path = "alpine-ridge.md")
+        val renamed = ALPINE.copy(title = "Alpine ridge", path = "Alpine ridge.md")
         transport.results["rename"] = renamedPayload(
             note = renamed,
             source = FRONTMATTER.replace("title: Alpine", "title: Alpine ridge") + "\nBody text.\n",
