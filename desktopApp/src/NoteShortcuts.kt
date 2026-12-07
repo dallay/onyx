@@ -28,6 +28,8 @@ private val IS_MAC: Boolean =
  * | previous tab | `Cmd+Shift+[` | `Ctrl+Shift+Tab` |
  * | quick switcher | `Cmd+O` | `Ctrl+O` |
  * | new note | `Cmd+N` | `Ctrl+N` |
+ * | move the note to the trash | `Cmd+Backspace` | `Ctrl+Backspace` |
+ * | rename the note | `F2` | `F2` |
  *
  * `Cmd` is never accepted on Windows or Linux and `Ctrl` is never the modifier on macOS, so a
  * window cannot answer two different chords for one action. The state decides what a shortcut
@@ -35,10 +37,21 @@ private val IS_MAC: Boolean =
  * message and leaves the editor alone, and cycling does nothing while the pane is pinned to the
  * note being edited.
  *
+ * Deleting and renaming are the two chords the editor itself may want: `Backspace` is how text is
+ * edited, so while a body is being edited both chords are left to the field and the pane's own
+ * controls explain why they are refused. A dialog that already owns the keyboard keeps it, too.
+ *
  * Returns whether the event was consumed, which is what tells the window not to hand it on.
  */
 internal fun OnyxDesktopState.handleAppShortcut(event: KeyEvent): Boolean {
     if (event.type != KeyEventType.KeyDown) return false
+    // F2 is one chord on every desktop and carries no modifier at all, so it is read before the
+    // platform gate that decides which modifier the other shortcuts use.
+    if (event.key == Key.F2 && !event.isMetaPressed && !event.isCtrlPressed) {
+        if (!canEditNotesFromKeyboard()) return false
+        beginRename()
+        return true
+    }
     return if (IS_MAC) {
         macShortcut(event)
     } else {
@@ -74,6 +87,12 @@ private fun OnyxDesktopState.macShortcut(event: KeyEvent): Boolean {
             true
         }
 
+        event.key == Key.Backspace && !event.isShiftPressed -> {
+            if (!canEditNotesFromKeyboard()) return false
+            deleteSelected()
+            true
+        }
+
         else -> false
     }
 }
@@ -106,6 +125,22 @@ private fun OnyxDesktopState.desktopShortcut(event: KeyEvent): Boolean {
             true
         }
 
+        event.key == Key.Backspace && !event.isShiftPressed -> {
+            if (!canEditNotesFromKeyboard()) return false
+            deleteSelected()
+            true
+        }
+
         else -> false
     }
 }
+
+/**
+ * Whether a chord that rewrites the note list may act now.
+ *
+ * The body editor holds `Backspace` while it is open, so the two chords that move or rename a note
+ * stand aside for it rather than eating a keystroke meant for the text. A form or a palette that is
+ * already on screen owns the keyboard for the same reason.
+ */
+private fun OnyxDesktopState.canEditNotesFromKeyboard(): Boolean =
+    !editing && !renaming && !creating && !quickSwitcherOpen

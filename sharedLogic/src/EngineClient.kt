@@ -138,6 +138,43 @@ class OnyxClient(private val transport: EngineTransport) : AutoCloseable {
     }
 
     /**
+     * Changes the title of [note] in its frontmatter and nothing else.
+     *
+     * The file keeps its name, its id and every other frontmatter byte; the notes that link to the
+     * old title are **not** rewritten, because that is a larger feature with its own risks. The
+     * answer is the note as it now reads, in the same shape [show] returns, and its
+     * [ShowResult.brokenLinks] counts the notes whose link resolved before this rename and does
+     * not now, so the window can say so instead of guessing.
+     *
+     * @throws EngineRequestException when the note does not exist or the title is blank; the file
+     *   is untouched in that case.
+     */
+    @Throws(EngineException::class)
+    fun rename(note: String, title: String): ShowResult = call("rename", buildJsonObject {
+        put("note", note)
+        put("title", title)
+    }) { result ->
+        json.decodeFromJsonElement(ShowResult.serializer(), result)
+    }
+
+    /**
+     * Moves [note] to `<vault>/.trash`, keeping its bytes, and answers where it landed.
+     *
+     * The engine never deletes a note permanently: the file is renamed into a dot-directory the
+     * indexer skips, so the tree, the graph and the search stop seeing it at once while the file is
+     * still there. If the move cannot be made the original stays where it was and this throws.
+     *
+     * @throws EngineRequestException when the note does not exist or its path is outside the
+     *   vault; nothing is moved in that case.
+     */
+    @Throws(EngineException::class)
+    fun delete(note: String): DeleteResult = call("delete", buildJsonObject {
+        put("note", note)
+    }) { result ->
+        json.decodeFromJsonElement(DeleteResult.serializer(), result)
+    }
+
+    /**
      * Directed relationships, optionally focused on [note].
      *
      * [note] is optional because the engine accepts it, but an unfiltered graph serializes the

@@ -1,5 +1,6 @@
 package com.dallay.onyx.engine
 
+import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.JsonObject
 
@@ -84,6 +85,15 @@ data class ShowResult(
      * defaults to empty, so a payload from an engine that predates it still decodes.
      */
     val frontmatter: JsonObject = JsonObject(emptyMap()),
+    /**
+     * How many notes had a link that resolved before the rename and does not now.
+     *
+     * Only a `rename` answer publishes it; every other payload leaves it at zero, which is why it
+     * defaults. A rename never rewrites the notes that link to the renamed one, so this is how the
+     * window can say plainly that some references stopped working.
+     */
+    @SerialName("broken_links")
+    val brokenLinks: Int = 0,
     override val warnings: List<String> = emptyList(),
 ) : WithWarnings {
     val note: NoteRef get() = NoteRef(id = id, title = title, kind = kind, path = path, tags = tags)
@@ -96,6 +106,19 @@ data class ShowResult(
 @Serializable
 data class GraphResult(
     val edges: List<GraphEdge>,
+    override val warnings: List<String> = emptyList(),
+) : WithWarnings
+
+/**
+ * `delete`: `{path, trashed, warnings}`.
+ *
+ * The note is never deleted: it is moved to `<vault>/.trash/<timestamp>-<relative path>`, so
+ * [trashed] is where its bytes now sit, relative to the vault, and [path] is where they were.
+ */
+@Serializable
+data class DeleteResult(
+    val path: String,
+    val trashed: String,
     override val warnings: List<String> = emptyList(),
 ) : WithWarnings
 

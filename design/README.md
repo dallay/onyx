@@ -139,6 +139,10 @@ region.
 | `vault-quick-switcher-no-match.png` | a query that matches nothing: the palette says so and stays open for the next keystroke |
 | `vault-quick-switcher-opened.png` | a note opened from the palette in a tab, with its backlinks |
 | `vault-quick-switcher-focus-restored.png` | after Escape: the palette is gone and the keyboard ring is back on the note row it came from |
+| `vault-note-rename-delete-actions.png` | the note pane's `Rename` and `Delete` beside `Edit body`; no dialog stands between the user and either |
+| `vault-rename-dialog.png` | the rename dialog seeded with the current title, and the line that says the file name, the id and the notes that link here are untouched |
+| `vault-rename-broken-links-notice.png` | after the rename: the tree row and the open tab follow the new title, the id and the path stay, and a quiet strip counts the two notes whose link no longer resolves |
+| `vault-note-deleted-to-trash.png` | after `Delete` on the open note: its tab closed and the tree is one row shorter; the file itself is under `<vault>/.trash/<timestamp>-k1.md`, bytes intact |
 
 ## Notes pane: properties and tabs
 
@@ -473,6 +477,34 @@ Verified live, from the running app, with real keyboard events: `Cmd+O` opened t
 typed as keystrokes produced four results, Down then Enter opened `Perfil` in a second tab and
 expanded its folder, and Escape closed the palette with the ring back on a note row (after which
 Down and Enter from the tree opened `Kotlin`).
+
+## Renaming and trashing a note
+
+Two actions on the note, both inside the token set above and neither behind a confirmation.
+
+* **Rename** is in the pane header and in the note tree's right-click menu, seeded with the title the
+  note has now; `F2` opens the same dialog. It changes the `title` of the frontmatter and nothing
+  else — same file name, same id, every other key byte for byte — and it does **not** rewrite the
+  `[[links]]` of other notes. The dialog says so, and the state's re-listed tree and edited tab come
+  from the engine's own answer, so the window never shows a title the file does not have.
+* **Delete** is in the pane header and in the row menu, and `Cmd+Backspace` / `Ctrl+Backspace` runs
+  it wherever the keyboard is. It moves the file to `<vault>/.trash/<timestamp>-<relative path>` and
+  keeps the bytes: nothing is destroyed, which is why nothing asks. The tab strip drops every tab
+  that showed the note, the listing is re-read, and the trash is a dot-directory the indexer skips,
+  so the row leaves the tree, the graph and the search in the same answer.
+* **The broken count is a notice, not a dialog.** When a rename leaves notes with a link that no
+  longer resolves, the count is a `surfaceMuted` strip under the error banner with its own dismiss
+  control. Two failed writes are the only ways either action speaks above the panes, and both leave
+  the note exactly as it was.
+* **The editor keeps its keys.** While a body is being edited, `Backspace` and `F2` belong to the
+  text field; the pane's controls explain the refusal instead of eating a keystroke meant for prose.
+
+Verified live, from the running app, on a scratch vault of three notes: `Rename` on `Kotlin`
+(`k1.md`, id `kotlin`, `status: active`, `tags: [language]`) to `Kotlin JVM` changed one frontmatter
+line, kept the id, the path and the body, left the two notes that link to it untouched, and showed
+`2 notes now have a link that no longer resolves.`; `Delete` on the same note closed its tab, took
+the row out of the tree, and left `<vault>/.trash/<timestamp>-k1.md` with the renamed bytes, while
+the engine's own `search` on that vault returned nothing for its body.
 
 ## What is deliberately not here
 

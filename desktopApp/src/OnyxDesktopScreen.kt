@@ -30,6 +30,8 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
@@ -47,6 +49,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
+import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
@@ -62,6 +65,9 @@ import androidx.compose.ui.input.key.key
 import androidx.compose.ui.input.key.onKeyEvent
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
+import androidx.compose.ui.input.pointer.PointerEventType
+import androidx.compose.ui.input.pointer.isSecondary
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
@@ -189,6 +195,11 @@ private fun VaultScreen(state: OnyxDesktopState, chrome: OnyxChrome) {
             if (state.busy) LinearProgressIndicator(Modifier.fillMaxSize())
         }
         state.error?.let { ErrorBanner(it) }
+        // A rename never rewrites the notes that link to the renamed one, so when it leaves links
+        // behind the count is a strip that can be dismissed, not a dialog over the note.
+        state.renameNotice?.let { notice ->
+            RenameNotice(notice, state::dismissRenameNotice)
+        }
         HorizontalDivider()
         Box(Modifier.fillMaxSize()) {
             Row(Modifier.fillMaxSize()) {
@@ -204,6 +215,42 @@ private fun VaultScreen(state: OnyxDesktopState, chrome: OnyxChrome) {
         }
     }
     if (state.creating) CreateNoteDialog(state)
+    if (state.renaming) RenameNoteDialog(state)
+}
+
+/**
+ * The quiet strip a rename leaves behind when it stopped some links from resolving.
+ *
+ * It is a notice and not a dialog on purpose: the rename already happened, the notes that link to
+ * the old title were deliberately left untouched, and the reader is the one who decides what to do
+ * about them. Its own control dismisses it, and the next rename or delete replaces it.
+ */
+@Composable
+private fun RenameNotice(message: String, onDismiss: () -> Unit) {
+    val colors = Onyx.colors
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .background(colors.surfaceMuted)
+            .padding(
+                start = Onyx.space.xxl,
+                end = Onyx.space.md,
+                top = Onyx.space.sm,
+                bottom = Onyx.space.sm,
+            ),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(Onyx.space.md),
+    ) {
+        Text(
+            text = message,
+            modifier = Modifier.weight(1f),
+            style = Onyx.type.caption,
+            color = colors.textSecondary,
+        )
+        OnyxGlyphButton(description = "Dismiss the rename notice", onClick = onDismiss) { tint ->
+            CloseGlyph(size = 8.dp, color = tint)
+        }
+    }
 }
 
 /** The one error surface: the vault screen's banner and the start screen's inline message. */
@@ -256,7 +303,12 @@ private fun NotesPane(state: OnyxDesktopState, modifier: Modifier, focusSignal: 
  * Every row is a real focus target, so arrow keys move through the rows on screen, Left and Right
  * close and open a folder, and Enter opens the focused note (a focused folder opens and closes). The
  * ring follows the keyboard only: a pointer click clears the flag, exactly like the vault sidebar.
+ *
+ * A right click on a note row opens the row's own menu: renaming and trashing belong to the note
+ * the pointer is on, so the menu never acts on a row the user did not point at. The secondary
+ * button is read through the desktop pointer API, which is why this composable opts in to it.
  */
+@OptIn(ExperimentalComposeUiApi::class)
 @Composable
 private fun NoteTree(state: OnyxDesktopState, focusSignal: Int) {
     val scope = rememberCoroutineScope()
@@ -353,43 +405,85 @@ private fun NoteTree(state: OnyxDesktopState, focusSignal: Int) {
             },
     ) {
         items(rows, key = { it.key }) { row ->
-            NoteTreeRowView(
-                row = row,
-                selected = row is NoteTreeRow.Note && row.note.path == state.selected?.path,
-                showFocusRing = keyboardDriven,
-                selectionEnabled = !state.editing,
-                focusRequester = requesterFor(row.key),
-                pendingFocus = pendingFocusKey == row.key,
-                onFocused = {
-                    focusedKey = row.key
-                    if (pendingFocusKey == row.key) pendingFocusKey = null
-                },
-                onPointerInteraction = { keyboardDriven = false },
-                onClick = {
-                    keyboardDriven = false
-                    focus(row.key)
-                    activate(row)
-                },
-                onToggle = { if (row is NoteTreeRow.Folder) toggle(row) },
-                onMove = { delta -> move(row.key, delta) },
-                onActivate = { activate(row) },
-                onCollapse = {
-                    if (row is NoteTreeRow.Folder) {
-                        collapse(row)
-                        true
-                    } else {
-                        false
+            // A note row carries the two actions that rewrite the vault, on the row they act on, so
+            // a right click never has to guess which note is meant. A folder has no such actions.
+            var menuOpen by remember(row.key) { mutableStateOf(false) }
+            val menuModifier = if (row is NoteTreeRow.Note) {
+                Modifier.pointerInput(row.key) {
+                    awaitPointerEventScope {
+                        while (true) {
+                            val event = awaitPointerEvent()
+                            if (event.type == PointerEventType.Press && event.button?.isSecondary == true) {
+                                menuOpen = true
+                            }
+                        }
                     }
-                },
-                onExpand = {
-                    if (row is NoteTreeRow.Folder) {
-                        expand(row)
-                        true
-                    } else {
-                        false
+                }
+            } else {
+                Modifier
+            }
+            Box(Modifier.fillMaxWidth().then(menuModifier)) {
+                NoteTreeRowView(
+                    row = row,
+                    selected = row is NoteTreeRow.Note && row.note.path == state.selected?.path,
+                    showFocusRing = keyboardDriven,
+                    selectionEnabled = !state.editing,
+                    focusRequester = requesterFor(row.key),
+                    pendingFocus = pendingFocusKey == row.key,
+                    onFocused = {
+                        focusedKey = row.key
+                        if (pendingFocusKey == row.key) pendingFocusKey = null
+                    },
+                    onPointerInteraction = { keyboardDriven = false },
+                    onClick = {
+                        keyboardDriven = false
+                        focus(row.key)
+                        activate(row)
+                    },
+                    onToggle = { if (row is NoteTreeRow.Folder) toggle(row) },
+                    onMove = { delta -> move(row.key, delta) },
+                    onActivate = { activate(row) },
+                    onCollapse = {
+                        if (row is NoteTreeRow.Folder) {
+                            collapse(row)
+                            true
+                        } else {
+                            false
+                        }
+                    },
+                    onExpand = {
+                        if (row is NoteTreeRow.Folder) {
+                            expand(row)
+                            true
+                        } else {
+                            false
+                        }
+                    },
+                )
+                if (row is NoteTreeRow.Note) {
+                    DropdownMenu(
+                        expanded = menuOpen,
+                        onDismissRequest = { menuOpen = false },
+                    ) {
+                        DropdownMenuItem(
+                            text = { Text("Rename…") },
+                            onClick = {
+                                menuOpen = false
+                                state.beginRename(row.note)
+                            },
+                            enabled = !state.editing,
+                        )
+                        DropdownMenuItem(
+                            text = { Text("Move to trash") },
+                            onClick = {
+                                menuOpen = false
+                                state.delete(row.note)
+                            },
+                            enabled = !state.editing,
+                        )
                     }
-                },
-            )
+                }
+            }
         }
     }
 }
@@ -592,6 +686,22 @@ private fun NotePane(state: OnyxDesktopState, modifier: Modifier) {
                     TextButton(onClick = state::startEdit) {
                         Text("Edit body")
                     }
+                }
+            }
+            // Renaming and trashing belong to the note on screen, whichever view of it the pane is
+            // showing, so they are not part of the document-only block above.
+            if (target != null && !state.editing) {
+                TextButton(
+                    onClick = { state.beginRename(target) },
+                    enabled = !state.busy,
+                ) {
+                    Text("Rename")
+                }
+                TextButton(
+                    onClick = { state.delete(target) },
+                    enabled = !state.busy,
+                ) {
+                    Text("Delete")
                 }
             }
         }

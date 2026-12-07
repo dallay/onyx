@@ -6,8 +6,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::error::Error;
 use std::fs;
 use std::io::Write;
-use std::path::{Path, PathBuf};
-use std::time::SystemTime;
+use std::path::{Component, Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
 use tempfile::NamedTempFile;
 use uuid::Uuid;
 use walkdir::WalkDir;
@@ -303,6 +303,9 @@ pub struct Vault {
     /// Warnings produced before indexing, kept to detect a change without reindexing.
     warnings: Vec<String>,
     initialized: bool,
+    /// Set by a write that changed the note set, so the next `refresh` rebuilds even when the
+    /// stat stamps it walks look unchanged. A deleted note leaves no stamp to compare.
+    dirty: bool,
 }
 
 impl Vault {
@@ -319,6 +322,7 @@ impl Vault {
             graph: Graph::default(),
             warnings: Vec::new(),
             initialized: false,
+            dirty: false,
         }
     }
 
@@ -346,6 +350,7 @@ impl Vault {
     /// never answer a later request with the content it just replaced.
     pub fn invalidate(&mut self, relative_path: &str) {
         self.cache.remove(relative_path);
+        self.dirty = true;
     }
 
     /// Stat the notes root, re-read what changed, and rebuild the graph only if anything did.
@@ -357,7 +362,9 @@ impl Vault {
         let root = self.root.clone();
         let mut order: Vec<String> = Vec::new();
         let mut warnings: Vec<String> = Vec::new();
-        let mut changed = !self.initialized;
+        // A write the vault itself made moves the graph on even when the walk finds nothing new:
+        // a note that was moved away leaves no changed stamp behind.
+        let mut changed = !self.initialized || std::mem::take(&mut self.dirty);
         match root.symlink_metadata() {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 return Err(format!("Notes root does not exist: {}", root.display()).into());
@@ -450,6 +457,231 @@ impl Vault {
         self.graph = Graph::build(notes, warnings);
         Ok(())
     }
+
+    /// Change the `title` of one note and nothing else, and report the links that stopped working.
+    ///
+    /// The file keeps its name, its id and every other byte: only the `title` entry of the block is
+    /// replaced (see [`set_title`]), so the keys the engine does not model survive the write. The
+    /// notes that link to the old title are **not** rewritten — that is a larger feature with its
+    /// own risks — so the answer counts the notes whose link resolved before this rename and does
+    /// not now, which is what the window needs to say plainly that some links broke.
+    pub fn rename(&mut self, reference: &str, title: &str) -> Result<Renamed> {
+        let title = title.trim();
+        if title.is_empty() {
+            return Err("A note needs a title".into());
+        }
+        self.refresh()?;
+        let (relative_path, resolved_before) = {
+            let graph = self.graph();
+            let index = graph.resolve(reference)?;
+            // Every (note, link) pair that resolves now, so the count afterwards is the links this
+            // rename broke rather than the ones the vault already had broken.
+            let resolved_before = graph
+                .notes
+                .iter()
+                .flat_map(|note| {
+                    note.links
+                        .iter()
+                        .filter(|link| graph.resolve_body_link(link).is_ok())
+                        .map(|link| (note.relative_path.clone(), link.clone()))
+                })
+                .collect::<BTreeSet<_>>();
+            (graph.notes[index].relative_path.clone(), resolved_before)
+        };
+
+        set_title(&self.root.join(&relative_path), title)?;
+        self.invalidate(&relative_path);
+        self.refresh()?;
+
+        let broken_links = {
+            let graph = self.graph();
+            graph
+                .notes
+                .iter()
+                .filter(|note| {
+                    note.links.iter().any(|link| {
+                        resolved_before.contains(&(note.relative_path.clone(), link.clone()))
+                            && graph.resolve_body_link(link).is_err()
+                    })
+                })
+                .count()
+        };
+        Ok(Renamed {
+            relative_path,
+            broken_links,
+        })
+    }
+
+    /// Move one note into `<vault>/.trash`, keeping its bytes and its relative folder.
+    ///
+    /// A delete never removes a note: the file is moved, with its contents untouched, to a path the
+    /// indexer does not read, so the tree, the graph and the search stop seeing it at once. The
+    /// trashed name starts with a timestamp and keeps the note's own relative path, so the same
+    /// file name in two folders cannot collide. If the move cannot be made the original stays
+    /// exactly where it was and the error explains why.
+    pub fn delete(&mut self, reference: &str) -> Result<Trashed> {
+        self.refresh()?;
+        let path = {
+            let graph = self.graph();
+            let index = graph.resolve(reference)?;
+            graph.notes[index].relative_path.clone()
+        };
+        let trashed = trash(self.workspace(), self.notes_root(), &path)?;
+        self.invalidate(&path);
+        self.refresh()?;
+        Ok(Trashed {
+            path,
+            trashed: trashed.trashed,
+        })
+    }
+}
+
+/// What a [`Vault::rename`] changed, and what it left behind.
+pub struct Renamed {
+    /// The path the note keeps: a rename never touches the file name.
+    pub relative_path: String,
+    /// Notes that had a link resolve before the rename and do not now, each counted once.
+    pub broken_links: usize,
+}
+
+/// What [`Vault::delete`] moved, and where it landed.
+pub struct Trashed {
+    /// The path the note had, relative to the notes root.
+    pub path: String,
+    /// Where the note now sits, relative to the vault, with `/` as the separator.
+    pub trashed: String,
+}
+
+/// The one directory deletions write to: `<vault>/.trash`, which the indexer skips because it is a
+/// dot-directory.
+pub const TRASH_DIRECTORY: &str = ".trash";
+
+/// Move the note at [relative] inside the vault's [root] to `<vault>/.trash/<stamp>-<relative>`.
+///
+/// The vault is the directory the session was opened over, not the notes root: a vault that keeps
+/// its notes in a subdirectory still gets one trash, beside that subdirectory. A notes root that
+/// is itself outside the vault is refused, because trashing one of its notes would move a file
+/// into a vault it never came from.
+fn trash(workspace: &Path, root: &Path, relative: &str) -> Result<Trashed> {
+    let vault = resolved_path(workspace)?;
+    let root = resolved_path(&notes_path(workspace, root))?;
+    if !root.starts_with(&vault) {
+        return Err(format!(
+            "Cannot move {relative:?} to the trash: the notes root {} is outside the vault {}",
+            root.display(),
+            vault.display()
+        )
+        .into());
+    }
+    let source = note_below(&root, relative)?;
+    let metadata = fs::symlink_metadata(&source)
+        .map_err(|error| format!("Cannot move {relative:?} to the trash: {error}"))?;
+    if !metadata.is_file() {
+        return Err(format!("Cannot move {relative:?} to the trash: it is not a file").into());
+    }
+
+    // A timestamp keeps two deletions of the same path apart; the note's own relative path keeps
+    // two notes that share a file name apart. The first free name wins, without ever replacing one.
+    let stamp = trash_stamp(SystemTime::now());
+    let mut attempt = 0;
+    let (destination, trashed) = loop {
+        let name = if attempt == 0 {
+            stamp.clone()
+        } else {
+            format!("{stamp}-{attempt}")
+        };
+        let trashed = format!("{TRASH_DIRECTORY}/{name}-{relative}");
+        let destination = vault.join(&trashed);
+        if !destination.exists() {
+            break (destination, trashed);
+        }
+        attempt += 1;
+    };
+    if let Some(parent) = destination.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|error| format!("Cannot move {relative:?} to the trash: {error}"))?;
+    }
+    // A rename, never a copy: the bytes are not rewritten, and a failed move leaves them where
+    // they were instead of half-way through a copy.
+    fs::rename(&source, &destination)
+        .map_err(|error| format!("Cannot move {relative:?} to the trash: {error}"))?;
+    Ok(Trashed {
+        path: relative.to_owned(),
+        trashed,
+    })
+}
+
+/// The absolute path [relative] names inside [root], or an error when it does not stay inside it.
+///
+/// The graph only produces a note path by walking the root, so this refuses a path that climbs out,
+/// is absolute, or is the root itself — never a note the engine indexed.
+fn note_below(root: &Path, relative: &str) -> Result<PathBuf> {
+    let root = resolved_path(root)?;
+    let candidate = resolved_path(&root.join(relative))?;
+    if candidate == root || !candidate.starts_with(&root) {
+        return Err(format!("{relative:?} is not a path inside the notes root").into());
+    }
+    Ok(candidate)
+}
+
+/// [path] made absolute against the current directory, with `.` and `..` collapsed lexically.
+///
+/// Symlinks are deliberately not resolved: this compares two paths the engine already holds, not a
+/// path against what the filesystem will do with it.
+fn resolved_path(path: &Path) -> Result<PathBuf> {
+    let mut resolved = PathBuf::new();
+    for component in std::path::absolute(path)?.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                resolved.pop();
+            }
+            other => resolved.push(other.as_os_str()),
+        }
+    }
+    Ok(resolved)
+}
+
+/// A UTC, filesystem-safe stamp for a trashed note: `YYYY-MM-DDTHHMMSS`.
+fn trash_stamp(at: SystemTime) -> String {
+    let seconds = at
+        .duration_since(UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_secs())
+        .unwrap_or(0);
+    let (year, month, day) = civil_date((seconds / 86_400) as i64);
+    let remaining = seconds % 86_400;
+    format!(
+        "{year:04}-{month:02}-{day:02}T{:02}{:02}{:02}",
+        remaining / 3_600,
+        remaining % 3_600 / 60,
+        remaining % 60
+    )
+}
+
+/// The civil date of [days] days since 1970-01-01, as `(year, month, day)`.
+///
+/// Howard Hinnant's `civil_from_days`, with the epoch shifted to 1970: no dependency, no month
+/// table, and right for every date a file can carry.
+fn civil_date(days: i64) -> (i64, u32, u32) {
+    let shifted = days + 719_468;
+    let era = shifted.div_euclid(146_097);
+    let day_of_era = shifted.rem_euclid(146_097);
+    let year_of_era =
+        (day_of_era - day_of_era / 1_460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
+    let year = year_of_era + era * 400;
+    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    let month_position = (5 * day_of_year + 2) / 153;
+    let day = day_of_year - (153 * month_position + 2) / 5 + 1;
+    let month = if month_position < 10 {
+        month_position + 3
+    } else {
+        month_position - 9
+    };
+    (
+        if month <= 2 { year + 1 } else { year },
+        month as u32,
+        day as u32,
+    )
 }
 
 /// The directory that holds the notes: `workspace` itself for `.`, otherwise the
@@ -601,16 +833,154 @@ pub fn set_body(note_path: &Path, body: &str) -> Result<()> {
         }
         None => rewritten.push_str(body),
     }
+    write_atomically(note_path, &rewritten)
+}
+
+/// Replace the `title` of an existing note, preserving every other byte of the file.
+///
+/// The block is edited as text instead of being rebuilt from the model: the keys the engine does
+/// not model keep their order and their spelling, and so does the line ending the file was written
+/// with. A note without a `title` entry gains one at the end of its block; a note without a block
+/// gains the smallest one that can hold the title, and its text follows untouched.
+pub fn set_title(note_path: &Path, title: &str) -> Result<()> {
+    let original = fs::read_to_string(note_path)?;
+    let entry = yaml_title(title)?;
+    let rewritten = match split_frontmatter(&original)? {
+        Some(split) => {
+            let block = &original[split.yaml.0..split.yaml.1];
+            let line_ending = if block.contains("\r\n") { "\r\n" } else { "\n" };
+            let entry = entry.replace('\n', line_ending);
+            let mut rewritten = String::with_capacity(original.len() + entry.len());
+            rewritten.push_str(&original[..split.yaml.0]);
+            rewritten.push_str(&replace_title_entry(block, &entry, line_ending));
+            rewritten.push_str(&original[split.yaml.1..]);
+            rewritten
+        }
+        None => {
+            let line_ending = if original.contains("\r\n") {
+                "\r\n"
+            } else {
+                "\n"
+            };
+            let entry = entry.replace('\n', line_ending);
+            format!("---{line_ending}{entry}{line_ending}---{line_ending}{line_ending}{original}")
+        }
+    };
+    write_atomically(note_path, &rewritten)
+}
+
+/// The `title: ...` entry for [title], as YAML writes it, without its final line ending.
+///
+/// Serializing one key through the same library the rest of the engine reads and writes YAML with
+/// is what makes an awkward title — one with a colon, a `#`, a leading space — land in the block as
+/// a value the next parse reads back unchanged.
+fn yaml_title(title: &str) -> Result<String> {
+    let mut entry = BTreeMap::new();
+    entry.insert("title", title);
+    let yaml = serde_saphyr::to_string(&entry)?;
+    Ok(yaml.trim_end_matches('\n').to_owned())
+}
+
+/// [block] with its top-level `title` entry replaced by [entry], or [entry] appended when it has
+/// none, keeping every other line exactly as it was.
+///
+/// A top-level entry starts at a line with no indentation and runs until the next such line, so a
+/// block scalar or a list under any other key belongs to that key and is never cut in half.
+fn replace_title_entry(block: &str, entry: &str, line_ending: &str) -> String {
+    let mut offset = 0;
+    let mut start = None;
+    let mut end = None;
+    // The first blank line after the entry begins, so the blank lines before the next key stay.
+    let mut trailing_blank = None;
+    for line in block.split_inclusive('\n') {
+        let text = line.trim_end_matches(['\r', '\n']);
+        let blank = text.trim().is_empty();
+        let top_level = !blank && !text.starts_with(' ') && !text.starts_with('\t');
+        if start.is_some() {
+            if blank {
+                trailing_blank.get_or_insert(offset);
+            } else if top_level {
+                end = Some(trailing_blank.unwrap_or(offset));
+                break;
+            } else {
+                // An indented line is the value of the entry being replaced, however many lines.
+                trailing_blank = None;
+            }
+        } else if top_level && is_title_key(text) {
+            start = Some(offset);
+        }
+        offset += line.len();
+    }
+    let end = end.or_else(|| start.map(|_| trailing_blank.unwrap_or(block.len())));
+    match (start, end) {
+        (Some(start), Some(end)) => {
+            let mut replaced = String::with_capacity(block.len() + entry.len());
+            replaced.push_str(&block[..start]);
+            replaced.push_str(entry);
+            replaced.push_str(line_ending);
+            replaced.push_str(&block[end..]);
+            replaced
+        }
+        _ => {
+            let mut appended = String::with_capacity(block.len() + entry.len() + line_ending.len());
+            appended.push_str(block);
+            appended.push_str(entry);
+            appended.push_str(line_ending);
+            appended
+        }
+    }
+}
+
+/// Whether [line] is the top-level `title` key of a block, quoted or not.
+fn is_title_key(line: &str) -> bool {
+    let Some((key, _)) = line.split_once(':') else {
+        return false;
+    };
+    matches!(key.trim(), "title" | "'title'" | "\"title\"")
+}
+
+/// Write [contents] over [note_path] atomically, keeping the permissions the file had.
+fn write_atomically(note_path: &Path, contents: &str) -> Result<()> {
     let parent = note_path
         .parent()
         .ok_or("note path has no parent directory")?;
     let permissions = fs::metadata(note_path)?.permissions();
     let mut temporary = NamedTempFile::new_in(parent)?;
-    temporary.write_all(rewritten.as_bytes())?;
+    temporary.write_all(contents.as_bytes())?;
     temporary.as_file().set_permissions(permissions)?;
     temporary.as_file().sync_all()?;
     temporary.persist(note_path)?;
     Ok(())
+}
+
+/// The payload of a `rename`: the note as it now reads, with the count of links the rename broke.
+pub fn rename_payload<'a>(graph: &'a Graph, note: &'a Note, broken_links: usize) -> Payload<'a> {
+    Payload::Rename(RenameResponse {
+        note: NoteJson::of(note),
+        source: &note.source,
+        links: &note.links,
+        frontmatter: &note.frontmatter,
+        broken_links,
+        warnings: &graph.warnings,
+    })
+}
+
+/// The payload of a `delete`: the path the note had and the vault-relative path it now sits at.
+pub fn delete_payload<'a>(graph: &'a Graph, trashed: &'a Trashed) -> Payload<'a> {
+    Payload::Delete(DeleteResponse {
+        path: &trashed.path,
+        trashed: &trashed.trashed,
+        warnings: &graph.warnings,
+    })
+}
+
+/// The one sentence about the links a rename left behind, so no surface has to phrase it twice.
+pub fn broken_links_note(count: usize) -> String {
+    if count == 1 {
+        "1 note now has a link that does not resolve.".to_owned()
+    } else {
+        format!("{count} notes now have a link that does not resolve.")
+    }
 }
 
 /// A direction filter for `graph`.
@@ -836,6 +1206,27 @@ pub struct BacklinksResponse<'a> {
     warnings: &'a [String],
 }
 
+/// The answer to `rename`: the note as it now reads, in the `show` shape, plus the count of notes
+/// whose links this rename stopped resolving.
+#[derive(Serialize)]
+pub struct RenameResponse<'a> {
+    #[serde(flatten)]
+    note: NoteJson<'a>,
+    source: &'a str,
+    links: &'a [String],
+    frontmatter: &'a BTreeMap<String, Value>,
+    broken_links: usize,
+    warnings: &'a [String],
+}
+
+/// The answer to `delete`: what moved, and where it landed, relative to the vault.
+#[derive(Serialize)]
+pub struct DeleteResponse<'a> {
+    path: &'a str,
+    trashed: &'a str,
+    warnings: &'a [String],
+}
+
 /// Every JSON payload the CLI and the serve protocol can publish.
 #[derive(Serialize)]
 #[serde(untagged)]
@@ -845,6 +1236,8 @@ pub enum Payload<'a> {
     Show(ShowResponse<'a>),
     Graph(GraphResponse<'a>),
     Backlinks(BacklinksResponse<'a>),
+    Rename(RenameResponse<'a>),
+    Delete(DeleteResponse<'a>),
 }
 
 /// Turn a selection into its JSON payload, so both surfaces cannot drift apart.
@@ -945,6 +1338,8 @@ fn answer(vault: &mut Vault, request: &Value, id: &Value) -> Result<String> {
     match request.get("cmd").and_then(Value::as_str) {
         Some("set-body") => return write_body(vault, request, id),
         Some("create") => return create(vault, request, id),
+        Some("rename") => return rename(vault, request, id),
+        Some("delete") => return delete(vault, request, id),
         _ => {}
     }
     let query = query_of(request)?;
@@ -1011,6 +1406,46 @@ fn create(vault: &mut Vault, request: &Value, id: &Value) -> Result<String> {
         .position(|note| note.relative_path == relative)
         .ok_or_else(|| format!("the created note {relative} is missing from the vault"))?;
     show_line(vault.graph(), &vault.graph().notes[index], id)
+}
+
+/// Rename one note through the same path the CLI uses and answer with the note as it now reads,
+/// in the `show` shape plus the count of notes whose links the rename stopped resolving.
+fn rename(vault: &mut Vault, request: &Value, id: &Value) -> Result<String> {
+    let note = required(request, "rename", "note")?;
+    let title = required(request, "rename", "title")?;
+    let renamed = vault.rename(&note, &title)?;
+    // Found by its path rather than by its title: the title just changed, and another note in the
+    // vault may already answer to the new one.
+    let index = vault
+        .graph()
+        .notes
+        .iter()
+        .position(|note| note.relative_path == renamed.relative_path)
+        .ok_or_else(|| format!("the renamed note {} is missing from the vault", renamed.relative_path))?;
+    let response = ServeResponse {
+        id,
+        ok: true,
+        result: Some(rename_payload(
+            vault.graph(),
+            &vault.graph().notes[index],
+            renamed.broken_links,
+        )),
+        error: None,
+    };
+    Ok(serde_json::to_string(&response)?)
+}
+
+/// Move one note into the vault's trash and answer with what moved and where it landed.
+fn delete(vault: &mut Vault, request: &Value, id: &Value) -> Result<String> {
+    let note = required(request, "delete", "note")?;
+    let trashed = vault.delete(&note)?;
+    let response = ServeResponse {
+        id,
+        ok: true,
+        result: Some(delete_payload(vault.graph(), &trashed)),
+        error: None,
+    };
+    Ok(serde_json::to_string(&response)?)
 }
 
 /// One successful response carrying a note, in the same shape `show` produces.
@@ -1244,6 +1679,28 @@ Proyecto SaaS renovado.
         assert_eq!(
             fs::read_to_string(&path).unwrap(),
             "\u{feff}---\ntitle: Con BOM\n---\n\nNuevo.\n"
+        );
+    }
+
+    #[test]
+    fn a_note_path_may_not_climb_out_of_the_notes_root() {
+        let root = Path::new("/vault/notes");
+        assert!(note_below(root, "a.md").is_ok());
+        assert!(note_below(root, "a/b.md").is_ok());
+        for escape in ["../outside.md", "a/../../outside.md", "/etc/passwd", "", "."] {
+            assert!(
+                note_below(root, escape).is_err(),
+                "{escape:?} must be refused"
+            );
+        }
+    }
+
+    #[test]
+    fn a_trash_stamp_is_a_sortable_utc_timestamp() {
+        assert_eq!(trash_stamp(UNIX_EPOCH), "1970-01-01T000000");
+        assert_eq!(
+            trash_stamp(UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000)),
+            "2023-11-14T221320"
         );
     }
 

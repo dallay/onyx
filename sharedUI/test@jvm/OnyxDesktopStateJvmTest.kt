@@ -1434,6 +1434,224 @@ class OnyxDesktopStateJvmTest {
         assertEquals("Cyan", shown.getValue("note").jsonPrimitive.content)
     }
 
+    @Test
+    fun `deleting a note closes its tab and refreshes the listing`() {
+        val transport = editingTransport()
+        val state = state(transport, newVaultDir())
+        state.openVault()
+        awaitIdle(state)
+        state.select(ALPINE)
+        awaitIdle(state)
+        state.select(BOREAL)
+        awaitIdle(state)
+        state.select(ALPINE)
+        awaitIdle(state)
+        assertEquals(listOf(ALPINE, BOREAL), state.tabs)
+
+        // The vault holds one note fewer once the engine has moved it.
+        transport.results["delete"] = deletePayload(path = "alpine.md")
+        transport.results["list"] = notesPayload(BOREAL)
+        transport.results["show"] = shownPayload(
+            note = BOREAL,
+            source = "---\nid: boreal\ntitle: Boreal\ntype: Project\n---\n\nBoreal body.\n",
+        )
+
+        state.delete(ALPINE)
+        awaitIdle(state)
+
+        val request = transport.sent.last { it.getValue("cmd").jsonPrimitive.content == "delete" }
+        assertEquals("Alpine", request.getValue("note").jsonPrimitive.content)
+        assertEquals(listOf(BOREAL), state.notes)
+        assertEquals(listOf(BOREAL), state.tabs, "the deleted note keeps no tab")
+        assertEquals(BOREAL, state.selected, "the tab on the right takes over")
+        assertEquals("Boreal", state.note?.title)
+        assertNull(state.error)
+        assertFalse(state.busy)
+    }
+
+    @Test
+    fun `deleting the last note returns the pane to its empty state`() {
+        val transport = editingTransport()
+        transport.results["list"] = notesPayload(ALPINE)
+        val state = state(transport, newVaultDir())
+        state.openVault()
+        awaitIdle(state)
+        state.select(ALPINE)
+        awaitIdle(state)
+
+        transport.results["delete"] = deletePayload(path = "alpine.md")
+        transport.results["list"] = notesPayload()
+
+        state.deleteSelected()
+        awaitIdle(state)
+
+        assertEquals(emptyList(), state.notes)
+        assertEquals(emptyList(), state.tabs)
+        assertNull(state.selected)
+        assertNull(state.note)
+        assertEquals(-1, state.activeTabIndex)
+        assertFalse(state.busy)
+    }
+
+    @Test
+    fun `a failed delete changes nothing and shows the engine message`() {
+        val transport = editingTransport()
+        transport.results["list"] = notesPayload(ALPINE, BOREAL)
+        val state = state(transport, newVaultDir())
+        state.openVault()
+        awaitIdle(state)
+        state.select(ALPINE)
+        awaitIdle(state)
+        val asked = transport.commands.toList()
+        val shown = state.note
+        transport.rejected["delete"] = "Note not found: \"Alpine\""
+
+        state.delete(ALPINE)
+        awaitIdle(state)
+
+        assertEquals("The engine rejected delete: Note not found: \"Alpine\"", state.error)
+        assertEquals(listOf(ALPINE, BOREAL), state.notes)
+        assertEquals(listOf(ALPINE), state.tabs)
+        assertEquals(ALPINE, state.selected)
+        assertEquals(shown, state.note)
+        assertFalse(state.busy)
+        // A refused delete asks nothing else of the engine: the listing is not re-read.
+        assertEquals(asked + "delete", transport.commands)
+    }
+
+    @Test
+    fun `deleting the note being edited is refused so the draft survives`() {
+        val transport = editingTransport()
+        val state = state(transport, newVaultDir())
+        state.openVault()
+        awaitIdle(state)
+        state.select(ALPINE)
+        awaitIdle(state)
+        state.startEdit()
+        state.draft = "Half-written body.\n"
+        val asked = transport.commands.toList()
+
+        state.delete(ALPINE)
+        awaitIdle(state)
+
+        assertEquals("Save or cancel the body of Alpine before deleting it.", state.error)
+        assertEquals(listOf(ALPINE), state.tabs)
+        assertEquals(ALPINE, state.selected)
+        assertTrue(state.editing)
+        assertEquals("Half-written body.\n", state.draft)
+        assertEquals(asked, transport.commands)
+    }
+
+    @Test
+    fun `renaming updates the open tab and the tree from the answer`() {
+        val transport = editingTransport()
+        val state = state(transport, newVaultDir())
+        state.openVault()
+        awaitIdle(state)
+        state.select(ALPINE)
+        awaitIdle(state)
+
+        val renamed = ALPINE.copy(title = "Alpine ridge")
+        val source = FRONTMATTER.replace("title: Alpine", "title: Alpine ridge") + "\nBody text.\n"
+        transport.results["rename"] = renamedPayload(note = renamed, source = source, broken = 0)
+        // The tree is ordered by title, so the answer is the re-listed vault, not the old list.
+        transport.results["list"] = notesPayload(renamed)
+        // The notes that linked to the old title no longer do, so the panel is re-read.
+        transport.results["backlinks"] = backlinksPayload()
+
+        state.beginRename()
+        assertEquals(ALPINE, state.renameTarget, "the dialog is seeded from the open note")
+        state.renameNote("  Alpine ridge  ")
+        awaitIdle(state)
+
+        val request = transport.sent.last { it.getValue("cmd").jsonPrimitive.content == "rename" }
+        assertEquals("Alpine", request.getValue("note").jsonPrimitive.content)
+        assertEquals("Alpine ridge", request.getValue("title").jsonPrimitive.content)
+        assertEquals(listOf(renamed), state.notes)
+        assertEquals(listOf(renamed), state.tabs, "the open tab follows the new title")
+        assertEquals(renamed, state.selected)
+        assertEquals(source, state.note?.source, "the pane shows the note the engine wrote")
+        assertEquals(emptyList(), state.backlinks, "the links to the old title are gone")
+        assertFalse(state.renaming)
+        assertNull(state.renameTarget)
+        assertNull(state.renameNotice)
+        assertNull(state.error)
+    }
+
+    @Test
+    fun `a rename that breaks links leaves a quiet notice with the count`() {
+        val transport = editingTransport()
+        val state = state(transport, newVaultDir())
+        state.openVault()
+        awaitIdle(state)
+        state.select(ALPINE)
+        awaitIdle(state)
+
+        val renamed = ALPINE.copy(title = "Alpine ridge")
+        transport.results["rename"] = renamedPayload(
+            note = renamed,
+            source = FRONTMATTER.replace("title: Alpine", "title: Alpine ridge") + "\nBody text.\n",
+            broken = 2,
+        )
+        transport.results["list"] = notesPayload(renamed)
+
+        state.beginRename()
+        state.renameNote("Alpine ridge")
+        awaitIdle(state)
+
+        assertEquals("2 notes now have a link that no longer resolves.", state.renameNotice)
+        // The count is a notice, never a dialog, and it is the only thing the rename says.
+        assertNull(state.error)
+        assertEquals("1 note now has a link that no longer resolves.", brokenLinksNotice(1))
+
+        state.dismissRenameNotice()
+        assertNull(state.renameNotice)
+    }
+
+    @Test
+    fun `an empty title is refused for a rename before any request`() {
+        val transport = editingTransport()
+        val state = state(transport, newVaultDir())
+        state.openVault()
+        awaitIdle(state)
+        state.select(ALPINE)
+        awaitIdle(state)
+        val asked = transport.commands.toList()
+
+        state.beginRename()
+        state.renameNote("   ")
+        awaitIdle(state)
+
+        assertEquals("A note needs a title.", state.renameError)
+        assertTrue(state.renaming, "the dialog stays open on the field that needs an answer")
+        assertFalse(state.renameBusy)
+        assertEquals(asked, transport.commands)
+        assertEquals(listOf(ALPINE), state.tabs)
+    }
+
+    @Test
+    fun `a failed rename keeps the dialog open with the engine text`() {
+        val transport = editingTransport()
+        val state = state(transport, newVaultDir())
+        state.openVault()
+        awaitIdle(state)
+        state.select(ALPINE)
+        awaitIdle(state)
+        transport.rejected["rename"] = "A note needs a title"
+
+        state.beginRename()
+        state.renameNote("Alpine ridge")
+        awaitIdle(state)
+
+        assertEquals("The engine rejected rename: A note needs a title", state.renameError)
+        assertTrue(state.renaming)
+        assertFalse(state.renameBusy)
+        assertNull(state.renameNotice)
+        assertEquals(listOf(ALPINE), state.tabs)
+        assertEquals("Alpine", state.selected?.title)
+        assertFalse(state.busy)
+    }
+
     private fun freshTransport(): ScriptedTransport = ScriptedTransport().also { transport ->
         transport.results["list"] = notesPayload()
     }
@@ -1654,6 +1872,30 @@ private fun shownPayload(
     put("source", source)
     putJsonArray("links") { links.forEach { add(it) } }
     put("frontmatter", frontmatter)
+    putJsonArray("warnings") {}
+}
+
+/** One `delete` answer: what moved, and where it landed. */
+private fun deletePayload(
+    path: String,
+    trashed: String = ".trash/2024-06-01T120000-$path",
+): JsonObject = buildJsonObject {
+    put("path", path)
+    put("trashed", trashed)
+    putJsonArray("warnings") {}
+}
+
+/** One `rename` answer: the `show` payload plus how many notes it left with a broken link. */
+private fun renamedPayload(note: NoteRef, source: String, broken: Int): JsonObject = buildJsonObject {
+    note.id?.let { put("id", it) }
+    put("title", note.title)
+    put("kind", note.kind)
+    put("path", note.path)
+    putJsonArray("tags") { note.tags.forEach { add(it) } }
+    put("source", source)
+    putJsonArray("links") {}
+    put("frontmatter", JsonObject(emptyMap()))
+    put("broken_links", broken)
     putJsonArray("warnings") {}
 }
 

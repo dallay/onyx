@@ -51,7 +51,18 @@ class ThrowingSurfaceJvmTest {
 
     private companion object {
         /** Every public method of the client a caller can throw from: the whole command surface. */
-        val CLIENT_SURFACE =
-            setOf("check", "list", "search", "show", "setBody", "create", "graph", "backlinks", "shared")
+        val CLIENT_SURFACE = setOf(
+            "check",
+            "list",
+            "search",
+            "show",
+            "setBody",
+            "create",
+            "rename",
+            "delete",
+            "graph",
+            "backlinks",
+            "shared",
+        )
     }
 }

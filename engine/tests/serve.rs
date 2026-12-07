@@ -914,3 +914,405 @@ fn create_rejects_a_request_it_cannot_honour_without_writing_a_file() {
     let (status, _, _) = server.close();
     assert!(status.success());
 }
+
+/// Every file under `root`, relative with `/`, so a test can say exactly what a move left behind.
+fn files_under(root: &Path) -> Vec<String> {
+    let mut files = Vec::new();
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(directory) = stack.pop() {
+        for entry in fs::read_dir(&directory).unwrap() {
+            let entry = entry.unwrap();
+            let path = entry.path();
+            if entry.file_type().unwrap().is_dir() {
+                stack.push(path);
+            } else {
+                files.push(
+                    path.strip_prefix(root)
+                        .unwrap()
+                        .components()
+                        .map(|part| part.as_os_str().to_str().unwrap())
+                        .collect::<Vec<_>>()
+                        .join("/"),
+                );
+            }
+        }
+    }
+    files.sort();
+    files
+}
+
+/// The files under [root] that are not inside the trash, relative with `/`.
+fn files_outside_trash(root: &Path) -> Vec<String> {
+    files_under(root)
+        .into_iter()
+        .filter(|file| !file.starts_with(".trash/"))
+        .collect()
+}
+
+#[test]
+fn delete_moves_the_note_into_the_vault_trash_and_answers_what_moved() {
+    let workspace = tempdir().unwrap();
+    let root = workspace.path();
+    let body = "---\nid: alpine\ntitle: Alpine summit\ntype: Note\nstatus: active\n---\n\nCuerpo con bytes.\n";
+    note_file(root, "alpine.md", body);
+    // Same file name in another folder: the two notes can only be told apart by their path.
+    note_file(root, "projects/alpine.md", "---\ntitle: Alpine copy\n---\n\nOtra nota.\n");
+    note_file(root, "cortex.md", "---\ntitle: Cortex\n---\n\nEnlaza [[Alpine summit]].\n");
+
+    let mut server = Server::open(root);
+    let response = server.request(json!({"id": 1, "cmd": "delete", "note": "alpine.md"}));
+    assert_eq!(response["ok"], json!(true), "{response}");
+    assert_eq!(response["result"]["path"], "alpine.md");
+    let trashed = response["result"]["trashed"].as_str().unwrap().to_owned();
+    assert!(trashed.starts_with(".trash/"), "the trash lives in the vault: {trashed}");
+    assert!(trashed.ends_with("-alpine.md"), "{trashed}");
+    assert_eq!(
+        response["result"]["warnings"].as_array().unwrap().len(),
+        1,
+        "Cortex links to the note that just left: {response}"
+    );
+    assert!(
+        response["result"]["warnings"][0]
+            .as_str()
+            .unwrap()
+            .starts_with("cortex.md: Note not found"),
+        "{response}"
+    );
+
+    // Nothing was deleted: the same bytes are at the trashed path, under the vault.
+    assert_eq!(fs::read_to_string(root.join(&trashed)).unwrap(), body);
+    assert_eq!(
+        files_outside_trash(root),
+        vec!["cortex.md".to_owned(), "projects/alpine.md".to_owned()],
+        "the note left the notes root and nothing else moved"
+    );
+
+    // The tree, the search and the graph no longer see it, even though it is still in the vault.
+    let listed = server.request(json!({"id": 2, "cmd": "list"}));
+    let titles = listed["result"]["notes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|note| note["title"].as_str().unwrap())
+        .collect::<Vec<_>>();
+    // The listing keeps the order of the walk, which is the file name order.
+    assert_eq!(titles, vec!["Cortex", "Alpine copy"], "{listed}");
+    let searched = server.request(json!({"id": 3, "cmd": "search", "query": "Cuerpo con bytes"}));
+    assert_eq!(searched["result"]["notes"], json!([]), "{searched}");
+    let check = server.request(json!({"id": 4, "cmd": "check"}));
+    assert_eq!(check["result"]["notes"], 2, "a trashed note is not indexed: {check}");
+
+    // The second note has the same file name and gets its own trashed path, folder included.
+    let second = server.request(json!({"id": 5, "cmd": "delete", "note": "projects/alpine.md"}));
+    assert_eq!(second["ok"], json!(true), "{second}");
+    assert_eq!(second["result"]["path"], "projects/alpine.md");
+    let other = second["result"]["trashed"].as_str().unwrap().to_owned();
+    assert!(other.ends_with("-projects/alpine.md"), "{other}");
+    assert_ne!(trashed, other, "two notes with one file name must not collide");
+    assert_eq!(
+        fs::read_to_string(root.join(&other)).unwrap(),
+        "---\ntitle: Alpine copy\n---\n\nOtra nota.\n"
+    );
+    assert_eq!(files_outside_trash(root), vec!["cortex.md".to_owned()]);
+
+    let (status, stderr, stray) = server.close();
+    assert!(status.success(), "a delete must not end the session");
+    assert_eq!(stderr, "");
+    assert_eq!(stray, "");
+}
+
+#[test]
+fn delete_puts_the_trash_beside_a_narrowed_notes_root_and_not_inside_it() {
+    let workspace = tempdir().unwrap();
+    let notes = workspace.path().join("notes");
+    fs::create_dir_all(&notes).unwrap();
+    fs::write(notes.join("alpha.md"), "---\ntitle: Alpha\n---\n\nCuerpo.\n").unwrap();
+
+    let mut server = Server::open_with_notes_root(workspace.path(), "notes");
+    let response = server.request(json!({"id": 1, "cmd": "delete", "note": "Alpha"}));
+    assert_eq!(response["ok"], json!(true), "{response}");
+    let trashed = response["result"]["trashed"].as_str().unwrap().to_owned();
+    assert!(
+        trashed.starts_with(".trash/") && trashed.ends_with("-alpha.md"),
+        "the trash belongs to the vault, not to the notes root: {trashed}"
+    );
+    assert!(workspace.path().join(&trashed).is_file());
+    assert_eq!(
+        files_under(workspace.path()),
+        vec![trashed],
+        "the notes root keeps no copy of the note"
+    );
+    let check = server.request(json!({"id": 2, "cmd": "check"}));
+    assert_eq!(check["result"]["notes"], 0, "{check}");
+
+    let (status, _, _) = server.close();
+    assert!(status.success());
+}
+
+#[test]
+fn delete_refuses_a_notes_root_that_escapes_the_vault() {
+    let parent = tempdir().unwrap();
+    let vault = parent.path().join("vault");
+    fs::create_dir_all(&vault).unwrap();
+    let loose = "---\ntitle: Loose\n---\n\nFuera del vault.\n";
+    fs::write(parent.path().join("loose.md"), loose).unwrap();
+
+    // A notes root of `..` reads notes from outside the vault. Trashing one of them would move a
+    // file into a vault it did not come from, so the delete is refused before anything moves.
+    let mut server = Server::open_at(&vault, Some(".."));
+    let response = server.request(json!({"id": 1, "cmd": "delete", "note": "Loose"}));
+    assert_eq!(response["ok"], json!(false), "{response}");
+    let message = response["error"].as_str().unwrap();
+    assert!(message.contains("outside the vault"), "{message}");
+    assert_eq!(
+        fs::read_to_string(parent.path().join("loose.md")).unwrap(),
+        loose,
+        "a refused delete leaves the original untouched"
+    );
+    assert_eq!(
+        files_under(&vault),
+        Vec::<String>::new(),
+        "nothing may be written into the vault"
+    );
+
+    // The session is still usable.
+    let after = server.request(json!({"id": 2, "cmd": "check"}));
+    assert_eq!(after["ok"], json!(true), "{after}");
+    assert_eq!(after["result"]["notes"], 1);
+
+    let (status, _, _) = server.close();
+    assert!(status.success());
+}
+
+#[test]
+fn rename_changes_only_the_title_and_reports_the_links_it_broke() {
+    let workspace = tempdir().unwrap();
+    let root = workspace.path();
+    // The file name is not the title, so renaming the title really does take the name away from
+    // `[[Kotlin]]`: a link to a file-stem title would keep resolving and prove nothing.
+    let original = "---\nid: kotlin\ntitle: Kotlin\nstatus: active\ntags: [language]\n---\n\nLenguaje tipado.\n";
+    note_file(root, "k1.md", original);
+    note_file(root, "cortex.md", "---\ntitle: Cortex\n---\n\nUsa [[Kotlin]].\n");
+    note_file(
+        root,
+        "profile.md",
+        "---\ntitle: Profile\n---\n\nUsa [[Kotlin]] y [[Kotlin|el lenguaje]].\n",
+    );
+
+    let mut server = Server::open(root);
+    let response = server.request(json!({
+        "id": 1, "cmd": "rename", "note": "Kotlin", "title": "  Kotlin JVM  "
+    }));
+    assert_eq!(response["ok"], json!(true), "{response}");
+    assert_eq!(response["result"]["title"], "Kotlin JVM");
+    assert_eq!(response["result"]["id"], "kotlin", "the id is not rewritten");
+    assert_eq!(response["result"]["path"], "k1.md", "the file name is not rewritten");
+    assert_eq!(response["result"]["kind"], "Note");
+    // Both notes that linked to the old title count once each, whatever the number of links.
+    assert_eq!(response["result"]["broken_links"], 2, "{response}");
+
+    // The file is the same file, with one value changed and every other byte kept.
+    let renamed = "---\nid: kotlin\ntitle: Kotlin JVM\nstatus: active\ntags: [language]\n---\n\nLenguaje tipado.\n";
+    assert_eq!(fs::read_to_string(root.join("k1.md")).unwrap(), renamed);
+    assert_eq!(response["result"]["source"], renamed);
+    assert_eq!(
+        fs::read_to_string(root.join("cortex.md")).unwrap(),
+        "---\ntitle: Cortex\n---\n\nUsa [[Kotlin]].\n",
+        "a rename never rewrites the notes that link to the renamed one"
+    );
+
+    // Renaming again breaks nothing new: the links were already broken.
+    let again = server.request(json!({
+        "id": 2, "cmd": "rename", "note": "Kotlin JVM", "title": "Kotlin VM"
+    }));
+    assert_eq!(again["ok"], json!(true), "{again}");
+    assert_eq!(again["result"]["broken_links"], 0, "{again}");
+
+    // The tree lists the note under its new title and the links it left behind are warnings.
+    let listed = server.request(json!({"id": 3, "cmd": "list"}));
+    let titles = listed["result"]["notes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|note| note["title"].as_str().unwrap())
+        .collect::<Vec<_>>();
+    assert!(titles.contains(&"Kotlin VM"), "{listed}");
+    let check = server.request(json!({"id": 4, "cmd": "check"}));
+    let warnings = check["result"]["warnings"].as_array().unwrap();
+    assert_eq!(warnings.len(), 3, "two notes, three links left behind: {check}");
+    assert!(
+        warnings
+            .iter()
+            .all(|warning| warning.as_str().unwrap().contains("\"Kotlin\"")),
+        "{check}"
+    );
+
+    let (status, stderr, stray) = server.close();
+    assert!(status.success());
+    assert_eq!(stderr, "");
+    assert_eq!(stray, "");
+}
+
+#[test]
+fn rename_rejects_an_empty_title_and_leaves_the_file_alone() {
+    let workspace = tempdir().unwrap();
+    let root = workspace.path();
+    let original = "---\nid: alpine\ntitle: Alpine\n---\n\nCuerpo.\n";
+    note_file(root, "alpine.md", original);
+
+    let mut server = Server::open(root);
+    let blank = server.request(json!({
+        "id": 1, "cmd": "rename", "note": "Alpine", "title": "   "
+    }));
+    assert_eq!(blank["ok"], json!(false), "{blank}");
+    assert!(blank["error"].as_str().unwrap().contains("title"), "{blank}");
+
+    let missing = server.request(json!({"id": 2, "cmd": "rename", "note": "Alpine"}));
+    assert_eq!(missing["ok"], json!(false), "{missing}");
+    assert!(missing["error"].as_str().unwrap().contains("title"), "{missing}");
+
+    let unknown = server.request(json!({
+        "id": 3, "cmd": "rename", "note": "Missing", "title": "Otro"
+    }));
+    assert_eq!(unknown["ok"], json!(false), "{unknown}");
+    assert!(unknown["error"].as_str().unwrap().contains("not found"), "{unknown}");
+
+    assert_eq!(fs::read_to_string(root.join("alpine.md")).unwrap(), original);
+    // The session still answers after the refusals.
+    let shown = server.request(json!({"id": 4, "cmd": "show", "note": "Alpine"}));
+    assert_eq!(shown["ok"], json!(true), "{shown}");
+
+    let (status, _, _) = server.close();
+    assert!(status.success());
+}
+
+#[test]
+fn rename_gives_a_title_to_a_note_that_had_none() {
+    let workspace = tempdir().unwrap();
+    let root = workspace.path();
+    note_file(root, "loose.md", "Sin frontmatter.\n");
+    note_file(root, "bare.md", "---\nid: bare\nstatus: draft\n---\n\nCuerpo.\n");
+
+    let mut server = Server::open(root);
+    let loose = server.request(json!({
+        "id": 1, "cmd": "rename", "note": "loose", "title": "Loose note"
+    }));
+    assert_eq!(loose["ok"], json!(true), "{loose}");
+    assert_eq!(loose["result"]["title"], "Loose note");
+    assert_eq!(loose["result"]["id"], Value::Null, "no id is invented");
+    assert_eq!(
+        fs::read_to_string(root.join("loose.md")).unwrap(),
+        "---\ntitle: Loose note\n---\n\nSin frontmatter.\n",
+        "the body keeps its bytes and the block holds only the new title"
+    );
+
+    let bare = server.request(json!({
+        "id": 2, "cmd": "rename", "note": "bare", "title": "Bare note"
+    }));
+    assert_eq!(bare["ok"], json!(true), "{bare}");
+    assert_eq!(
+        fs::read_to_string(root.join("bare.md")).unwrap(),
+        "---\nid: bare\nstatus: draft\ntitle: Bare note\n---\n\nCuerpo.\n",
+        "a note without a title key gains one after the keys it already had"
+    );
+
+    let (status, _, _) = server.close();
+    assert!(status.success());
+}
+
+#[test]
+fn rename_preserves_crlf_and_the_keys_it_does_not_touch() {
+    let workspace = tempdir().unwrap();
+    let root = workspace.path();
+    note_file(
+        root,
+        "kotlin.md",
+        "---\r\nid: kotlin\r\ntitle: Kotlin\r\nstatus: active\r\n---\r\n\r\nCuerpo.\r\n",
+    );
+
+    let mut server = Server::open(root);
+    let response = server.request(json!({
+        "id": 1, "cmd": "rename", "note": "Kotlin", "title": "Kotlin JVM"
+    }));
+    assert_eq!(response["ok"], json!(true), "{response}");
+    assert_eq!(
+        fs::read_to_string(root.join("kotlin.md")).unwrap(),
+        "---\r\nid: kotlin\r\ntitle: Kotlin JVM\r\nstatus: active\r\n---\r\n\r\nCuerpo.\r\n",
+        "the line endings of the block are not rewritten"
+    );
+
+    let (status, _, _) = server.close();
+    assert!(status.success());
+}
+
+#[test]
+fn a_title_that_needs_yaml_quoting_is_written_as_yaml() {
+    let workspace = tempdir().unwrap();
+    let root = workspace.path();
+    note_file(root, "note.md", "---\nid: n\ntitle: Note\n---\n\nCuerpo.\n");
+
+    let mut server = Server::open(root);
+    let response = server.request(json!({
+        "id": 1, "cmd": "rename", "note": "Note", "title": "Estado: activo #1"
+    }));
+    assert_eq!(response["ok"], json!(true), "{response}");
+    assert_eq!(response["result"]["title"], "Estado: activo #1");
+    assert_eq!(
+        response["result"]["frontmatter"]["title"],
+        "Estado: activo #1",
+        "the block must still parse as YAML: {response}"
+    );
+    let check = server.request(json!({"id": 2, "cmd": "check"}));
+    assert_eq!(check["result"]["warnings"], json!([]), "{check}");
+
+    let (status, _, _) = server.close();
+    assert!(status.success());
+}
+
+#[test]
+fn a_link_to_the_old_title_survives_when_the_file_name_is_that_title() {
+    // The resolver matches a body link against the title, the file stem and the path, so renaming
+    // the title of `alpine.md` takes nothing away from `[[Alpine]]`. The count must say so: a
+    // rename breaks a link only when it really does.
+    let workspace = tempdir().unwrap();
+    let root = workspace.path();
+    note_file(root, "alpine.md", "---\nid: alpine\ntitle: Alpine\n---\n\nCuerpo.\n");
+    note_file(root, "cortex.md", "---\ntitle: Cortex\n---\n\nUsa [[Alpine]].\n");
+
+    let mut server = Server::open(root);
+    let response = server.request(json!({
+        "id": 1, "cmd": "rename", "note": "Alpine", "title": "Alpine ridge"
+    }));
+    assert_eq!(response["ok"], json!(true), "{response}");
+    assert_eq!(response["result"]["broken_links"], 0, "{response}");
+    assert_eq!(response["result"]["warnings"], json!([]), "{response}");
+
+    let (status, _, _) = server.close();
+    assert!(status.success());
+}
+
+#[test]
+fn rename_keeps_every_line_around_the_title_untouched() {
+    let workspace = tempdir().unwrap();
+    let root = workspace.path();
+    note_file(
+        root,
+        "note.md",
+        "---\nid: n\ndescription: |\n  First line.\n  Second line.\ntitle: Alpine\n\n# Why it exists\ntype: Note\n---\n\nCuerpo.\n",
+    );
+
+    let mut server = Server::open(root);
+    let response = server.request(json!({
+        "id": 1, "cmd": "rename", "note": "Alpine", "title": "Alpine ridge"
+    }));
+    assert_eq!(response["ok"], json!(true), "{response}");
+    assert_eq!(
+        fs::read_to_string(root.join("note.md")).unwrap(),
+        "---\nid: n\ndescription: |\n  First line.\n  Second line.\ntitle: Alpine ridge\n\n# Why it exists\ntype: Note\n---\n\nCuerpo.\n",
+        "only the title line changed: a block value and a comment are other lines, not its value"
+    );
+    assert_eq!(response["result"]["frontmatter"]["description"], "First line.\nSecond line.\n");
+
+    let (status, _, _) = server.close();
+    assert!(status.success());
+}

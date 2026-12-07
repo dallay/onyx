@@ -1,7 +1,8 @@
 use clap::{Parser, Subcommand, ValueEnum};
 use onyx_cli::{
     Direction as FilterDirection, Edge, Frontmatter, Graph, Note, Query, Relation, Result,
-    Selection, Session, create_note_at, notes_path, payload, select, set_body,
+    Selection, Session, Vault, broken_links_note, create_note_at, delete_payload, notes_path,
+    payload, rename_payload, select, set_body,
 };
 use serde::Serialize;
 use std::io::{BufRead, Read, Write};
@@ -49,6 +50,10 @@ enum Action {
     },
     /// Replace a note body read from stdin, preserving its frontmatter byte for byte.
     SetBody { note: String },
+    /// Change a note's title in the frontmatter, keeping its file name, its id and its links.
+    Rename { note: String, title: String },
+    /// Move a note to <vault>/.trash, keeping the file's bytes; never deletes it permanently.
+    Delete { note: String },
     /// List notes, optionally filtering by type.
     List {
         #[arg(long = "type")]
@@ -151,6 +156,11 @@ fn run(cli: Cli) -> Result<()> {
     if let Action::Serve = command {
         return serve(&workspace, &notes_root);
     }
+    match &command {
+        Action::Rename { note, title } => return rename_at(&workspace, &notes_root, note, title, json),
+        Action::Delete { note } => return delete_at(&workspace, &notes_root, note, json),
+        _ => {}
+    }
 
     let graph = Graph::load_at(&workspace, &notes_root)?;
     if !json {
@@ -172,7 +182,9 @@ fn run(cli: Cli) -> Result<()> {
         Action::Edit { note, editor } => {
             return edit(&workspace, &notes_root, &graph, &note, editor);
         }
-        Action::New { .. } | Action::Serve => unreachable!(),
+        Action::New { .. } | Action::Serve | Action::Rename { .. } | Action::Delete { .. } => {
+            unreachable!()
+        }
         Action::Show { note } => run_query(&graph, Query::Show { note }, json),
         Action::List { kind } => run_query(&graph, Query::List { kind }, json),
         Action::Search { query, kind } => run_query(&graph, Query::Search { query, kind }, json),
@@ -222,6 +234,51 @@ fn run_query(graph: &Graph, query: Query, json: bool) -> Result<()> {
     if matches!(query, Query::Check) && !graph.warnings.is_empty() {
         return Err(format!("{} workspace issue(s)", graph.warnings.len()).into());
     }
+    Ok(())
+}
+
+/// Rename one note and answer with the note as it now reads, plus the links the rename broke.
+///
+/// The count goes to the error stream as a `Warning:` line, like every other diagnostic, so a
+/// caller reading standard output sees exactly the path the note keeps; `--json` publishes the
+/// same payload the protocol does and prints no warning line, as it does for every command.
+fn rename_at(workspace: &Path, notes_root: &Path, note: &str, title: &str, json: bool) -> Result<()> {
+    let mut vault = Vault::at(workspace, notes_root);
+    let renamed = vault.rename(note, title)?;
+    // Found by its path rather than by its title: the title just changed.
+    let index = vault
+        .graph()
+        .notes
+        .iter()
+        .position(|note| note.relative_path == renamed.relative_path)
+        .ok_or_else(|| {
+            format!(
+                "the renamed note {} is missing from the vault",
+                renamed.relative_path
+            )
+        })?;
+    if json {
+        return emit(&rename_payload(
+            vault.graph(),
+            &vault.graph().notes[index],
+            renamed.broken_links,
+        ));
+    }
+    println!("{}", renamed.relative_path);
+    if renamed.broken_links > 0 {
+        eprintln!("Warning: {}", broken_links_note(renamed.broken_links));
+    }
+    Ok(())
+}
+
+/// Move one note to the vault's trash and print where it landed, relative to the vault.
+fn delete_at(workspace: &Path, notes_root: &Path, note: &str, json: bool) -> Result<()> {
+    let mut vault = Vault::at(workspace, notes_root);
+    let trashed = vault.delete(note)?;
+    if json {
+        return emit(&delete_payload(vault.graph(), &trashed));
+    }
+    println!("{}", trashed.trashed);
     Ok(())
 }
 

@@ -559,3 +559,67 @@ fn set_body_reads_the_new_body_from_stdin() {
     assert!(on_disk.contains("Desde stdin."), "{on_disk}");
     assert!(!on_disk.contains("Viejo."), "{on_disk}");
 }
+
+#[test]
+fn delete_moves_the_note_into_the_vault_trash_and_prints_where() {
+    let workspace = tempdir().unwrap();
+    let root = workspace.path();
+    let body = "---\nid: alpine\ntitle: Alpine\nstatus: active\n---\n\nCuerpo.\n";
+    fs::write(root.join("alpine.md"), body).unwrap();
+
+    let trashed = successful(run(root, &["delete", "Alpine"]));
+    let trashed = trashed.trim();
+    assert!(trashed.starts_with(".trash/"), "{trashed}");
+    assert!(trashed.ends_with("-alpine.md"), "{trashed}");
+    assert!(!root.join("alpine.md").exists(), "the note left the notes root");
+    assert_eq!(fs::read_to_string(root.join(trashed)).unwrap(), body);
+    assert_eq!(
+        successful(run(root, &["check"])).trim(),
+        "0 notes, 0 relationships."
+    );
+
+    // A note that does not exist is refused and nothing is moved.
+    let missing = run(root, &["delete", "Missing"]);
+    assert!(!missing.status.success());
+    assert!(String::from_utf8_lossy(&missing.stderr).contains("Note not found"));
+    assert_eq!(fs::read_to_string(root.join(trashed)).unwrap(), body);
+}
+
+#[test]
+fn rename_changes_the_title_and_warns_about_the_links_it_broke() {
+    let workspace = tempdir().unwrap();
+    let root = workspace.path();
+    // The file name is not the title, so `[[Kotlin]]` really stops resolving.
+    fs::write(
+        root.join("k1.md"),
+        "---\nid: kotlin\ntitle: Kotlin\nstatus: active\n---\n\nCuerpo.\n",
+    )
+    .unwrap();
+    fs::write(root.join("cortex.md"), "---\ntitle: Cortex\n---\n\nUsa [[Kotlin]].\n").unwrap();
+
+    let output = run(root, &["rename", "Kotlin", "Kotlin JVM"]);
+    let stderr = String::from_utf8(output.stderr.clone()).unwrap();
+    assert_eq!(successful(output).trim(), "k1.md");
+    assert_eq!(
+        stderr,
+        "Warning: 1 note now has a link that does not resolve.\n"
+    );
+    assert_eq!(
+        fs::read_to_string(root.join("k1.md")).unwrap(),
+        "---\nid: kotlin\ntitle: Kotlin JVM\nstatus: active\n---\n\nCuerpo.\n"
+    );
+
+    // `--json` publishes the same answer the protocol does, count included.
+    let json = successful(run(root, &["--json", "rename", "Kotlin JVM", "Kotlin VM"]));
+    let payload: serde_json::Value = serde_json::from_str(&json).unwrap();
+    assert_eq!(payload["title"], "Kotlin VM");
+    assert_eq!(payload["broken_links"], 0);
+
+    // An empty title is refused with a nonzero exit code and the file is untouched.
+    let blank = run(root, &["rename", "Kotlin VM", "   "]);
+    assert!(!blank.status.success());
+    assert!(String::from_utf8_lossy(&blank.stderr).contains("A note needs a title"));
+    assert!(fs::read_to_string(root.join("k1.md"))
+        .unwrap()
+        .contains("title: Kotlin VM"));
+}

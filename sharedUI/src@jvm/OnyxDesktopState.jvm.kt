@@ -428,6 +428,37 @@ class OnyxDesktopState(
     var notePaneMode by mutableStateOf(NotePaneMode.Document)
         private set
 
+    /** Whether the rename dialog is on screen. */
+    var renaming by mutableStateOf(false)
+        private set
+
+    /**
+     * The note the rename dialog is editing, or `null` while it is closed.
+     *
+     * Kept by path rather than as free text: the dialog is seeded from this note's current title,
+     * and the request names it, so what the user renames is always what the dialog says it is.
+     */
+    var renameTarget by mutableStateOf<NoteRef?>(null)
+        private set
+
+    /** Whether a rename request is running. */
+    var renameBusy by mutableStateOf(false)
+        private set
+
+    /** Why the rename dialog refused the last attempt or the engine rejected it, already described. */
+    var renameError by mutableStateOf<String?>(null)
+        private set
+
+    /**
+     * The quiet notice the last rename left behind, or `null` when there is nothing to say.
+     *
+     * Renaming a note's title does not rewrite the notes that link to it — that is a larger feature
+     * with its own risks — so a rename that broke references counts the notes affected and says so
+     * here, quietly, instead of opening a dialog over the note the user just renamed.
+     */
+    var renameNotice by mutableStateOf<String?>(null)
+        private set
+
     /** The neighbourhood [selected] is drawn at the centre of, or `null` while it loads or failed. */
     var graph by mutableStateOf<LocalNoteGraph?>(null)
         private set
@@ -607,6 +638,8 @@ class OnyxDesktopState(
         clearGraph()
         closeQuickSwitcher()
         cancelCreate()
+        cancelRename()
+        renameNotice = null
         clearEdit()
         scope.launch {
             try {
@@ -723,6 +756,8 @@ class OnyxDesktopState(
                 clearGraph()
                 closeQuickSwitcher()
                 cancelCreate()
+                cancelRename()
+                renameNotice = null
                 // The start screen offers what actually opened, so only a live vault is recorded.
                 // A vault that is already on the list keeps the name the user gave it.
                 val known = recentVaults.firstOrNull { it.path == vault } ?: RecentVault(vault)
@@ -1220,6 +1255,156 @@ class OnyxDesktopState(
         }
     }
 
+    /**
+     * Opens the rename dialog on [target], seeded with the title the note has now.
+     *
+     * The form belongs to the state for the same reason the create form does: opening it, refusing
+     * a blank title, sending the request and closing it on success are all reachable without a
+     * composition. A draft pins the pane to the note being edited, so renaming is refused with the
+     * same sentence the rest of the pane uses until the draft is saved or cancelled.
+     */
+    fun beginRename(target: NoteRef? = selected) {
+        if (client == null) return
+        val note = target ?: return
+        if (refuseWhileEditing("renaming it")) return
+        // The palette and the two forms all own the keyboard, so opening one puts the others away.
+        closeQuickSwitcher()
+        cancelCreate()
+        renameError = null
+        renameBusy = false
+        renameTarget = note
+        renaming = true
+    }
+
+    /** Closes the rename dialog without sending anything. */
+    fun cancelRename() {
+        if (!renaming && renameTarget == null) return
+        renaming = false
+        renameTarget = null
+        renameBusy = false
+        renameError = null
+    }
+
+    /** Drops the notice a rename left behind, which is what its own dismiss control does. */
+    fun dismissRenameNotice() {
+        renameNotice = null
+    }
+
+    /**
+     * Renames [renameTarget] to [title] and updates the tab strip and the tree from the answer.
+     *
+     * The title is validated here, before any request: a blank one is refused in [renameError] and
+     * nothing is sent, exactly as the create form refuses one. The vault is re-listed afterwards
+     * because the tree is ordered by title, so a rename can move the row as well as relabel it; the
+     * open tab is edited in place and keeps its position, and the pane shows the note the engine
+     * just wrote rather than the title the client asked for.
+     *
+     * The engine leaves the notes that link to the old title untouched, so its answer counts the
+     * ones whose link stopped resolving and that becomes [renameNotice] — never a dialog. Those
+     * links are what the Backlinks pane lists, so it is re-read rather than left saying that a note
+     * points here when its `[[...]]` no longer resolves.
+     */
+    fun renameNote(title: String) {
+        val active = client ?: return
+        val target = renameTarget ?: return
+        val trimmed = title.trim()
+        if (trimmed.isEmpty()) {
+            renameError = "A note needs a title."
+            return
+        }
+        renameError = null
+        renameBusy = true
+        val mine = begin()
+        scope.launch {
+            try {
+                val renamed = withContext(Dispatchers.IO) { active.rename(target.title, trimmed) }
+                if (!isCurrent(mine)) return@launch
+                // The tree is sorted by title, so the listing decides where the row belongs now.
+                val listed = withContext(Dispatchers.IO) { active.list() }
+                if (!isCurrent(mine)) return@launch
+                notes = notesInPaneOrder(listed.notes)
+                val fresh = notes.firstOrNull { it.path == renamed.path } ?: renamed.note
+                refreshTab(renamed.path, fresh)
+                if (selected?.path == renamed.path) {
+                    selected = fresh
+                    note = renamed
+                }
+                renaming = false
+                renameTarget = null
+                renameBusy = false
+                renameNotice = renamed.brokenLinks.takeIf { it > 0 }?.let(::brokenLinksNotice)
+                if (selected?.path == renamed.path) reloadBacklinks(active, fresh, mine)
+                // The graph is the pane's other view of the same note, so its labels follow.
+                if (notePaneMode == NotePaneMode.Graph) loadGraph()
+            } catch (failure: CancellationException) {
+                throw failure
+            } catch (failure: Exception) {
+                if (isCurrent(mine)) {
+                    // The dialog stays open with the engine's own words, so the title is not retyped.
+                    renameError = describe(failure)
+                    renameBusy = false
+                }
+            } finally {
+                end(mine)
+            }
+        }
+    }
+
+    /**
+     * Moves [target] to the vault's trash, closes every tab showing it and re-lists the vault.
+     *
+     * The engine never deletes the file, so a mistake is recoverable from `<vault>/.trash`; that is
+     * also why the window asks nothing before doing it. A failed delete changes nothing: the
+     * listing, the tabs, the selection and the pane are only written once the engine has answered,
+     * so a refusal leaves everything exactly as it was and only the error banner says why.
+     *
+     * The note being edited keeps the pane until it is saved or cancelled, exactly as closing its
+     * tab does; deleting another note while a draft is open takes nothing away from the draft.
+     */
+    fun delete(target: NoteRef) {
+        val active = client ?: return
+        if (editing && selected?.path == target.path) {
+            refuseWhileEditing("deleting it")
+            return
+        }
+        val mine = begin()
+        scope.launch {
+            try {
+                withContext(Dispatchers.IO) { active.delete(target.title) }
+                if (!isCurrent(mine)) return@launch
+                val listed = withContext(Dispatchers.IO) { active.list() }
+                if (!isCurrent(mine)) return@launch
+                notes = notesInPaneOrder(listed.notes)
+                val wasActive = selected?.path == target.path
+                val index = tabs.indexOfFirst { it.path == target.path }
+                if (index >= 0) tabs = tabs.toMutableList().also { it.removeAt(index) }
+                // A notice about links the deleted note took part in would outlive the note.
+                renameNotice = null
+                if (!wasActive) {
+                    // The deleted note may have been one of the notes pointing at the one on
+                    // screen, so that panel is re-read instead of keeping a row that cannot open.
+                    selected?.let { reloadBacklinks(active, it, mine) }
+                    return@launch
+                }
+                // The tab that was on the right takes over, then the one on the left, as closing a
+                // tab already does; with none left the pane returns to its empty state.
+                val neighbour = tabs.getOrNull(index) ?: tabs.lastOrNull()
+                if (neighbour == null) showNothing() else select(neighbour)
+            } catch (failure: CancellationException) {
+                throw failure
+            } catch (failure: Exception) {
+                if (isCurrent(mine)) error = describe(failure)
+            } finally {
+                end(mine)
+            }
+        }
+    }
+
+    /** Moves the note on screen to the trash: what the pane's action and `Cmd+Backspace` call. */
+    fun deleteSelected() {
+        selected?.let(::delete)
+    }
+
     /** Opens the quick switcher, unless there is no vault or a draft is pinned to the pane. */
     fun openQuickSwitcher() {
         if (client == null) return
@@ -1369,6 +1554,27 @@ class OnyxDesktopState(
     }
 
     /**
+     * Re-reads the Backlinks pane for [target], leaving the note and the draft alone.
+     *
+     * A rename breaks the links that pointed at the old title and a delete removes a note that may
+     * have pointed at the open one, so the panel would otherwise list a row that no longer resolves
+     * — or keep one for a note that is gone. A failure only fills [backlinksError], exactly as it
+     * does when the panel is first read.
+     */
+    private suspend fun reloadBacklinks(active: OnyxClient, target: NoteRef, mine: Int) {
+        try {
+            val incoming = withContext(Dispatchers.IO) { active.backlinks(target.title) }
+            if (!isCurrent(mine)) return
+            backlinks = incoming.backlinks
+            backlinksError = null
+        } catch (failure: CancellationException) {
+            throw failure
+        } catch (failure: Exception) {
+            if (isCurrent(mine)) backlinksError = describe(failure)
+        }
+    }
+
+    /**
      * Replaces the open tab of [path] with [fresh], keeping its place in the strip.
      *
      * A note retitled or re-kinded on disk is still the same tab: only what the tab shows changed,
@@ -1405,4 +1611,15 @@ private fun describe(failure: Exception): String = when (failure) {
     is EngineRequestException -> "The engine rejected ${failure.command}: ${failure.engineMessage}"
     is EngineTransportException -> failure.message ?: "The engine connection failed."
     else -> failure.message ?: failure.toString()
+}
+
+/**
+ * The one sentence about the links a rename stopped resolving, as the quiet notice shows it.
+ *
+ * It counts notes, not links: a note that links three times to the old title is still one note the
+ * reader can no longer follow.
+ */
+internal fun brokenLinksNotice(count: Int): String = when (count) {
+    1 -> "1 note now has a link that no longer resolves."
+    else -> "$count notes now have a link that no longer resolves."
 }

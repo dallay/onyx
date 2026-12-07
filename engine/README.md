@@ -2,7 +2,7 @@
 
 La CLI de Onyx convierte un directorio de notas Markdown en un grafo semántico consultable. Los archivos son los datos persistentes. Cada consulta vuelve a leer la raíz de notas y reconstruye el grafo en memoria para reflejar los cambios hechos desde cualquier editor.
 
-La raíz de notas es el propio directorio del espacio, así que un vault de Obsidian funciona apuntando `-w` a él: se leen todos los `.md` de forma recursiva y no hace falta ninguna carpeta `notes/`. `--notes-root <DIR>` limita el indexado a un subdirectorio, siempre relativo al espacio. Las rutas que se muestran son relativas a la raíz de notas, así que un archivo en `<vault>/cortex/foo.md` se anuncia como `cortex/foo.md`. Las entradas ocultas se ignoran: `.obsidian`, `.git` y `.DS_Store` nunca se convierten en notas.
+La raíz de notas es el propio directorio del espacio, así que un vault de Obsidian funciona apuntando `-w` a él: se leen todos los `.md` de forma recursiva y no hace falta ninguna carpeta `notes/`. `--notes-root <DIR>` limita el indexado a un subdirectorio, siempre relativo al espacio. Las rutas que se muestran son relativas a la raíz de notas, así que un archivo en `<vault>/cortex/foo.md` se anuncia como `cortex/foo.md`. Las entradas ocultas se ignoran: `.obsidian`, `.git`, `.DS_Store` y la papelera `.trash` nunca se convierten en notas. El motor salta cualquier directorio que empiece por punto, así que una nota borrada deja el árbol, el grafo y la búsqueda sin tocar el indexador.
 
 La raíz de notas tiene que existir y ser un directorio. Si no existe, o si existe pero es un archivo, cualquier comando de lectura y también `serve` fallan antes de leer nada, con la ruta resuelta en el mensaje y un código de salida distinto de cero: `Error: Notes root does not exist: /tmp/onyx-demo` o `Error: Notes root is not a directory: /tmp/onyx-demo/notes.md`. Así un directorio equivocado no se confunde con un vault vacío. Un directorio que existe, se puede leer y no contiene ningún Markdown sí es un vault válido: informa de `0 notes, 0 relationships.` y termina con código 0. La única excepción es `new`, que crea la raíz cuando falta porque escribir la primera nota es una escritura explícita.
 
@@ -57,7 +57,7 @@ Un destino puede ser un ID, un nombre de nota o una ruta relativa a la raíz de 
 
 ## Salida JSON
 
-La bandera global `--json` sustituye el texto por un objeto JSON de una sola línea, pensado para un cliente de escritorio que consume el motor por un subproceso. Funciona con `check`, `list`, `search`, `graph`, `shared`, `backlinks` y `show`; `new` y `edit` no la usan, y `serve` la acepta pero la ignora porque su salida ya es JSON. Sin la bandera, cada comando imprime exactamente lo mismo que antes, incluidos los avisos `Warning:` en la salida de error.
+La bandera global `--json` sustituye el texto por un objeto JSON de una sola línea, pensado para un cliente de escritorio que consume el motor por un subproceso. Funciona con `check`, `list`, `search`, `graph`, `shared`, `backlinks`, `show`, `rename` y `delete`; `new` y `edit` no la usan, y `serve` la acepta pero la ignora porque su salida ya es JSON. En `rename` y `delete` el objeto es el mismo que responde el protocolo, y el aviso de enlaces rotos viaja dentro de `broken_links` en vez de por la salida de error. Sin la bandera, cada comando imprime exactamente lo mismo que antes, incluidos los avisos `Warning:` en la salida de error.
 
 Una nota se serializa como `{id, title, kind, path, tags}`: `id` vale `null` si el frontmatter no declara ninguno y `path` es la ruta relativa a la raíz de notas, con `/` como separador. Todas las respuestas llevan `warnings` en el nivel superior, así que un cliente ve los destinos que faltan o son ambiguos en un solo sitio. Con `--json` no se escribe ninguna línea `Warning:`; los errores de resolución siguen saliendo en la salida de error con el mismo código de salida que el modo de texto. Una raíz de notas ausente o que no es un directorio también es un fallo en este modo: no se imprime ningún objeto en la salida estándar, el mensaje sale en la salida de error y el código de salida no es cero.
 
@@ -68,6 +68,8 @@ Una nota se serializa como `{id, title, kind, path, tags}`: `id` vale `null` si 
 | `show` | los campos de la nota, `source` con el Markdown original, `links` con los destinos `[[...]]` del cuerpo y `frontmatter` con todas las claves del bloque, modeladas o no |
 | `graph` | `{edges, warnings}`, y cada arista es `{source, predicate, target}` con notas en los dos extremos |
 | `backlinks` | `{backlinks, warnings}`, y cada entrada es `{source, predicate}`: la nota que apunta y la relación con la que lo hace |
+| `rename` | la nota en la forma de `show` más `broken_links` con las notas cuyo enlace dejó de resolver |
+| `delete` | `{path, trashed, warnings}`, con la ruta que tenía la nota y la de la papelera relativa al vault |
 
 ```sh
 ./target/debug/onyx -w examples/profile-tailors --notes-root notes --json check
@@ -110,13 +112,38 @@ Dos claves repetidas en el mismo bloque invalidan el bloque entero, como antes: 
 
 ## Editar el cuerpo de una nota
 
-La única escritura de este MVP es el cuerpo de una nota ya existente. El frontmatter se conserva byte a byte, incluidas las claves que el motor no modela:
+`set-body` escribe el cuerpo de una nota ya existente. El frontmatter se conserva byte a byte, incluidas las claves que el motor no modela:
 
 ```sh
 printf 'Cuerpo nuevo.\n' | ./target/debug/onyx -w /tmp/onyx-demo set-body "Mi proyecto"
 ```
 
 `set-body` lee el cuerpo nuevo de la entrada estándar e imprime la ruta relativa de la nota escrita. Es la ruta que evita perder `status`, `aliases` o cualquier otra clave que el motor no interprete: nunca se reconstruye el archivo a partir del modelo, solo se sustituye lo que sigue al bloque de frontmatter.
+
+## Renombrar y borrar notas
+
+`rename` cambia el `title` del frontmatter y nada más: el archivo conserva su nombre, su `id` y todas las demás claves byte a byte, y la escritura es atómica. Imprime la ruta relativa que la nota conserva.
+
+```sh
+./target/debug/onyx -w /tmp/onyx-demo rename "Mi proyecto" "Mi primer proyecto"
+```
+
+Lo que **no** hace es reescribir los `[[enlaces]]` de las otras notas: eso es una función más grande, con sus propios riesgos, y fingir que existe rompería referencias en silencio. En su lugar cuenta las notas que tenían un enlace que resolvía antes del renombrado y ya no resuelve, y lo dice en la salida de error para que se pueda actuar:
+
+```
+Warning: 2 notes now have a link that does not resolve.
+```
+
+El recuento es de notas, no de enlaces, y solo incluye lo que este renombrado rompió. Un enlace puede seguir resolviendo por otra vía aunque el título cambie: el resolutor busca el título, el nombre del archivo sin extensión y la ruta, así que renombrar el título de `alpine.md` no rompe `[[Alpine]]`. Una nota sin `title` en el frontmatter recibe la clave al final de su bloque; una nota sin frontmatter recibe el bloque mínimo que puede contener el título y su texto no se toca. Un título vacío se rechaza con `Error: A note needs a title` y el archivo no se escribe.
+
+`delete` **nunca borra una nota**: mueve el archivo a `<vault>/.trash/<timestamp>-<ruta relativa>` y conserva sus bytes intactos. La ruta relativa se mantiene, así que dos notas con el mismo nombre de archivo en carpetas distintas no colisionan, y el sello de tiempo (UTC, `AAAA-MM-DDTHHMMSS`) separa dos borrados de la misma ruta. La papelera vive en el vault, no en la raíz de notas: con `--notes-root notes`, un borrado acaba en `<workspace>/.trash/...` y la raíz de notas no guarda copia. El movimiento es un `rename` del sistema de archivos, nunca una copia, así que si falla la nota original sigue donde estaba y el comando termina con error. `delete` imprime la ruta de la papelera relativa al vault:
+
+```sh
+./target/debug/onyx -w /tmp/onyx-demo delete "Mi primer proyecto"
+# .trash/2026-06-01T120000-<id>.md
+```
+
+Se rechazan las rutas que se salen de la raíz de notas y una raíz de notas que quede fuera del vault, porque mover una nota a un vault del que no salió no es un borrado. Con `--json`, los dos comandos publican el mismo objeto que el protocolo (ver más abajo).
 
 ## Servidor local
 
@@ -127,6 +154,26 @@ El comando `set-body` también existe en el protocolo. Escribe el cuerpo y respo
 ```
 
 Tras guardar, la caché de esa nota se invalida antes de reindexar, así que una reescritura del mismo tamaño jamás devuelve el contenido que se acaba de sustituir. Si la nota no existe o falta `body`, la respuesta es `ok: false` con el motivo y el archivo no se toca.
+
+`rename` cambia el `title` del frontmatter y nada más, y responde con la nota en la misma forma que `show` más `broken_links`:
+
+```json
+{"id": 9, "cmd": "rename", "note": "Mi proyecto", "title": "Mi primer proyecto"}
+```
+
+La respuesta publica `id`, `title`, `kind`, `path`, `tags`, `source`, `links`, `frontmatter`, `broken_links` y `warnings`, leídos del archivo que se acaba de escribir. `broken_links` cuenta las notas que tenían un enlace que resolvía antes y ya no resuelve; no reescribe ningún enlace. Un título vacío o una nota que no existe responden `ok: false` y el archivo no se toca.
+
+`delete` mueve la nota a `<vault>/.trash` y responde con lo que se movió:
+
+```json
+{"id": 10, "cmd": "delete", "note": "Mi primer proyecto"}
+```
+
+```json
+{"id": 10, "ok": true, "result": {"path": "mi-proyecto.md", "trashed": ".trash/2026-06-01T120000-mi-proyecto.md", "warnings": []}}
+```
+
+El archivo conserva sus bytes; solo cambia de sitio. La nota desaparece del árbol, del grafo y de la búsqueda en la misma respuesta, porque la papelera es un directorio oculto que el indexador nunca lee. Una nota que no existe o una ruta que se sale del vault responden `ok: false` y nada se mueve.
 
 `create` hace por el protocolo lo mismo que `new` por la línea de comandos: crea la nota en la raíz de notas, con el mismo nombre de archivo y la misma escritura atómica, y responde con la nota en la misma forma que `show`, de modo que un cliente no necesita una segunda petición después de crearla. `title` es obligatorio; `type` es opcional y vale `Note` cuando falta; `tags` es un array de cadenas y `body` es opcional:
 
@@ -145,7 +192,7 @@ La raíz de notas se valida al arrancar, antes de leer la primera petición. Si 
 ./target/debug/onyx -w examples/profile-tailors --notes-root notes serve
 ```
 
-Una petición es un objeto con `id`, `cmd` y los parámetros del comando: `query`, para `search`; `note`, para `show`, `graph` y `backlinks`; `left` y `right`, para `shared`; `title`, `type`, `tags` y `body`, para `create`; y `type`, `predicate` y `direction`, como filtros opcionales. Los nombres repiten los de la CLI. El campo `id` admite cualquier valor JSON y se devuelve sin cambios, para que el cliente pueda emparejar cada respuesta con su petición:
+Una petición es un objeto con `id`, `cmd` y los parámetros del comando: `query`, para `search`; `note`, para `show`, `graph`, `backlinks`, `rename` y `delete`; `left` y `right`, para `shared`; `title`, `type`, `tags` y `body`, para `create`; `title`, además, para `rename`; y `type`, `predicate` y `direction`, como filtros opcionales. Los nombres repiten los de la CLI. El campo `id` admite cualquier valor JSON y se devuelve sin cambios, para que el cliente pueda emparejar cada respuesta con su petición:
 
 ```json
 {"id": 7, "cmd": "graph", "note": "Kotlin", "direction": "incoming"}
