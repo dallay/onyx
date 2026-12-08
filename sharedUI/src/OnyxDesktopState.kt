@@ -28,9 +28,11 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import java.io.IOException
 import java.nio.file.Files
 import java.nio.file.InvalidPathException
@@ -54,6 +56,15 @@ const val PROPERTIES_EXPANDED_MAX_KEYS: Int = 8
  * each composition decides, so a keystroke cannot choose a different pause than its neighbour.
  */
 const val QUICK_SWITCHER_DEBOUNCE_MS: Long = 140L
+
+/**
+ * How long a closing window waits for the last recent-vaults write.
+ *
+ * Bounded on purpose: a file that cannot be written — a read-only application-data directory, a
+ * volume that went away — must not hold quitting hostage. It is far longer than a small properties
+ * file needs and short enough that a wedged write is not felt as a hang.
+ */
+private const val RECENTS_FLUSH_TIMEOUT_MS: Long = 2_000L
 
 /**
  * One entry of the start screen's recent list: a folder the app opened before.
@@ -244,6 +255,12 @@ enum class NotePaneMode {
  * (`com.dallay.onyx.recents`), because the iOS launcher cannot link this module and a second
  * transcription of them in Swift would drift. What stays here is the window's: when a vault is
  * recorded, which file the list is written to, and the `Path` each row opens.
+ *
+ * **When the list is on disk.** Every change to it is published, then written off the UI thread,
+ * one write after another, so a slower older snapshot cannot overwrite a newer one. Both ends can
+ * wait for that write instead of guessing: [awaitRecentVaultsPersisted] is the seam a test uses to
+ * read the file straight after an action, and [close] waits for it, bounded, so the vault opened a
+ * moment before quitting is still there on the next launch.
  *
  * **Threading.** Every engine call runs on [Dispatchers.IO] inside a coroutine of [scope], which is
  * the UI scope, so the window never blocks on a query. Calls are serialized on the client and the
@@ -748,21 +765,62 @@ class OnyxDesktopState(
         }
     }
 
+    /** Serializes recent-vault writes so a slower older snapshot cannot overwrite a newer one. */
+    private val persistLock = Mutex()
+
     /**
-     * Publishes [entries] as the new recent list, persists them and re-checks their availability.
+     * The last write of [recentVaults] the window started, or `null` before the first one.
+     *
+     * Every write is started after the one before it has finished, so this single job stands for
+     * the whole list of them: awaiting it awaits every write the window has begun, not only the
+     * newest snapshot. That is what [awaitRecentVaultsPersisted] hands out, and what turns "the
+     * list reached its file" into an answerable question instead of a guess.
+     */
+    private var persistTail: Job? = null
+
+    /**
+     * Publishes [entries] as the new recent list, starts writing them and re-checks availability.
      *
      * Every change to the list goes through here so the three effects cannot drift apart: a list
      * the window shows without the file behind it, or with stale availability, would be a bug the
      * next reader would have to find in two places.
+     *
+     * The write is chained rather than fired in parallel: writes to one file are serialized on
+     * [persistLock] anyway, and the chain is what lets one job — [persistTail] — name them all.
      */
-    /** Serializes recent-vault writes so a slower older snapshot cannot overwrite a newer one. */
-    private val persistLock = Mutex()
-
     private fun setRecents(entries: List<RecentVault>) {
         recentVaults = entries
         recentsGeneration += 1
-        scope.launch { persistRecent() }
+        val previous = persistTail
+        // Dispatchers.IO rather than the UI scope on purpose: the write must be able to finish
+        // while the thread that started it is blocked in close(), or closing the window would wait
+        // out the whole timeout for a write nobody ever gave a thread to.
+        persistTail = scope.launch(Dispatchers.IO) {
+            previous?.join()
+            persistRecent()
+        }
         refreshRecentAvailability()
+    }
+
+    /**
+     * Waits until the recent list on screen has reached its file.
+     *
+     * This is the seam between acting and reading the store: `openVaultAt(...)`, then this, then
+     * read the file — no polling, no sleep, and no re-reading until a write happens to have landed.
+     * A write started while this waits is waited for too, so the answer means "the file holds the
+     * current list" rather than "it held one a moment ago".
+     *
+     * It answers normally when the write failed: a read-only application-data directory is not an
+     * error here (see [persistRecent]), so there is nothing to observe and nothing to throw.
+     */
+    suspend fun awaitRecentVaultsPersisted() {
+        while (true) {
+            val pending = persistTail ?: return
+            pending.join()
+            // A newer write started while this one was running: only that one may end the wait, or
+            // the file could still be missing the last change.
+            if (pending === persistTail) return
+        }
     }
 
     /**
@@ -1477,7 +1535,9 @@ class OnyxDesktopState(
      * Closes the engine process and makes the window unusable for further queries.
      *
      * Called from the window close handler, so it is the only engine operation that blocks the UI
-     * thread: it waits for the in-flight query to finish and for the process to exit.
+     * thread: it waits for the in-flight query to finish and for the process to exit. It also
+     * waits — bounded — for the last recent-vaults write ([flushRecentVaults]): a write still in
+     * flight when the process exits is the vault the user opened a moment ago, gone.
      */
     fun close() {
         generation += 1
@@ -1488,6 +1548,25 @@ class OnyxDesktopState(
             active?.close()
         } catch (failure: Exception) {
             error = describe(failure)
+        }
+        flushRecentVaults()
+    }
+
+    /**
+     * Waits, bounded, for the pending recent-vaults write before the window goes away.
+     *
+     * Blocking, because the close handler is not a coroutine and the process may exit as soon as it
+     * returns; bounded, because a write that cannot finish must not hold quitting hostage; and
+     * silent, for the same reason [persistRecent] is — the recents are a convenience, not part of
+     * the vault.
+     */
+    private fun flushRecentVaults() {
+        try {
+            runBlocking { withTimeoutOrNull(RECENTS_FLUSH_TIMEOUT_MS) { awaitRecentVaultsPersisted() } }
+        } catch (failure: CancellationException) {
+            throw failure
+        } catch (_: Exception) {
+            // See the KDoc above: a list that could not be written is not a reason to block a quit.
         }
     }
 

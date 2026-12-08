@@ -11,6 +11,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.add
@@ -23,6 +24,7 @@ import kotlinx.serialization.json.put
 import kotlinx.serialization.json.putJsonArray
 import kotlinx.serialization.json.putJsonObject
 import java.io.File
+import java.io.IOException
 import java.nio.file.Files
 import java.nio.file.Path
 import java.nio.file.attribute.PosixFilePermission
@@ -411,6 +413,7 @@ class OnyxDesktopStateJvmTest {
         awaitIdle(state)
         state.openVaultAt(other)
         awaitIdle(state)
+        awaitRecentsPersisted(state)
 
         assertEquals(listOf(other, opened), state.recentVaults.map { it.path })
         assertEquals(listOf(other, opened), store.load())
@@ -434,6 +437,7 @@ class OnyxDesktopStateJvmTest {
         // The same directory reached through a path that normalizes to it is the same vault.
         state.openVaultAt(first.resolve("."))
         awaitIdle(state)
+        awaitRecentsPersisted(state)
 
         assertEquals(listOf(first, second), state.recentVaults.map { it.path })
         assertEquals(listOf(first, second), store.load())
@@ -450,6 +454,7 @@ class OnyxDesktopStateJvmTest {
         awaitIdle(before)
         before.openVaultAt(second)
         awaitIdle(before)
+        awaitRecentsPersisted(before)
 
         // A second state over the same file is what the next launch does.
         val after = state(freshTransport(), first, PropertiesRecentVaultsStore(storeFile))
@@ -473,11 +478,81 @@ class OnyxDesktopStateJvmTest {
         state.removeRecent(second)
 
         assertEquals(listOf(first), state.recentVaults.map { it.path })
-        awaitTrue("the removed vault left the file") {
-            PropertiesRecentVaultsStore(storeFile).load() == listOf(first)
-        }
+        awaitRecentsPersisted(state)
+        assertEquals(listOf(first), PropertiesRecentVaultsStore(storeFile).load())
         val relaunched = state(freshTransport(), first, PropertiesRecentVaultsStore(storeFile))
         assertEquals(listOf(first), relaunched.recentVaults.map { it.path })
+    }
+
+    @Test
+    fun `awaiting the recents write holds until the list has reached its store`() {
+        val writing = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val store = GatedRecentVaultsStore(writing, release)
+        val vault = newVaultDir()
+        val state = state(freshTransport(), vault, store)
+
+        state.openVaultAt(vault)
+        awaitIdle(state)
+        assertTrue(writing.await(AWAIT_TIMEOUT_MS, TimeUnit.MILLISECONDS), "the write began")
+
+        val awaited = CountDownLatch(1)
+        Thread {
+            runBlocking { state.awaitRecentVaultsPersisted() }
+            awaited.countDown()
+        }.start()
+
+        // The write is held open, so an await that answered early would show up right here: the
+        // store cannot hold the list until the test lets the write finish.
+        assertFalse(
+            awaited.await(200L, TimeUnit.MILLISECONDS),
+            "the await answered before the write landed",
+        )
+        assertEquals(emptyList(), store.loadEntries())
+
+        release.countDown()
+        assertTrue(
+            awaited.await(AWAIT_TIMEOUT_MS, TimeUnit.MILLISECONDS),
+            "the await answered once the write landed",
+        )
+        assertEquals(listOf(vault), store.load())
+    }
+
+    @Test
+    fun `closing the window waits for the recents write still in flight`() {
+        val writing = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val store = GatedRecentVaultsStore(writing, release)
+        val vault = newVaultDir()
+        val state = state(freshTransport(), vault, store)
+
+        state.openVaultAt(vault)
+        awaitIdle(state)
+        assertTrue(writing.await(AWAIT_TIMEOUT_MS, TimeUnit.MILLISECONDS), "the write began")
+
+        // The last change to the list is still on its way out. A close that returned without
+        // waiting would leave the store empty, which is exactly the change the user lost before.
+        Thread {
+            Thread.sleep(150L)
+            release.countDown()
+        }.start()
+        state.close()
+
+        assertEquals(listOf(vault), store.load())
+    }
+
+    @Test
+    fun `closing the window is not held up by a recents file that cannot be written`() {
+        val vault = newVaultDir()
+        val state = state(freshTransport(), vault, UnwritableRecentVaultsStore())
+
+        state.openVaultAt(vault)
+        awaitIdle(state)
+
+        // A read-only application-data directory must not stop the user from quitting, exactly as
+        // it does not stop a vault from opening.
+        state.close()
+        assertNull(state.error)
     }
 
     @Test
@@ -595,6 +670,7 @@ class OnyxDesktopStateJvmTest {
 
         val kept = vaults.takeLast(8).reversed()
         assertEquals(kept, state.recentVaults.map { it.path })
+        awaitRecentsPersisted(state)
         assertEquals(kept, store.load())
     }
 
@@ -638,9 +714,8 @@ class OnyxDesktopStateJvmTest {
         assertEquals("note.md", marker.fileName.toString())
 
         // The write is off the UI thread, so the next launch is read once it has landed.
-        awaitTrue("the display name reached the file") {
-            PropertiesRecentVaultsStore(storeFile).loadEntries().singleOrNull()?.displayName == "Deep Work"
-        }
+        awaitRecentsPersisted(state)
+        assertEquals("Deep Work", PropertiesRecentVaultsStore(storeFile).loadEntries().singleOrNull()?.displayName)
         val relaunched = state(freshTransport(), vault, PropertiesRecentVaultsStore(storeFile))
         assertEquals("Deep Work", relaunched.recentVaults.single().name)
         assertEquals(vault, relaunched.recentVaults.single().path)
@@ -658,9 +733,8 @@ class OnyxDesktopStateJvmTest {
         assertEquals("Renamed", state.recentVaults.single().name)
 
         state.renameRecent(vault, "   ")
-        awaitTrue("the recents file drops the blank override") {
-            store.loadEntries().singleOrNull()?.displayName == null
-        }
+        awaitRecentsPersisted(state)
+        assertNull(store.loadEntries().singleOrNull()?.displayName)
         assertEquals(vault.fileName.toString(), state.recentVaults.single().name)
         assertFalse(state.recentVaults.single().hasCustomName)
         assertNull(store.loadEntries().single().displayName)
@@ -1712,6 +1786,16 @@ class OnyxDesktopStateJvmTest {
             it.vaultPath = vault.toString()
         }
 
+    /**
+     * Waits for the recents list to reach its store, so a read after an action is not a race.
+     *
+     * The state owns the write and hands out the wait for it, which is why a test needs neither a
+     * sleep nor a poll of the file: act, await this, then read.
+     */
+    private fun awaitRecentsPersisted(state: OnyxDesktopState) {
+        runBlocking { state.awaitRecentVaultsPersisted() }
+    }
+
     private fun awaitIdle(state: OnyxDesktopState) {
         val deadline = System.nanoTime() + AWAIT_TIMEOUT_MS * 1_000_000
         while (state.busy) {
@@ -1791,6 +1875,43 @@ class OnyxDesktopStateJvmTest {
             ---
         """.trimIndent()
     }
+}
+
+/**
+ * The recents store of a test that holds its write open until [release] is counted down.
+ *
+ * It is how a test sees the moment a write is in flight: [writing] counts down when the write has
+ * begun, and nothing reaches [entries] until the test lets it go.
+ */
+private class GatedRecentVaultsStore(
+    private val writing: CountDownLatch,
+    private val release: CountDownLatch,
+) : RecentVaultsStore {
+    @Volatile
+    private var entries: List<RecentVault> = emptyList()
+
+    override fun load(): List<Path> = loadEntries().map { it.path }
+
+    override fun loadEntries(): List<RecentVault> = entries
+
+    override fun save(vaults: List<Path>) = saveEntries(vaults.map(::RecentVault))
+
+    override fun saveEntries(vaults: List<RecentVault>) {
+        writing.countDown()
+        release.await(GATE_TIMEOUT_SECONDS, TimeUnit.SECONDS)
+        entries = vaults.toList()
+    }
+
+    private companion object {
+        const val GATE_TIMEOUT_SECONDS = 10L
+    }
+}
+
+/** A recents store whose file is read-only, which is what a locked-down data directory looks like. */
+private class UnwritableRecentVaultsStore : RecentVaultsStore {
+    override fun load(): List<Path> = emptyList()
+
+    override fun save(vaults: List<Path>): Unit = throw IOException("Read-only file system")
 }
 
 /**
