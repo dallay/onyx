@@ -418,7 +418,8 @@ extension GraphPane {
             frame: frame,
             viewport: viewport,
             pane: pane,
-            metrics: metrics)
+            metrics: metrics,
+            labelCellScale: 1)
         let palette = drawing.palette
         paintEdges(&context, drawing: drawing, palette: palette)
         paintNodes(&context, drawing: drawing, palette: palette)

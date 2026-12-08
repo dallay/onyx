@@ -205,13 +205,14 @@ class GraphScene {
         viewport: GraphViewport,
         pane: GraphSize,
         metrics: GraphMetrics,
+        labelCellScale: Float = 1f,
     ): GraphScene {
         ensureNodes(nodes.size)
         ensureEdges(edges.size)
         this.pane = pane
         nodeCount = 0
         edgeCount = 0
-        prepareLabelGrid(pane, metrics)
+        prepareLabelGrid(pane, metrics, labelCellScale)
 
         // How far a node's label can reach beyond its dot: the room that makes a node just off the
         // pane still worth drawing.
@@ -312,9 +313,17 @@ class GraphScene {
         return this
     }
 
-    /** Resets the grid a plot marks its names in, growing it for a pane it has not seen. */
-    private fun prepareLabelGrid(pane: GraphSize, metrics: GraphMetrics) {
-        var cell = (metrics.hairline * LABEL_CELL_DP).coerceAtLeast(1f)
+    /**
+     * Resets the grid a plot marks its names in, growing it for a pane it has not seen.
+     *
+     * [scale] coarsens the grid, which is the one knob that decides *how many* names a picture shows:
+     * every cell is a place two names cannot share, so a cell [scale] times as wide is a picture that
+     * keeps roughly `1/scale` as many of them. A whole vault asks for it — thousands of dots each with
+     * a name is not a readable picture and text is the drawing's most expensive element — while the
+     * neighbourhood keeps the pixel resolution it was designed for.
+     */
+    private fun prepareLabelGrid(pane: GraphSize, metrics: GraphMetrics, scale: Float) {
+        var cell = (metrics.hairline * LABEL_CELL_DP * scale.coerceAtLeast(1f)).coerceAtLeast(1f)
         var columns = (pane.width / cell).toInt() + 1
         var rows = (pane.height / cell).toInt() + 1
         // A pane drawn at an absurd size asks for a coarser grid rather than for more memory: what a

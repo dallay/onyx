@@ -759,23 +759,41 @@ private fun DisclosureControl(expanded: Boolean, label: String, onClick: () -> U
 private fun NotePane(state: OnyxDesktopState, modifier: Modifier) {
     val shown = state.note
     val target = state.selected
-    val graphMode = state.notePaneMode == NotePaneMode.Graph
+    val mode = state.notePaneMode
+    val graphMode = mode == NotePaneMode.Graph
+    val vaultMode = mode == NotePaneMode.WholeVault
     Column(modifier) {
         PaneHeader("Note") {
             // The editor owns the pane while a draft is open, exactly as it owns the note list: a
             // switch to the graph here would hide Save and Cancel along with the text they act on.
-            if (target != null && !state.editing) {
+            // The whole-vault view is not about the open note, so it stays reachable with no note
+            // selected — otherwise the one picture of the entire vault would need a note open first.
+            if ((target != null || vaultMode) && !state.editing) {
                 OnyxSegmentedControl(
-                    options = listOf("Note", "Graph"),
-                    selectedIndex = if (graphMode) 1 else 0,
-                    onSelect = { index -> if (index == 1) state.showGraph() else state.showDocument() },
-                    descriptions = listOf("Show the note", "Show the notes around the note"),
+                    options = listOf("Note", "Graph", "Vault"),
+                    selectedIndex = when (mode) {
+                        NotePaneMode.Document -> 0
+                        NotePaneMode.Graph -> 1
+                        NotePaneMode.WholeVault -> 2
+                    },
+                    onSelect = { index ->
+                        when (index) {
+                            0 -> state.showDocument()
+                            1 -> state.showGraph()
+                            else -> state.showWholeVault()
+                        }
+                    },
+                    descriptions = listOf(
+                        "Show the note",
+                        "Show the notes around the note",
+                        "Show the whole vault",
+                    ),
                 )
                 Spacer(Modifier.width(Onyx.space.sm))
             }
             // The editor writes the note body, which the graph does not show, so it belongs to the
             // document: the graph keeps tabs and the header, and nothing else of the document.
-            if (!graphMode && shown != null && target != null) {
+            if (!graphMode && !vaultMode && shown != null && target != null) {
                 if (state.editing) {
                     TextButton(onClick = state::cancelEdit, enabled = !state.busy) {
                         Text("Cancel")
@@ -790,8 +808,9 @@ private fun NotePane(state: OnyxDesktopState, modifier: Modifier) {
                 }
             }
             // Renaming and trashing belong to the note on screen, whichever view of it the pane is
-            // showing, so they are not part of the document-only block above.
-            if (target != null && !state.editing) {
+            // showing, so they are not part of the document-only block above. The whole vault is not
+            // about any one note, so it offers neither.
+            if (target != null && !vaultMode && !state.editing) {
                 TextButton(
                     onClick = { state.beginRename(target) },
                     enabled = !state.busy,
@@ -809,6 +828,7 @@ private fun NotePane(state: OnyxDesktopState, modifier: Modifier) {
         // The strip only exists while something is open: an empty pane keeps its one message.
         if (state.tabs.isNotEmpty()) NoteTabStrip(state)
         when {
+            vaultMode -> WholeVaultGraphPane(state, Modifier.weight(1f))
             graphMode -> NoteGraphPane(state, Modifier.weight(1f))
             shown == null || target == null -> PaneMessage(
                 when {

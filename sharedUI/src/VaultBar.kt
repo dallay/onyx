@@ -171,6 +171,14 @@ private fun VaultMenu(
             },
             colors = item,
         )
+        DropdownMenuItem(
+            text = { Text("Whole-vault graph", style = Onyx.type.body) },
+            onClick = {
+                onDismiss()
+                state.showWholeVault()
+            },
+            colors = item,
+        )
         // Only a host with a file manager gets the item: one that cannot reveal a path draws no
         // control for it, so the menu never offers an action that does nothing.
         revealActionLabel(services)?.let { label ->

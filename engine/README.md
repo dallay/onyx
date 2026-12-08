@@ -53,11 +53,11 @@ Un destino puede ser un ID, un nombre de nota o una ruta relativa a la raíz de 
 
 `check` comprueba el frontmatter, los IDs duplicados y los destinos que falten o tengan varias coincidencias. Devuelve un código de error si hay incidencias. Las demás consultas muestran los avisos y operan sobre los datos que pudieron leer y resolver. El cuerpo de una nota también crea relaciones: cada `[[Destino]]` escrito en el texto añade una relación `LINKS`, de modo que `graph <nota> --direction incoming --predicate links` lista las notas que la enlazan. Los destinos entre acentos graves o dentro de un bloque de código no cuentan, y los enlaces del cuerpo y los del frontmatter conviven en el mismo grafo.
 
-`graph` consulta relaciones directas y `shared` encuentra destinos comunes. `backlinks <nota>` lista las notas cuyas relaciones apuntan a la nota indicada, una línea por arista y con el mismo formato que `graph <nota> --direction incoming`. El recorrido completo de la raíz de notas es adecuado para validar el flujo con un espacio pequeño. Para un espacio grande, el servidor local mantiene el grafo en memoria; el puente a Compose y las consultas vectoriales quedan fuera de esta prueba.
+`graph` consulta relaciones directas y `shared` encuentra destinos comunes. `backlinks <nota>` lista las notas cuyas relaciones apuntan a la nota indicada, una línea por arista y con el mismo formato que `graph <nota> --direction incoming`. `graph-all` devuelve el vault entero en una forma compacta, pensada para dibujar el grafo completo en lugar de leerlo, y `layout` calcula en el motor las posiciones de ese dibujo (ver [El vault entero](#el-vault-entero-graph-all-y-layout)). El recorrido completo de la raíz de notas es adecuado para validar el flujo con un espacio pequeño. Para un espacio grande, el servidor local mantiene el grafo en memoria; el puente a Compose y las consultas vectoriales quedan fuera de esta prueba.
 
 ## Salida JSON
 
-La bandera global `--json` sustituye el texto por un objeto JSON de una sola línea, pensado para un cliente de escritorio que consume el motor por un subproceso. Funciona con `check`, `list`, `search`, `graph`, `shared`, `backlinks`, `show`, `rename` y `delete`; `new` y `edit` no la usan, y `serve` la acepta pero la ignora porque su salida ya es JSON. En `rename` y `delete` el objeto es el mismo que responde el protocolo: `rename` publica además `previous_path`, `rewritten` y `rewritten_paths`, y el aviso de enlaces rotos viaja dentro de `broken_links` en vez de por la salida de error. Sin la bandera, cada comando imprime exactamente lo mismo que antes, incluidos los avisos `Warning:` en la salida de error.
+La bandera global `--json` sustituye el texto por un objeto JSON de una sola línea, pensado para un cliente de escritorio que consume el motor por un subproceso. Funciona con `check`, `list`, `search`, `graph`, `graph-all`, `layout`, `shared`, `backlinks`, `show`, `rename` y `delete`; `new` y `edit` no la usan, y `serve` la acepta pero la ignora porque su salida ya es JSON. En `rename` y `delete` el objeto es el mismo que responde el protocolo: `rename` publica además `previous_path`, `rewritten` y `rewritten_paths`, y el aviso de enlaces rotos viaja dentro de `broken_links` en vez de por la salida de error. Sin la bandera, cada comando imprime exactamente lo mismo que antes, incluidos los avisos `Warning:` en la salida de error.
 
 Una nota se serializa como `{id, title, kind, path, tags}`: `id` vale `null` si el frontmatter no declara ninguno y `path` es la ruta relativa a la raíz de notas, con `/` como separador. Todas las respuestas llevan `warnings` en el nivel superior, así que un cliente ve los destinos que faltan o son ambiguos en un solo sitio. Con `--json` no se escribe ninguna línea `Warning:`; los errores de resolución siguen saliendo en la salida de error con el mismo código de salida que el modo de texto. Una raíz de notas ausente o que no es un directorio también es un fallo en este modo: no se imprime ningún objeto en la salida estándar, el mensaje sale en la salida de error y el código de salida no es cero.
 
@@ -70,6 +70,47 @@ Una nota se serializa como `{id, title, kind, path, tags}`: `id` vale `null` si 
 | `backlinks` | `{backlinks, warnings}`, y cada entrada es `{source, predicate}`: la nota que apunta y la relación con la que lo hace |
 | `rename` | la nota en la forma de `show` más `previous_path` (la ruta que tenía), `rewritten` y `rewritten_paths` (las notas reescritas) y `broken_links` |
 | `delete` | `{path, trashed, warnings}`, con la ruta que tenía la nota y la de la papelera relativa al vault |
+| `graph-all` | `{nodes, predicates, edges, warnings}`, el vault entero sin repetir ninguna nota (ver abajo) |
+| `layout` | `{points, nodes, offset, converged, tolerance, movement, seed, millis}`, las posiciones del dibujo |
+
+### El vault entero: `graph-all` y `layout`
+
+`graph` responde una relación con las dos notas enteras en cada extremo, así que un `graph` sin filtro sobre un vault real son decenas de megabytes de los mismos títulos, tipos, rutas y etiquetas escritos una vez por arista. `graph-all` publica el mismo grafo sin repetir nada: una lista plana de notas y una lista de relaciones hechas de números.
+
+```json
+{
+  "nodes": [
+    {"index": 0, "path": "notes/Kotlin.md", "title": "Kotlin", "kind": "Technology"},
+    {"index": 1, "path": "notes/Cortex.md", "title": "Cortex", "kind": "Project"}
+  ],
+  "predicates": ["LINKS", "USES"],
+  "edges": [[0, 1, 0], [1, 0, 1]],
+  "warnings": []
+}
+```
+
+Cada nota lleva exactamente lo que el dibujo lee: su sitio en la lista, su ruta, su título y su tipo. Cada relación es un trío `[origen, destino, predicado]`, donde los dos primeros son índices de `nodes` y el tercero un índice de `predicates`: los predicados se escriben una vez y las aristas los referencian. El orden de las notas es el del grafo —la raíz de notas recorrida por nombre de archivo—, así que el índice de un trío significa lo mismo en las dos orillas del protocolo y dos lecturas del mismo vault dan el mismo dibujo.
+
+`layout` calcula las posiciones de ese dibujo en el motor, para que todos los clientes compartan una sola implementación. Sin argumentos hace una simulación completa y publica dónde quedó cada nota:
+
+```sh
+./target/debug/onyx -w /tmp/vault --json layout | python3 -c 'import json,sys; d=json.load(sys.stdin); print(d["nodes"], d["offset"], d["converged"], d["millis"])'
+```
+
+`points` son dos números por nota —`x` e `y` intercalados, en el orden de `graph-all`— dentro del cuadrado unitario. El motor no los normaliza al recuadro del dibujo: normalizar a mitad de una tanda movería la imagen entre dos respuestas que tienen que coincidir, así que el cliente los lleva a su propio espacio (y a su vez `graphModel` los ajusta al recuadro que va a dibujar).
+
+El algoritmo es una simulación de fuerzas de Fruchterman–Reingold en un cuadrado unitario: los enlaces tiran de sus dos extremos con un muelle que descansa a `1,5` veces la separación ideal, cada par de notas dentro de un radio de corte se repele con `k²/d` (`k = 1/√n`), una gravedad débil mantiene la imagen en el recuadro y un enfriamiento lineal limita cuánto puede moverse una nota por iteración. La repulsión se suma sólo sobre las nueve celdas de una rejilla alrededor de cada nota, con el lado de la celda igual al radio de corte, así que cada iteración es lineal en el número de notas y no cuadrática. La rejilla se rellena con un ordenamiento por conteo en orden de nota, de modo que no hay ninguna tabla con orden de iteración propio: la misma semilla y el mismo vault dan siempre el mismo dibujo.
+
+La simulación **termina sola** por dos caminos, y siempre informa por cuál:
+
+* `converged: true` — la última iteración no movió ninguna nota más de `tolerance` (`0.001` por defecto, un píxel en un recuadro de mil), o sea que la imagen dejó de cambiar. `offset` dice en qué iteración pasó.
+* `converged: false` — se agotó el presupuesto de iteraciones (`600` por defecto), que es el tope duro que hace que el bucle sea acotado. `offset` es entonces el presupuesto.
+
+`movement` es la mayor distancia que se movió una nota en la última iteración, así que se puede comparar directamente con `tolerance`; `millis` es lo que tardó esa llamada, medido a su alrededor y nunca usado para decidir cuándo parar. Con el enfriamiento por defecto la imagen se asienta unas pocas iteraciones antes del presupuesto; para pedir más refinamiento se sube `--iterations`, y para ver el presupuesto agotarse se pasa `--tolerance 0`.
+
+El protocolo acepta además tandas: `{"cmd": "layout", "seed": 1, "iterations": 100, "budget": 600, "offset": 0, "points": [...]}` devuelve las posiciones tras cien iteraciones y el `offset` alcanzado, y una segunda petición con `offset` igual a ese número y `points` igual a lo recibido continúa donde quedó. El enfriamiento es función del `offset`, no de la llamada, así que dos tandas de cien iteraciones dan exactamente el mismo dibujo que una sola de doscientas. Eso es lo que permite a una vista mostrar progreso y dibujar el grafo mientras se acomoda, en vez de esperar en bloque.
+
+Defectos conocidos de la simulación, medidos y no supuestos: una imagen grande no llega al equilibrio de fuerzas —queda tensión interna congelada por el enfriamiento— y el criterio de parada es por lo tanto el movimiento, no el equilibrio; y `LayoutResponse.movement` mide lo que se movió, no la fuerza que queda, precisamente porque la fuerza que queda nunca llega a cero en un grafo real.
 
 Los comandos del protocolo (`create`, `set-body`, `set-property`, `rename` y `delete`) no existen como subcomandos de la CLI: se piden por `serve` o por `Session`.
 

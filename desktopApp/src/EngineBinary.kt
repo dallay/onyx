@@ -1,5 +1,6 @@
 package com.dallay.onyx
 
+import com.dallay.onyx.engine.EngineTransport
 import com.dallay.onyx.engine.OnyxClient
 import com.dallay.onyx.engine.ProcessEngineTransport
 import com.dallay.onyx.engine.locateOnyxBinary
@@ -204,8 +205,21 @@ fun defaultRecentVaultsFile(): Path {
  * The transport is the desktop's own because starting a process is: Android cannot spawn an
  * executable from its sandbox and answers over JNI instead, with the same client on top.
  */
-fun serveEngineSessions(): EngineSessionFactory = EngineSessionFactory { vault ->
-    OnyxClient(ProcessEngineTransport.launch(locateOnyxBinary(), vault))
+fun serveEngineSessions(): EngineSessionFactory = object : EngineSessionFactory {
+    override fun open(vault: Path): OnyxClient =
+        OnyxClient(ProcessEngineTransport.launch(locateOnyxBinary(), vault))
+
+    /**
+     * A second child process of the same binary, for the whole-vault queries.
+     *
+     * `graph-all` and `layout` are newer than the payload types the shared client declares, so the
+     * window speaks them over a transport of its own (see `WholeVaultEngine`). Spawning a process is
+     * the desktop's own capability — Android answers over JNI and has none of this — and the window
+     * closes the transport when the run ends, so a whole-vault visit is one session and not a second
+     * engine kept alive beside the first.
+     */
+    override fun openWholeVault(vault: Path): EngineTransport =
+        ProcessEngineTransport.launch(locateOnyxBinary(), vault)
 }
 
 /** The vault the window's field starts with, as `ONYX_VAULT` named it, or empty. */

@@ -17,6 +17,11 @@ import androidx.compose.ui.window.Window
 import androidx.compose.ui.window.application
 import androidx.compose.ui.window.rememberWindowState
 import kotlinx.coroutines.delay
+import com.dallay.onyx.engine.GraphResult
+import com.dallay.onyx.engine.NotesResult
+import com.dallay.onyx.engine.OnyxClient
+import com.dallay.onyx.engine.ProcessEngineTransport
+import com.dallay.onyx.engine.locateOnyxBinary
 import com.dallay.onyx.graphcanvas.GraphCanvas
 import com.dallay.onyx.graphcanvas.GraphCanvasState
 import com.dallay.onyx.graphcanvas.GraphStyle
@@ -37,6 +42,7 @@ import com.dallay.onyx.graphmodel.graphMetrics
 import com.dallay.onyx.graphmodel.hitTest
 import com.dallay.onyx.graphmodel.placePredicateChips
 import com.dallay.onyx.graphmodel.titleRect
+import java.nio.file.Path
 import java.util.Locale
 import java.lang.management.ManagementFactory
 import kotlin.math.cos
@@ -131,6 +137,26 @@ private data class BenchmarkOptions(
     val idleWindowMillis: Int,
     /** The halt that guarantees this process ends, whatever a stage is doing. */
     val deadlineSeconds: Int,
+    /**
+     * A vault to draw instead of a generated one, or `null` for the generated datasets.
+     *
+     * The render stage measures the drawing, so a vault-shaped picture of the same size is normally
+     * enough; this is for the times it is not — when the question is what *this* vault's picture
+     * costs, with its own titles, kinds and degree. The notes and relationships come from the
+     * engine and the positions from the same deterministic disc, because the drawing is what is
+     * being measured and not the layout.
+     */
+    val vault: Path? = null,
+    /**
+     * How big the dots are drawn, as the whole-vault pane draws them.
+     *
+     * The one drawing option the picture's *density* asks for: a whole vault's dots are smaller than
+     * a neighbourhood's so the lines stay visible, and a measurement of that picture has to draw what
+     * the app draws. One is the neighbourhood's own size.
+     */
+    val dotScale: Float = 1f,
+    /** How much coarser the name grid is drawn, as the whole-vault pane draws it. */
+    val labelCellScale: Float = 1f,
 ) {
     companion object {
         fun parse(args: Array<String>): BenchmarkOptions {
@@ -152,6 +178,9 @@ private data class BenchmarkOptions(
                 idleWindowMillis = values["idle-window-ms"]?.toIntOrNull() ?: 2_000,
                 chipBudgetSeconds = values["chip-budget-seconds"]?.toIntOrNull() ?: 60,
                 deadlineSeconds = values["deadline-seconds"]?.toIntOrNull() ?: 180,
+                vault = values["vault"]?.let(Path::of),
+                dotScale = values["dot-scale"]?.toFloatOrNull() ?: 1f,
+                labelCellScale = values["label-cell-scale"]?.toFloatOrNull() ?: 1f,
             )
         }
     }
@@ -319,6 +348,53 @@ private fun runModel(options: BenchmarkOptions) {
     Runtime.getRuntime().halt(0)
 }
 
+/**
+ * A real vault's picture for the render stage: the notes and relationships from the engine, placed
+ * on the same deterministic disc.
+ *
+ * The engine is asked through the shared client the app uses — `list` for every note, `graph` for
+ * every relationship — so the picture has the vault's own titles, kinds and degree, which is what
+ * the drawing pays for. The positions are the disc: this stage is not measuring the simulation, and
+ * paying for it here would be measuring something else.
+ */
+private object VaultSource {
+    fun drawable(vault: Path, variant: Variant): DrawableGraph {
+        val binary = locateOnyxBinary()
+        val client = OnyxClient(ProcessEngineTransport.launch(binary, vault))
+        val listed: NotesResult
+        val edges: GraphResult
+        try {
+            listed = client.list()
+            edges = client.graph()
+        } finally {
+            client.close()
+        }
+        val drawn = SyntheticGraph.layout(
+            listed.notes.map { note ->
+                GraphNode(
+                    id = "path:${note.path}",
+                    label = note.title,
+                    styleKey = note.kind,
+                    position = GraphPoint.Centre,
+                    detail = "${note.kind} · ${note.path}",
+                )
+            },
+        )
+        val kept = drawn.associateBy { it.id }
+        val relations = edges.edges.mapNotNull { edge ->
+            val source = kept["path:${edge.source.path}"] ?: return@mapNotNull null
+            val target = kept["path:${edge.target.path}"] ?: return@mapNotNull null
+            GraphEdge(source.id, target.id, edge.predicate)
+        }
+        val left = when (variant) {
+            Variant.Full, Variant.Idle -> relations
+            Variant.NoChips -> relations.map { edge -> edge.copy(label = null) }
+            Variant.NoEdges -> emptyList()
+        }
+        return DrawableGraph(drawn, left, kept)
+    }
+}
+
 /** The box every chip has to stay out of: each node's dot and each node's label. */
 private fun obstaclesOf(
     nodes: List<GraphNode>,
@@ -390,7 +466,8 @@ private fun chipsOf(
  */
 private fun runRender(options: BenchmarkOptions) {
     val processStart = System.nanoTime()
-    val graph = SyntheticGraph.drawable(options.nodes, options.variant)
+    val graph = options.vault?.let { vault -> VaultSource.drawable(vault, options.variant) }
+        ?: SyntheticGraph.drawable(options.nodes, options.variant)
     report(
         "RESULT stage=render nodes=${graph.nodes.size} edges=${graph.edges.size} " +
             "variant=${options.variant.label} " +
@@ -487,6 +564,8 @@ private fun runRender(options: BenchmarkOptions) {
                         style = BENCHMARK_STYLE,
                         modifier = Modifier.fillMaxSize(),
                         state = state,
+                        dotScale = options.dotScale,
+                        labelCellScale = options.labelCellScale,
                     )
                 }
             }
@@ -702,9 +781,10 @@ private object SyntheticGraph {
      * Where each node sits: a disc filled outwards, deterministic in the node's index.
      *
      * The shape a real layout returns — points in the model's own `0..1` space, computed once and
-     * never per frame. The layout that produces these in the app is a ring around the focus in
-     * `sharedUI` (capped at a neighbourhood) and, for a whole vault, nothing yet: there is no
-     * simulation in the repository to time, so what is measured here is the model's own placement.
+     * never per frame. The real layouts are the ring around the focus in `sharedUI` (capped at a
+     * neighbourhood) and the engine's force simulation behind `layout` for a whole vault; this disc
+     * is neither, deliberately: the render stage measures the drawing, and a layout whose cost is
+     * being measured elsewhere must not be paid for here.
      */
     fun layout(nodes: List<GraphNode>): List<GraphNode> {
         val size = nodes.size

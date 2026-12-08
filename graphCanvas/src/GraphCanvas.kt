@@ -60,6 +60,7 @@ import com.dallay.onyx.graphmodel.GraphViewport
 import com.dallay.onyx.graphmodel.graphFrame
 import com.dallay.onyx.graphmodel.hitTest
 import com.dallay.onyx.graphmodel.labelHitTest
+import com.dallay.onyx.graphmodel.withDotScale
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.collectLatest
 
@@ -182,6 +183,14 @@ private class GraphPointers {
  * [description] is the canvas's own accessible name; [nodeDescription] names a node. [onNodeActivate]
  * fires for a click or an Enter on a node that is not a [GraphNode.placeholder], and [onNodeHover]
  * with the node under the pointer, or `null` when it leaves.
+ *
+ * [dotScale] changes only how big a dot is drawn. It exists for the one picture whose density is not
+ * a neighbourhood's — a whole vault — where seven-pixel dots at one per few square pixels cover the
+ * lines that carry the structure. Everything else the drawing decides is unchanged by it.
+ *
+ * [labelCellScale] coarsens the grid that keeps two names off each other, which is how many names a
+ * picture shows: a whole vault asks for a coarser one, because a name per dot is neither readable nor
+ * cheap, while a neighbourhood wants the pixel resolution the placement was designed for.
  */
 @OptIn(ExperimentalComposeUiApi::class)
 @Composable
@@ -195,9 +204,11 @@ fun GraphCanvas(
     nodeDescription: (GraphNode) -> String = { "Open ${it.label}" },
     onNodeActivate: (GraphNode) -> Unit = {},
     onNodeHover: (GraphNode?) -> Unit = {},
+    dotScale: Float = 1f,
+    labelCellScale: Float = 1f,
 ) {
     val density = LocalDensity.current
-    val metrics = remember(density) { graphMetrics(density) }
+    val metrics = remember(density, dotScale) { graphMetrics(density).withDotScale(dotScale) }
     val measurer = rememberTextMeasurer(cacheSize = TEXT_CACHE)
     // The node in the middle is the picture's identity: a different one is a different picture, so
     // the hover, the keyboard's cursor and the placed chips start over with it.
@@ -445,7 +456,7 @@ fun GraphCanvas(
                     // it already has, so the frame allocates nothing either.
                     state.countFrame()
                     val viewport = state.viewport
-                    scene.plot(nodes, lookup, edges, frame, viewport, modelPane, metrics)
+                    scene.plot(nodes, lookup, edges, frame, viewport, modelPane, metrics, labelCellScale)
                     val hovered = pointers.hovered
                     drawEdges(scene, edges, style, ink, hovered, metrics)
                     drawNodes(scene, nodes, style, ink, hovered, metrics)

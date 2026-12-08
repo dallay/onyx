@@ -16,6 +16,7 @@ import androidx.compose.ui.window.Window
 import androidx.compose.ui.window.application
 import androidx.compose.ui.window.rememberWindowState
 import java.awt.Dimension
+import java.nio.file.Paths
 
 /**
  * The appearance the window opens in.
@@ -69,7 +70,15 @@ fun main() = application {
         // its dialogs belong to, the insets of its title bar, Command as its shortcut modifier, the
         // native folder chooser, and the notice about the engine binary this launch resolved. It is
         // built here, inside the window, because a native dialog needs the frame to be parented to.
-        val host = remember { DesktopHostServices(window, engineBinaryNotice()) }
+        val host = remember {
+            DesktopHostServices(
+                window = window,
+                engineNotice = engineBinaryNotice(),
+                // A launch that named a vault goes straight to it: `ONYX_VAULT` is already the path
+                // the window starts with, and this is the same path it opens.
+                autoOpenVault = initialVaultPathFromEnvironment().takeIf { it.isNotBlank() }?.let(Paths::get),
+            )
+        }
         LaunchedEffect(Unit) {
             window.minimumSize = Dimension(960, 620)
             // Before the first frame is shown, so macOS reads the properties when it builds the

@@ -64,6 +64,18 @@ data class GraphMetrics(
 )
 
 /**
+ * The same sizes with every dot drawn [scale] times as big.
+ *
+ * A whole-vault picture is thousands of notes inside one pane, so the dots of the neighbourhood —
+ * seven pixels of radius, right for a dozen nodes — cover the lines that carry the structure at
+ * thirteen thousand. Shrinking only the dots keeps every other rule of the drawing exactly as it is:
+ * the labels are still placed beside the dot, the zoom gate fades them by the same rule, and the
+ * predicate chips are still kept clear of both.
+ */
+fun GraphMetrics.withDotScale(scale: Float): GraphMetrics =
+    if (scale == 1f) this else copy(nodeRadius = nodeRadius * scale, focusRadius = focusRadius * scale)
+
+/**
  * The drawing's sizes for a screen of [densityScale] — the number of pixels in a device
  * independent pixel, which is what a Compose host reads from its `Density` and what a SwiftUI host
  * reads from the screen's scale.

@@ -1,8 +1,9 @@
 use clap::{Parser, Subcommand, ValueEnum};
+use onyx_cli::layout::{DEFAULT_MAX_ITERATIONS, DEFAULT_SEED, DEFAULT_TOLERANCE};
 use onyx_cli::{
-    Direction as FilterDirection, Edge, Frontmatter, Graph, Note, Query, Relation, Result,
-    Selection, Session, Vault, broken_links_note, create_note_at, delete_payload, notes_path,
-    payload, rename_payload, select, set_body,
+    Direction as FilterDirection, Edge, Frontmatter, Graph, LayoutOptions, Note, Query, Relation, Result,
+    Selection, Session, Vault, broken_links_note, create_note_at, delete_payload, layout_payload,
+    notes_path, payload, rename_payload, select, set_body, vault_graph_payload,
 };
 use serde::Serialize;
 use std::io::{BufRead, Read, Write};
@@ -74,6 +75,19 @@ enum Action {
         predicate: Option<String>,
         #[arg(long = "type", requires = "note")]
         kind: Option<String>,
+    },
+    /// Print the whole vault as one compact picture: nodes by index, relationships by index.
+    GraphAll,
+    /// Lay the whole vault out with a deterministic force simulation and print the positions.
+    Layout {
+        #[arg(long, default_value_t = DEFAULT_SEED)]
+        seed: u64,
+        /// How many iterations the simulation may run; it stops earlier when it settles.
+        #[arg(long, default_value_t = DEFAULT_MAX_ITERATIONS)]
+        iterations: usize,
+        /// The largest move, as a fraction of the ideal spacing, that still counts as settled.
+        #[arg(long, default_value_t = DEFAULT_TOLERANCE)]
+        tolerance: f32,
     },
     /// Find outgoing targets shared by two notes.
     Shared {
@@ -220,6 +234,39 @@ fn run(cli: Cli) -> Result<()> {
         ),
         Action::Backlinks { note } => run_query(&graph, Query::Backlinks { note }, json),
         Action::Check => run_query(&graph, Query::Check, json),
+        Action::GraphAll => {
+            if json {
+                return emit(&vault_graph_payload(&graph));
+            }
+            println!(
+                "{} notes, {} relationships.",
+                graph.notes.len(),
+                graph.edges.len()
+            );
+            Ok(())
+        }
+        Action::Layout {
+            seed,
+            iterations,
+            tolerance,
+        } => {
+            let options = LayoutOptions {
+                seed,
+                iterations,
+                budget: iterations,
+                offset: 0,
+                tolerance,
+            };
+            let answer = layout_payload(&graph, &[], options);
+            if json {
+                return emit(&answer);
+            }
+            match &answer {
+                onyx_cli::Payload::Layout(response) => println!("{}", response.summary()),
+                _ => unreachable!("a layout payload is a layout payload"),
+            }
+            Ok(())
+        }
     }
 }
 

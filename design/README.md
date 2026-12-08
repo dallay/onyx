@@ -206,6 +206,8 @@ API 37).
 | `vault-graph-isolated.png` | a note with no relationships: one sentence, and no controls for a picture that is not there |
 | `vault-graph-self-link.png` | a note that only links to itself: one sentence, no second node |
 | `vault-graph-back-to-note.png` | back on the document from the same toggle: tabs, Properties and Links untouched |
+| `desktop-whole-vault-5000.png` | the whole vault, 5,000 notes and 7,249 relationships: the pane's `Vault` mode, its legend, the caption with the vault's own counts, and the engine's layout drawn by the same canvas — smaller dots and a coarser name grid, because a neighbourhood's dot size hides everything at this density |
+| `desktop-whole-vault-15000.png` | the same view at 15,000 notes and 21,749 relationships, the largest size measured: still one canvas pass, and the caption says both counts |
 | `vault-create-before.png` | the launcher at the start of the live session, still running a release engine older than the sources that added `create` — the strip that asked for the rebuild |
 | `vault-create-dialog.png` | the create form: title focused, Type pre-filled with the vault's commonest kind (`Project`), one optional tags field |
 | `vault-create-filled.png` | the same form filled in: a title, the suggested type, two comma-separated tags |

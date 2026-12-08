@@ -5,6 +5,7 @@
 //! dispatcher a mobile host uses cannot drift from the protocol a desktop client reads.
 
 use onyx_cli::Session;
+use serde_json::Value;
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::path::Path;
@@ -99,6 +100,15 @@ fn note_file(root: &Path, name: &str, contents: &str) {
     fs::write(path, contents).unwrap();
 }
 
+/// One response line with its measured `millis` taken out, for comparing two runs of one request.
+fn without_millis(line: &str) -> Value {
+    let mut answer: Value = serde_json::from_str(line).expect("a response line is JSON");
+    if let Some(result) = answer.get_mut("result").and_then(Value::as_object_mut) {
+        result.remove("millis");
+    }
+    answer
+}
+
 /// Three notes, three edges, and two unresolved body links.
 fn broken_vault() -> tempfile::TempDir {
     let dir = tempdir().unwrap();
@@ -140,6 +150,56 @@ fn the_session_answers_the_same_line_the_serve_process_answers() {
     }
 
     assert!(server.close().success(), "serve must exit 0 when stdin closes");
+}
+
+#[test]
+fn both_surfaces_answer_the_whole_graph_and_the_layout_with_the_same_lines() {
+    let dir = broken_vault();
+    let root = dir.path();
+    let mut server = Server::open(root, ".");
+    let mut session = Session::open(root, Path::new(".")).expect("the vault opens");
+
+    for request in [
+        r#"{"id":1,"cmd":"graph-all"}"#,
+        r#"{"id":2,"cmd":"layout"}"#,
+        r#"{"id":3,"cmd":"layout","seed":4,"iterations":3,"budget":3,"tolerance":0}"#,
+    ] {
+        // The one field that may differ is the time the simulation took, which is measured around
+        // this call and is not the same twice; everything the picture is made of must be.
+        assert_eq!(
+            without_millis(&session.exchange(request)),
+            without_millis(&server.exchange(request)),
+            "the session and serve must answer the same line for {request}"
+        );
+    }
+
+    assert!(server.close().success(), "serve must exit 0 when stdin closes");
+}
+
+#[test]
+fn a_resumed_layout_continues_the_picture_the_previous_answer_described() {
+    let dir = broken_vault();
+    let root = dir.path();
+    let mut server = Server::open(root, ".");
+
+    let first = server.exchange(
+        r#"{"id":1,"cmd":"layout","seed":5,"iterations":2,"budget":4,"tolerance":0}"#,
+    );
+    let first: Value = serde_json::from_str(&first).unwrap();
+    let points = serde_json::to_string(&first["result"]["points"]).unwrap();
+    let second = server.exchange(&format!(
+        r#"{{"id":2,"cmd":"layout","seed":5,"iterations":2,"budget":4,"offset":2,"tolerance":0,"points":{points}}}"#
+    ));
+    let second: Value = serde_json::from_str(&second).unwrap();
+
+    assert_eq!(first["result"]["offset"].as_u64(), Some(2));
+    assert_eq!(
+        second["result"]["offset"].as_u64(),
+        Some(4),
+        "the second call must continue the schedule, not restart it"
+    );
+    assert_eq!(second["result"]["converged"].as_bool(), Some(false));
+    assert!(server.close().success());
 }
 
 #[test]

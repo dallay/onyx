@@ -6,6 +6,7 @@ import androidx.compose.runtime.setValue
 import com.dallay.onyx.engine.Backlink
 import com.dallay.onyx.engine.EdgeDirection
 import com.dallay.onyx.engine.EngineRequestException
+import com.dallay.onyx.engine.EngineTransport
 import com.dallay.onyx.engine.EngineTransportException
 import com.dallay.onyx.engine.NoteProperty
 import com.dallay.onyx.engine.NotePropertySave
@@ -17,7 +18,10 @@ import com.dallay.onyx.engine.editableText
 import com.dallay.onyx.engine.notesInPaneOrder
 import com.dallay.onyx.engine.savedFrom
 import com.dallay.onyx.graphmodel.LocalNoteGraph
+import com.dallay.onyx.graphmodel.WholeVaultPicture
+import com.dallay.onyx.graphmodel.fittedPositions
 import com.dallay.onyx.graphmodel.localNoteGraph
+import com.dallay.onyx.graphmodel.wholeVaultPicture
 import com.dallay.onyx.recents.MAX_RECENT_VAULTS
 import com.dallay.onyx.recents.RecentVault as SharedRecentVault
 import com.dallay.onyx.recents.RecentVaultAvailability as SharedRecentVaultAvailability
@@ -247,13 +251,31 @@ data class PropertyEditor(
 fun interface EngineSessionFactory {
     /** Returns a client for the engine that serves [vault], starting it if it is not running. */
     fun open(vault: Path): OnyxClient
+
+    /**
+     * A raw transport for the whole-vault queries, or `null` when this host has none.
+     *
+     * The whole-vault commands (`graph-all` and `layout`) are newer than the payload types
+     * `sharedLogic`'s client declares, and that module is not part of this change, so the screen asks
+     * the host for a transport and speaks those two commands over it
+     * ([com.dallay.onyx.WholeVaultEngine]). It is a second session of the same engine and not a
+     * second engine: the host already knows how to start one, which is why this is the host's method
+     * and not a process the window spawns itself.
+     *
+     * A host that cannot open one keeps everything else it has. The screen then says the whole-vault
+     * graph is unavailable here instead of drawing an empty picture, so an unsupported host is a
+     * sentence rather than a bug.
+     */
+    fun openWholeVault(vault: Path): EngineTransport? = null
 }
 
 /**
- * Which of the note pane's two views is on screen.
+ * Which of the note pane's views is on screen.
  *
- * The pane reads one note either way; the mode only decides whether it draws the note's document or
- * the neighbourhood around it, so tabs, the editor and the Properties section are untouched by it.
+ * The pane reads one note either way; the mode only decides whether it draws the note's document, the
+ * neighbourhood around it, or the whole vault — so tabs, the editor and the Properties section are
+ * untouched by it. The whole-vault view is the one that is not about the selected note at all, which
+ * is why opening a note from it goes back to [Document].
  */
 enum class NotePaneMode {
     /** The note itself: title, properties, body and links. */
@@ -261,6 +283,9 @@ enum class NotePaneMode {
 
     /** The note in the middle of the notes it links to and the notes that link to it. */
     Graph,
+
+    /** The whole vault as one picture, laid out by the engine; not about the selected note at all. */
+    WholeVault,
 }
 
 /**
@@ -487,6 +512,27 @@ class OnyxDesktopState(
     var graphBusy by mutableStateOf(false)
         private set
 
+    /**
+     * The whole vault as one picture, or `null` until it has been read and laid out.
+     *
+     * The picture is published as it comes to rest, not once at the end: the layout arrives in
+     * chunks, so the pane draws the notes immediately and lets them settle while the user watches.
+     * Once the simulation is done this stops changing, which is what lets the canvas stop drawing.
+     */
+    var wholeVault by mutableStateOf<WholeVaultPicture?>(null)
+        private set
+
+    /** Why the whole-vault picture could not be drawn, already described for a human. */
+    var wholeVaultError by mutableStateOf<String?>(null)
+        private set
+
+    /** What the whole-vault query is doing, or `null` when it is not running. */
+    internal var wholeVaultProgress by mutableStateOf<WholeVaultProgress?>(null)
+        private set
+
+    /** Whether the whole vault is being read or laid out. */
+    val wholeVaultBusy: Boolean get() = wholeVaultProgress != null
+
     /** The last failure, already described for a human; rendered as an inline banner. */
     var error by mutableStateOf<String?>(null)
         private set
@@ -561,6 +607,9 @@ class OnyxDesktopState(
 
     /** Bumped by every graph query, so an answer for a note the user left is dropped. */
     private var graphGeneration = 0
+
+    /** Bumped by every whole-vault query, so a picture the user left is never published. */
+    private var wholeVaultGeneration = 0
 
     /** Bumped whenever [recentVaults] changes, so a check of an older list is not published. */
     private var recentsGeneration = 0
@@ -670,6 +719,7 @@ class OnyxDesktopState(
         error = null
         notePaneMode = NotePaneMode.Document
         clearGraph()
+        clearWholeVault()
         closeQuickSwitcher()
         cancelCreate()
         cancelRename()
@@ -793,6 +843,7 @@ class OnyxDesktopState(
                 error = null
                 notePaneMode = NotePaneMode.Document
                 clearGraph()
+                clearWholeVault()
                 clearPropertyEdit()
                 closeQuickSwitcher()
                 cancelCreate()
@@ -985,6 +1036,13 @@ class OnyxDesktopState(
             backlinks = emptyList()
         }
         backlinksError = null
+        // The whole-vault picture is not about any one note: opening one from it — from the tree, a
+        // tab, a wikilink or a node on the canvas — is a request to read that note, so the pane goes
+        // back to the document. The picture itself stays cached for the next visit.
+        if (notePaneMode == NotePaneMode.WholeVault) {
+            notePaneMode = NotePaneMode.Document
+            clearGraph()
+        }
         launchQuery { active, mine -> load(active, open, mine) }
         // The graph is the pane's other view of the same note, so it follows the same selection:
         // a click in the notes list or on a node re-centres it on the note that is now open.
@@ -1019,6 +1077,137 @@ class OnyxDesktopState(
         if (notePaneMode == NotePaneMode.Document) return
         notePaneMode = NotePaneMode.Document
         clearGraph()
+    }
+
+    /**
+     * Switches the note pane to the whole vault and draws it, reading it first if it is not here.
+     *
+     * The whole vault is the one picture that is not about [selected], so it is reachable with no
+     * note open at all — from the graph pane's mode switch and from the vault menu. The compact graph
+     * and the layout are read in their own generation, off the UI thread, and the picture is
+     * published as it is computed: the notes appear as soon as the vault has been read and settle
+     * while the user watches, and nothing on the UI thread waits for the engine.
+     *
+     * Asking again after a failure is what the pane's own retry does; asking again once a picture is
+     * here does nothing, because the vault has not changed until [refresh] says it has.
+     */
+    fun showWholeVault() {
+        if (client == null) return
+        notePaneMode = NotePaneMode.WholeVault
+        if (wholeVaultError != null) {
+            loadWholeVault()
+            return
+        }
+        if (wholeVault == null && !wholeVaultBusy) loadWholeVault()
+    }
+
+    /**
+     * Reads the vault again and lays the whole picture out from scratch.
+     *
+     * The old picture stays on screen while the new one is computed, so a refresh of a large vault is
+     * a picture that is replaced rather than a pane that empties for a second.
+     */
+    fun reloadWholeVault() {
+        if (client == null) return
+        notePaneMode = NotePaneMode.WholeVault
+        loadWholeVault()
+    }
+
+    /**
+     * Reads the whole vault compactly and lays it out in chunks, publishing each step.
+     *
+     * The transport is the host's ([EngineSessionFactory.openWholeVault]) and is closed when the run
+     * ends, however it ends: it is one session for one picture, not a second client the window keeps.
+     * A generation moves first, so a vault closed or another query started under this one leaves its
+     * answers on the floor.
+     */
+    private fun loadWholeVault() {
+        val vault = openedVault ?: return
+        val factory = engine
+        wholeVaultGeneration += 1
+        val mine = wholeVaultGeneration
+        wholeVaultError = null
+        wholeVaultProgress = WholeVaultProgress(reading = true, notes = 0, edges = 0, done = 0, total = 0)
+        scope.launch {
+            var transport: EngineTransport? = null
+            try {
+                val answered = withContext(Dispatchers.IO) {
+                    val opened = factory.openWholeVault(vault) ?: return@withContext null
+                    transport = opened
+                    WholeVaultEngine(opened)
+                }
+                if (answered == null) {
+                    if (mine == wholeVaultGeneration) {
+                        wholeVaultError =
+                            "This host cannot draw the whole-vault graph: it opens no engine session for it."
+                    }
+                    return@launch
+                }
+                val graph = withContext(Dispatchers.IO) { answered.graph() }
+                if (mine != wholeVaultGeneration) return@launch
+                val vaultGraph = graph.toVaultGraph()
+                wholeVaultProgress = WholeVaultProgress(
+                    reading = true,
+                    notes = graph.nodes.size,
+                    edges = graph.edges.size,
+                    done = 0,
+                    total = WHOLE_VAULT_LAYOUT_BUDGET,
+                )
+                // The notes are on screen before the simulation has said where they go: every note in
+                // the middle of the frame, which is a picture that becomes the layout instead of a
+                // pane that stays empty until the engine answers.
+                wholeVault = wholeVaultPicture(vaultGraph, FloatArray(0))
+                var points = FloatArray(0)
+                var offset = 0
+                var converged = false
+                while (!converged && offset < WHOLE_VAULT_LAYOUT_BUDGET) {
+                    val answer = withContext(Dispatchers.IO) {
+                        answered.layout(
+                            seed = WHOLE_VAULT_LAYOUT_SEED,
+                            iterations = WHOLE_VAULT_LAYOUT_CHUNK,
+                            budget = WHOLE_VAULT_LAYOUT_BUDGET,
+                            offset = offset,
+                            points = points,
+                        )
+                    }
+                    if (mine != wholeVaultGeneration) return@launch
+                    points = answer.points.toFloatArray()
+                    offset = answer.offset
+                    converged = answer.converged
+                    wholeVault = wholeVaultPicture(vaultGraph, fittedPositions(points))
+                    wholeVaultProgress = WholeVaultProgress(
+                        reading = false,
+                        notes = graph.nodes.size,
+                        edges = graph.edges.size,
+                        done = offset,
+                        total = WHOLE_VAULT_LAYOUT_BUDGET,
+                    )
+                }
+            } catch (failure: CancellationException) {
+                throw failure
+            } catch (failure: Exception) {
+                if (mine == wholeVaultGeneration) wholeVaultError = describe(failure)
+            } finally {
+                transport?.let { closed ->
+                    withContext(Dispatchers.IO) {
+                        try {
+                            closed.close()
+                        } catch (_: Exception) {
+                            // Closing a session that is already gone is not a failure worth a banner.
+                        }
+                    }
+                }
+                if (mine == wholeVaultGeneration) wholeVaultProgress = null
+            }
+        }
+    }
+
+    /** Forgets the whole-vault picture and stops waiting for one. */
+    private fun clearWholeVault() {
+        wholeVaultGeneration += 1
+        wholeVault = null
+        wholeVaultError = null
+        wholeVaultProgress = null
     }
 
     /**
@@ -1325,8 +1514,10 @@ class OnyxDesktopState(
         val current = selected
         backlinksError = null
         // A refresh is the way to pull in a file edited outside the app, so the neighbourhood is
-        // re-read too while the pane is showing it.
+        // re-read too while the pane is showing it, and the whole-vault picture is laid out again
+        // from the vault the refresh just read.
         val reloadsGraph = notePaneMode == NotePaneMode.Graph
+        val reloadsVault = notePaneMode == NotePaneMode.WholeVault
         launchQuery { active, mine ->
             val listed = withContext(Dispatchers.IO) { active.list() }
             if (!isCurrent(mine)) return@launchQuery
@@ -1341,6 +1532,7 @@ class OnyxDesktopState(
             load(active, fresh ?: target, mine)
         }
         if (reloadsGraph) loadGraph()
+        if (reloadsVault) loadWholeVault()
     }
 
     /**

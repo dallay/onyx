@@ -38,6 +38,16 @@ private val TOOLTIP_OFFSET = DpOffset(0.dp, 20.dp)
 class DesktopHostServices(
     private val window: Frame? = null,
     override val engineNotice: String? = null,
+    /**
+     * The vault this launch was asked to open, or `null` to start on the launcher.
+     *
+     * `ONYX_VAULT` names one, exactly as it names the path the window starts with, so a launch can go
+     * straight to a vault: it is what makes the app runnable against a generated vault — for a
+     * screenshot, for a scale measurement, for a bug that only a real one reproduces — without
+     * steering a folder chooser. A launch that names nothing, or names a folder that is not there,
+     * starts on the launcher, where the recents and the chooser are.
+     */
+    override val autoOpenVault: Path? = null,
 ) : HostServices {
     override val chrome: OnyxChrome = if (isMacPlatform) {
         OnyxChrome(contentTopInset = 34.dp, sidebarTopInset = 40.dp, isMac = true)
@@ -54,9 +64,6 @@ class DesktopHostServices(
 
     /** A desktop always has a folder chooser, so there is nothing to explain. */
     override val folderPickingLimitation: String? get() = null
-
-    /** The desktop opens on the launcher: which vault to open is the user's choice. */
-    override val autoOpenVault: Path? get() = null
 
     override fun defaultVaultParent(): Path =
         java.nio.file.Paths.get(System.getProperty("user.home").orEmpty())

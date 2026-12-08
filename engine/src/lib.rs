@@ -1,4 +1,7 @@
 mod ffi;
+pub mod layout;
+
+pub use layout::{LayoutOptions, LayoutReport, layout};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -8,7 +11,7 @@ use std::fs;
 use std::io::Write;
 use std::ops::Range;
 use std::path::{Component, Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use tempfile::NamedTempFile;
 use uuid::Uuid;
 use walkdir::WalkDir;
@@ -1993,6 +1996,71 @@ pub struct DeleteResponse<'a> {
     warnings: &'a [String],
 }
 
+/// One note of a whole-vault picture: where it sits in the node list, its path, its title and its
+/// kind — and nothing else, because those are the four things the drawing reads.
+#[derive(Serialize)]
+pub struct VaultNode<'a> {
+    index: usize,
+    path: &'a str,
+    title: &'a str,
+    kind: &'a str,
+}
+
+/// The whole vault as one picture: a flat node list, a predicate dictionary and index triples.
+///
+/// No note is repeated. A filtered `graph` answers `{source, predicate, target}` with both notes
+/// spelled out on every edge, which over a real vault is tens of megabytes of the same titles,
+/// kinds, paths and tags written once per relationship. Here a relationship is three integers and a
+/// note is written once, which is what makes the whole vault reachable from a client at all.
+#[derive(Serialize)]
+pub struct VaultGraphResponse<'a> {
+    nodes: Vec<VaultNode<'a>>,
+    /// Every distinct predicate the relationships name, once each, in the order they first appear.
+    predicates: Vec<&'a str>,
+    /// One triple per relationship: `[source, target, predicate]`, the ends by their slot in
+    /// [Self::nodes] and the predicate by its slot in [Self::predicates].
+    edges: Vec<[usize; 3]>,
+    warnings: &'a [String],
+}
+
+/// The whole vault's layout: where every note ended up and whether the simulation settled.
+#[derive(Serialize)]
+pub struct LayoutResponse {
+    /// `x, y` per note, interleaved and in node order, in the unit square's own coordinates — a
+    /// client maps them onto the space it draws in, because normalizing mid-run would move a
+    /// picture between two chunks that have to agree.
+    pub points: Vec<f32>,
+    pub nodes: usize,
+    /// How many iterations have run in total, including the ones earlier chunks did.
+    pub offset: usize,
+    /// Whether the picture reached equilibrium rather than using up its iteration budget.
+    pub converged: bool,
+    /// The largest move that still counts as settled, in the unit square.
+    pub tolerance: f32,
+    /// The largest net force on one note in the last iteration, in the unit square.
+    pub movement: f32,
+    pub seed: u64,
+    /// How long this call's simulation took, measured around it.
+    pub millis: u64,
+}
+
+impl LayoutResponse {
+    /// The one line the text output of `layout` prints.
+    pub fn summary(&self) -> String {
+        format!(
+            "{} notes, {} iterations, {} — {} ms.",
+            self.nodes,
+            self.offset,
+            if self.converged {
+                "converged"
+            } else {
+                "iteration budget used"
+            },
+            self.millis
+        )
+    }
+}
+
 /// Every JSON payload the CLI and the serve protocol can publish.
 #[derive(Serialize)]
 #[serde(untagged)]
@@ -2004,6 +2072,65 @@ pub enum Payload<'a> {
     Backlinks(BacklinksResponse<'a>),
     Rename(RenameResponse<'a>),
     Delete(DeleteResponse<'a>),
+    VaultGraph(VaultGraphResponse<'a>),
+    Layout(LayoutResponse),
+}
+
+/// The whole graph compactly: the node list in graph order, the predicates, and the triples.
+///
+/// The node order is the graph's own — the notes root walked in file-name order — so the index in a
+/// triple means the same thing on both sides of the protocol and the picture is the same one every
+/// time it is read.
+pub fn vault_graph_payload(graph: &Graph) -> Payload<'_> {
+    let nodes = graph
+        .notes
+        .iter()
+        .enumerate()
+        .map(|(index, note)| VaultNode {
+            index,
+            path: &note.relative_path,
+            title: &note.title,
+            kind: &note.kind,
+        })
+        .collect();
+    let mut slots: BTreeMap<&str, usize> = BTreeMap::new();
+    let mut predicates: Vec<&str> = Vec::new();
+    let mut edges = Vec::with_capacity(graph.edges.len());
+    for edge in &graph.edges {
+        let slot = match slots.get(edge.predicate.as_str()) {
+            Some(slot) => *slot,
+            None => {
+                let slot = predicates.len();
+                slots.insert(edge.predicate.as_str(), slot);
+                predicates.push(edge.predicate.as_str());
+                slot
+            }
+        };
+        edges.push([edge.source, edge.target, slot]);
+    }
+    Payload::VaultGraph(VaultGraphResponse {
+        nodes,
+        predicates,
+        edges,
+        warnings: &graph.warnings,
+    })
+}
+
+/// Lay the whole vault out and report it, measuring only the simulation.
+pub fn layout_payload(graph: &Graph, previous: &[f32], options: LayoutOptions) -> Payload<'static> {
+    let started = Instant::now();
+    let report = layout::layout(graph, previous, options);
+    let millis = started.elapsed().as_millis() as u64;
+    Payload::Layout(LayoutResponse {
+        points: report.points,
+        nodes: graph.notes.len(),
+        offset: report.offset,
+        converged: report.converged,
+        tolerance: report.tolerance,
+        movement: report.movement,
+        seed: options.seed,
+        millis,
+    })
 }
 
 /// Turn a selection into its JSON payload, so both surfaces cannot drift apart.
@@ -2107,6 +2234,8 @@ fn answer(vault: &mut Vault, request: &Value, id: &Value) -> Result<String> {
         Some("create") => return create(vault, request, id),
         Some("rename") => return rename(vault, request, id),
         Some("delete") => return delete(vault, request, id),
+        Some("graph-all") => return vault_graph_line(vault, id),
+        Some("layout") => return layout_line(vault, request, id),
         _ => {}
     }
     let query = query_of(request)?;
@@ -2274,6 +2403,85 @@ fn show_line(graph: &Graph, note: &Note, id: &Value) -> Result<String> {
         error: None,
     };
     Ok(serde_json::to_string(&response)?)
+}
+
+/// The whole graph compactly, from the vault's own snapshot.
+fn vault_graph_line(vault: &mut Vault, id: &Value) -> Result<String> {
+    vault.refresh()?;
+    let response = ServeResponse {
+        id,
+        ok: true,
+        result: Some(vault_graph_payload(vault.graph())),
+        error: None,
+    };
+    Ok(serde_json::to_string(&response)?)
+}
+
+/// One call of the whole-vault layout, optionally resuming from the points of the previous one.
+fn layout_line(vault: &mut Vault, request: &Value, id: &Value) -> Result<String> {
+    let options = layout_options(request)?;
+    let previous = points_of(request)?;
+    vault.refresh()?;
+    let response = ServeResponse {
+        id,
+        ok: true,
+        result: Some(layout_payload(vault.graph(), &previous, options)),
+        error: None,
+    };
+    Ok(serde_json::to_string(&response)?)
+}
+
+/// The layout knobs of one request, each one optional and defaulted exactly as the CLI defaults it.
+fn layout_options(request: &Value) -> Result<LayoutOptions> {
+    let mut options = LayoutOptions::default();
+    if let Some(seed) = request.get("seed") {
+        options.seed = seed
+            .as_u64()
+            .ok_or("\"seed\" must be a non-negative integer")?;
+    }
+    if let Some(iterations) = request.get("iterations") {
+        options.iterations = count(iterations, "iterations")?;
+    }
+    if let Some(budget) = request.get("budget") {
+        options.budget = count(budget, "budget")?;
+    }
+    if let Some(offset) = request.get("offset") {
+        options.offset = count(offset, "offset")?;
+    }
+    if let Some(tolerance) = request.get("tolerance") {
+        options.tolerance = tolerance
+            .as_f64()
+            .ok_or("\"tolerance\" must be a number")? as f32;
+    }
+    Ok(options)
+}
+
+/// A non-negative whole number, refused with the field's own name when it is anything else.
+fn count(value: &Value, name: &str) -> Result<usize> {
+    match value.as_u64() {
+        Some(number) if number <= usize::MAX as u64 => Ok(number as usize),
+        _ => Err(format!("\"{name}\" must be a non-negative integer").into()),
+    }
+}
+
+/// The points a resumed layout starts from: `x, y` per note, or empty for a fresh run.
+fn points_of(request: &Value) -> Result<Vec<f32>> {
+    let points = match request.get("points") {
+        None | Some(Value::Null) => return Ok(Vec::new()),
+        Some(Value::Array(values)) => values,
+        Some(_) => return Err("\"points\" must be an array of numbers".into()),
+    };
+    if points.len() % 2 != 0 {
+        return Err("\"points\" must hold two numbers per note".into());
+    }
+    let mut read = Vec::with_capacity(points.len());
+    for point in points {
+        let value = point
+            .as_f64()
+            .ok_or("\"points\" must be an array of numbers")?;
+        read.push(value as f32);
+    }
+    Ok(read)
 }
 
 /// The `tags` of a `create` request: an array of strings, absent when the request omits it.
