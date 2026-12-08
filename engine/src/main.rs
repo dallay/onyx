@@ -1,9 +1,9 @@
 use clap::{Parser, Subcommand, ValueEnum};
 use onyx_cli::layout::{DEFAULT_MAX_ITERATIONS, DEFAULT_SEED, DEFAULT_TOLERANCE};
 use onyx_cli::{
-    Direction as FilterDirection, Edge, Frontmatter, Graph, LayoutOptions, Note, Query, Relation, Result,
-    Selection, Session, Vault, broken_links_note, create_note_at, delete_payload, layout_payload,
-    notes_path, payload, rename_payload, select, set_body, vault_graph_payload,
+    Direction as FilterDirection, Edge, Frontmatter, Graph, LayoutOptions, Note, Query, Relation,
+    Result, Selection, Session, Vault, broken_links_note, create_note_at, delete_payload,
+    layout_payload, notes_path, payload, rename_payload, select, set_body, vault_graph_payload,
 };
 use serde::Serialize;
 use std::io::{BufRead, Read, Write};
@@ -18,7 +18,12 @@ struct Cli {
     /// Directory holding the Markdown notes, relative to the workspace. The workspace
     /// root is the notes root by default; name a subdirectory to narrow indexing to it.
     /// It must already exist and be a directory; only `new` creates it.
-    #[arg(long = "notes-root", global = true, default_value = ".", value_name = "DIR")]
+    #[arg(
+        long = "notes-root",
+        global = true,
+        default_value = ".",
+        value_name = "DIR"
+    )]
     notes_root: PathBuf,
     /// Print machine-readable JSON instead of text and keep warnings inside it.
     #[arg(long, global = true)]
@@ -171,7 +176,9 @@ fn run(cli: Cli) -> Result<()> {
         return serve(&workspace, &notes_root);
     }
     match &command {
-        Action::Rename { note, title } => return rename_at(&workspace, &notes_root, note, title, json),
+        Action::Rename { note, title } => {
+            return rename_at(&workspace, &notes_root, note, title, json);
+        }
         Action::Delete { note } => return delete_at(&workspace, &notes_root, note, json),
         _ => {}
     }
@@ -289,7 +296,13 @@ fn run_query(graph: &Graph, query: Query, json: bool) -> Result<()> {
 /// The command prints the path the note has now, which is the new file name, so a caller reading
 /// standard output sees exactly where the note is; `--json` publishes the same payload the protocol
 /// does, with `previous_path`, `rewritten`, `rewritten_paths` and `broken_links`.
-fn rename_at(workspace: &Path, notes_root: &Path, note: &str, title: &str, json: bool) -> Result<()> {
+fn rename_at(
+    workspace: &Path,
+    notes_root: &Path,
+    note: &str,
+    title: &str,
+    json: bool,
+) -> Result<()> {
     let mut vault = Vault::at(workspace, notes_root);
     let renamed = vault.rename(note, title)?;
     // Found by its path rather than by its title: the title just changed.

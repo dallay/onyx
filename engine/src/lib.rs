@@ -384,8 +384,7 @@ impl Vault {
                     .sort_by_file_name()
                     .into_iter()
                     .filter_entry(|entry| {
-                        entry.depth() == 0
-                            || !entry.file_name().to_string_lossy().starts_with('.')
+                        entry.depth() == 0 || !entry.file_name().to_string_lossy().starts_with('.')
                     });
                 for entry in entries {
                     let entry = entry?;
@@ -414,9 +413,10 @@ impl Vault {
                         .and_then(|metadata| metadata.modified().ok());
                     let len = metadata.as_ref().map_or(0, |metadata| metadata.len());
                     let cached = modified.is_some()
-                        && self.cache.get(&relative).is_some_and(|cached| {
-                            cached.modified == modified && cached.len == len
-                        });
+                        && self
+                            .cache
+                            .get(&relative)
+                            .is_some_and(|cached| cached.modified == modified && cached.len == len);
                     if !cached {
                         let parsed = fs::read_to_string(path)
                             .map_err(|error| error.to_string())
@@ -448,7 +448,8 @@ impl Vault {
         // Every path in `order` is a cache key, so equal lengths mean equal key sets.
         if self.cache.len() > order.len() {
             let live: BTreeSet<&str> = order.iter().map(String::as_str).collect();
-            self.cache.retain(|relative, _| live.contains(relative.as_str()));
+            self.cache
+                .retain(|relative, _| live.contains(relative.as_str()));
             changed = true;
         }
         self.initialized = true;
@@ -662,25 +663,21 @@ pub struct Renamed {
 /// The new name sits beside the old one, so a renamed note never changes folder. A name another
 /// note or another file already holds is not taken: the same ` 1`, ` 2` … numbering a create uses
 /// asks for the next free one, and a name that is already the note's own is left alone.
-fn free_note_path(
-    root: &Path,
-    graph: &Graph,
-    previous_path: &str,
-    name: &str,
-) -> Result<String> {
+fn free_note_path(root: &Path, graph: &Graph, previous_path: &str, name: &str) -> Result<String> {
     let directory = match previous_path.rfind('/') {
         Some(slash) => &previous_path[..=slash],
         None => "",
     };
     for attempt in 0..MAX_NAME_ATTEMPTS {
         let candidate = format!("{directory}{}", file_with_number(name, attempt));
-        if candidate == previous_path {
+        if normalize(&candidate) == normalize(previous_path) {
             return Ok(candidate);
         }
+        let normalized_candidate = normalize(&candidate);
         let taken = graph
             .notes
             .iter()
-            .any(|note| note.relative_path == candidate)
+            .any(|note| normalize(&note.relative_path) == normalized_candidate)
             || root.join(&candidate).exists();
         if !taken {
             return Ok(candidate);
@@ -1677,7 +1674,9 @@ fn body_link_spans(body: &str) -> Vec<Range<usize>> {
         if !fenced {
             for segment in code_free_segments(line) {
                 for span in wikilink_name_spans(&line[segment.clone()]) {
-                    spans.push(offset + segment.start + span.start..offset + segment.start + span.end);
+                    spans.push(
+                        offset + segment.start + span.start..offset + segment.start + span.end,
+                    );
                 }
             }
         }
@@ -2153,7 +2152,10 @@ pub fn payload<'a>(graph: &'a Graph, selection: Selection<'a>) -> Payload<'a> {
             warnings: &graph.warnings,
         }),
         Selection::Edges(edges) => Payload::Graph(GraphResponse {
-            edges: edges.into_iter().map(|edge| edge_json(graph, edge)).collect(),
+            edges: edges
+                .into_iter()
+                .map(|edge| edge_json(graph, edge))
+                .collect(),
             warnings: &graph.warnings,
         }),
         Selection::Backlinks(edges) => Payload::Backlinks(BacklinksResponse {
@@ -2310,9 +2312,9 @@ fn property_value(request: &Value) -> Result<Option<Value>> {
         }
         (None, true) => Ok(None),
         (None, false) => Err("a set-property request needs a \"value\" or \"remove\": true".into()),
-        (Some(Value::Null), false) => Err(
-            "a property value must be a string, a number, a boolean or a list of those".into(),
-        ),
+        (Some(Value::Null), false) => {
+            Err("a property value must be a string, a number, a boolean or a list of those".into())
+        }
         (Some(value), false) => Ok(Some(value.clone())),
     }
 }
@@ -2367,7 +2369,12 @@ fn rename(vault: &mut Vault, request: &Value, id: &Value) -> Result<String> {
         .notes
         .iter()
         .position(|note| note.relative_path == renamed.relative_path)
-        .ok_or_else(|| format!("the renamed note {} is missing from the vault", renamed.relative_path))?;
+        .ok_or_else(|| {
+            format!(
+                "the renamed note {} is missing from the vault",
+                renamed.relative_path
+            )
+        })?;
     let response = ServeResponse {
         id,
         ok: true,
@@ -2449,9 +2456,7 @@ fn layout_options(request: &Value) -> Result<LayoutOptions> {
         options.offset = count(offset, "offset")?;
     }
     if let Some(tolerance) = request.get("tolerance") {
-        options.tolerance = tolerance
-            .as_f64()
-            .ok_or("\"tolerance\" must be a number")? as f32;
+        options.tolerance = tolerance.as_f64().ok_or("\"tolerance\" must be a number")? as f32;
     }
     Ok(options)
 }
@@ -2583,7 +2588,8 @@ fn text(request: &Value, name: &str) -> Result<Option<String>> {
 }
 
 fn required(request: &Value, command: &str, name: &str) -> Result<String> {
-    text(request, name)?.ok_or_else(|| format!("a {command} request needs a string \"{name}\"").into())
+    text(request, name)?
+        .ok_or_else(|| format!("a {command} request needs a string \"{name}\"").into())
 }
 
 #[cfg(test)]
@@ -2596,6 +2602,26 @@ mod tests {
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         fs::write(&path, contents).unwrap();
         path
+    }
+
+    #[test]
+    fn free_note_path_skips_case_insensitive_note_name_collisions() {
+        let dir = tempdir().unwrap();
+        let source = "---\ntitle: Kotlin\n---\n\nLenguaje.\n";
+        note(dir.path(), "kotlin.md", source);
+        let graph = Graph::build(
+            vec![Note::parse("kotlin.md".into(), source.into()).unwrap()],
+            Vec::new(),
+        );
+
+        assert_eq!(
+            free_note_path(dir.path(), &graph, "alpine.md", "Kotlin").unwrap(),
+            "Kotlin 1.md"
+        );
+        assert_eq!(
+            free_note_path(dir.path(), &graph, "kotlin.md", "Kotlin").unwrap(),
+            "Kotlin.md"
+        );
     }
 
     #[test]
@@ -2712,7 +2738,13 @@ Proyecto SaaS renovado.
         let root = Path::new("/vault/notes");
         assert!(note_below(root, "a.md").is_ok());
         assert!(note_below(root, "a/b.md").is_ok());
-        for escape in ["../outside.md", "a/../../outside.md", "/etc/passwd", "", "."] {
+        for escape in [
+            "../outside.md",
+            "a/../../outside.md",
+            "/etc/passwd",
+            "",
+            ".",
+        ] {
             assert!(
                 note_below(root, escape).is_err(),
                 "{escape:?} must be refused"
@@ -2735,10 +2767,7 @@ Proyecto SaaS renovado.
                     Deja fuera \u{60}[[PostgreSQL]]\u{60}.\n\n\
                     \u{60}\u{60}\u{60}md\n[[Cortex]]\n\u{60}\u{60}\u{60}\n\n\
                     Cierra con [[kotlin]].\n";
-        assert_eq!(
-            body_links(body),
-            vec!["Kotlin", "Spring Boot", "kotlin"]
-        );
+        assert_eq!(body_links(body), vec!["Kotlin", "Spring Boot", "kotlin"]);
     }
 
     #[test]
@@ -2817,10 +2846,8 @@ Proyecto SaaS renovado.
         let source = "---\ntitle: Cortex\nrelations:\n  - predicate: USES\n    target: \"[[Old]]\"\n---\n\n\
                       Usa [[Old]] y \u{60}[[Old]]\u{60} y [[Old|alias]] y [[Old#H]] y [[Old^b]].\n\n\
                       \u{60}\u{60}\u{60}md\n[[Old]]\n\u{60}\u{60}\u{60}\n";
-        let rewritten = rewrite_references(source, |name| {
-            (name == "Old").then(|| "new".to_owned())
-        })
-        .unwrap();
+        let rewritten =
+            rewrite_references(source, |name| (name == "Old").then(|| "new".to_owned())).unwrap();
         assert_eq!(
             rewritten,
             "---\ntitle: Cortex\nrelations:\n  - predicate: USES\n    target: \"[[new]]\"\n---\n\n\

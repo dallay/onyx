@@ -119,7 +119,10 @@ fn check_reports_the_same_counts_as_the_human_path_and_exits_nonzero_on_warnings
     );
     let warnings = value["warnings"].as_array().expect("warnings array");
     assert_eq!(
-        warnings.iter().map(|w| w.as_str().unwrap()).collect::<Vec<_>>(),
+        warnings
+            .iter()
+            .map(|w| w.as_str().unwrap())
+            .collect::<Vec<_>>(),
         vec![
             "projects/profile-tailors.md: Note not found: \"Spring Boot\"",
             "projects/profile-tailors.md: Note not found: \"Missing\"",
@@ -150,7 +153,10 @@ fn list_notes_carry_id_title_kind_path_and_tags() {
     let output = run(dir.path(), &["list", "--json"]);
     assert!(output.status.success());
     let value = parse(&output);
-    assert_eq!(note_ids(&value), vec!["Cortex", "Kotlin", "Profile Tailors"]);
+    assert_eq!(
+        note_ids(&value),
+        vec!["Cortex", "Kotlin", "Profile Tailors"]
+    );
 
     let kotlin = note_by_title(&value, "Kotlin");
     assert_eq!(kotlin["id"], "kotlin");
@@ -180,7 +186,10 @@ fn list_notes_carry_id_title_kind_path_and_tags() {
 #[test]
 fn search_json_filters_like_the_human_path_and_reports_empty_results_as_an_array() {
     let dir = broken_vault();
-    let output = run(dir.path(), &["search", "LENGUAJE", "--type", "Technology", "--json"]);
+    let output = run(
+        dir.path(),
+        &["search", "LENGUAJE", "--type", "Technology", "--json"],
+    );
     assert!(output.status.success());
     let value = parse(&output);
     assert_eq!(note_ids(&value), vec!["Kotlin"]);
@@ -257,7 +266,10 @@ fn graph_json_nests_the_source_and_target_note_objects() {
     assert_eq!(edges[0]["predicate"], "LINKS");
     assert_eq!(edges[0]["target"]["title"], "Kotlin");
 
-    let unknown = run(dir.path(), &["graph", "Spring Boot", "--predicate", "USES", "--json"]);
+    let unknown = run(
+        dir.path(),
+        &["graph", "Spring Boot", "--predicate", "USES", "--json"],
+    );
     assert!(
         !unknown.status.success(),
         "an unresolved focus must still fail"
@@ -265,7 +277,10 @@ fn graph_json_nests_the_source_and_target_note_objects() {
     assert_eq!(stderr(&unknown), "Error: Note not found: \"Spring Boot\"\n");
 
     let clean = healthy_vault();
-    let empty = run(clean.path(), &["graph", "--predicate", "REQUIRES", "--json"]);
+    let empty = run(
+        clean.path(),
+        &["graph", "--predicate", "REQUIRES", "--json"],
+    );
     assert!(empty.status.success());
     let value = parse(&empty);
     assert_eq!(value["edges"], serde_json::json!([]));
@@ -278,7 +293,10 @@ fn graph_json_nests_the_source_and_target_note_objects() {
 #[test]
 fn shared_json_shares_the_list_shape() {
     let dir = broken_vault();
-    let output = run(dir.path(), &["shared", "Cortex", "Profile Tailors", "--json"]);
+    let output = run(
+        dir.path(),
+        &["shared", "Cortex", "Profile Tailors", "--json"],
+    );
     assert!(output.status.success());
     let value = parse(&output);
     assert_eq!(note_ids(&value), vec!["Kotlin"]);

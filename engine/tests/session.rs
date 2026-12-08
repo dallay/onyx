@@ -149,7 +149,10 @@ fn the_session_answers_the_same_line_the_serve_process_answers() {
         );
     }
 
-    assert!(server.close().success(), "serve must exit 0 when stdin closes");
+    assert!(
+        server.close().success(),
+        "serve must exit 0 when stdin closes"
+    );
 }
 
 #[test]
@@ -173,7 +176,10 @@ fn both_surfaces_answer_the_whole_graph_and_the_layout_with_the_same_lines() {
         );
     }
 
-    assert!(server.close().success(), "serve must exit 0 when stdin closes");
+    assert!(
+        server.close().success(),
+        "serve must exit 0 when stdin closes"
+    );
 }
 
 #[test]
@@ -182,9 +188,8 @@ fn a_resumed_layout_continues_the_picture_the_previous_answer_described() {
     let root = dir.path();
     let mut server = Server::open(root, ".");
 
-    let first = server.exchange(
-        r#"{"id":1,"cmd":"layout","seed":5,"iterations":2,"budget":4,"tolerance":0}"#,
-    );
+    let first = server
+        .exchange(r#"{"id":1,"cmd":"layout","seed":5,"iterations":2,"budget":4,"tolerance":0}"#);
     let first: Value = serde_json::from_str(&first).unwrap();
     let points = serde_json::to_string(&first["result"]["points"]).unwrap();
     let second = server.exchange(&format!(
@@ -282,8 +287,8 @@ fn an_empty_directory_is_a_valid_session_and_a_subdirectory_narrows_it() {
     // A notes root narrows indexing to the subdirectory it names.
     let dir = broken_vault();
     let notes = dir.path().join("projects");
-    let mut narrowed = Session::open(dir.path(), Path::new("projects"))
-        .expect("a subdirectory notes root opens");
+    let mut narrowed =
+        Session::open(dir.path(), Path::new("projects")).expect("a subdirectory notes root opens");
     assert_eq!(narrowed.root(), notes);
     let served: serde_json::Value = serde_json::from_slice(
         &Command::new(env!("CARGO_BIN_EXE_onyx"))

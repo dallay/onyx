@@ -261,7 +261,9 @@ unsafe fn exchange_line(session: *mut OnyxSession, line: &str) -> String {
     let Some(state) = state else {
         return failure_line("session is closed");
     };
-    let mut state = state.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let mut state = state
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     match &mut *state {
         Ok(session) => session.exchange(line),
         Err(error) => failure_line(error),
@@ -273,10 +275,7 @@ unsafe fn exchange_line(session: *mut OnyxSession, line: &str) -> String {
 /// # Safety
 ///
 /// `value` must be a valid NUL-terminated C string, or null.
-unsafe fn read_c_string(
-    value: *const c_char,
-    what: &str,
-) -> std::result::Result<String, String> {
+unsafe fn read_c_string(value: *const c_char, what: &str) -> std::result::Result<String, String> {
     if value.is_null() {
         return Err(format!("{what} is null"));
     }
@@ -291,11 +290,9 @@ fn owned(text: String) -> *mut c_char {
     // A payload containing an interior NUL cannot be represented; fall back to an error.
     match CString::new(text) {
         Ok(value) => value.into_raw(),
-        Err(_) => {
-            CString::new(r#"{"id":null,"ok":false,"error":"response contained a NUL byte"}"#)
-                .expect("the fallback literal has no NUL")
-                .into_raw()
-        }
+        Err(_) => CString::new(r#"{"id":null,"ok":false,"error":"response contained a NUL byte"}"#)
+            .expect("the fallback literal has no NUL")
+            .into_raw(),
     }
 }
 
@@ -391,7 +388,9 @@ mod tests {
         let raw = CString::new(path).unwrap();
         let pointer = unsafe { onyx_summarize(raw.as_ptr()) };
         assert!(!pointer.is_null());
-        let text = unsafe { CStr::from_ptr(pointer) }.to_string_lossy().into_owned();
+        let text = unsafe { CStr::from_ptr(pointer) }
+            .to_string_lossy()
+            .into_owned();
         unsafe { onyx_string_free(pointer) };
         text
     }
@@ -418,7 +417,9 @@ mod tests {
     #[test]
     fn a_null_path_is_an_error_object() {
         let pointer = unsafe { onyx_summarize(std::ptr::null()) };
-        let text = unsafe { CStr::from_ptr(pointer) }.to_string_lossy().into_owned();
+        let text = unsafe { CStr::from_ptr(pointer) }
+            .to_string_lossy()
+            .into_owned();
         unsafe { onyx_string_free(pointer) };
         assert!(text.contains("null"), "{text}");
     }
@@ -441,7 +442,9 @@ mod tests {
         let line = CString::new(line).unwrap();
         let pointer = unsafe { onyx_session_exchange(session, line.as_ptr()) };
         assert!(!pointer.is_null(), "an exchange never returns null");
-        let text = unsafe { CStr::from_ptr(pointer) }.to_string_lossy().into_owned();
+        let text = unsafe { CStr::from_ptr(pointer) }
+            .to_string_lossy()
+            .into_owned();
         unsafe { onyx_string_free(pointer) };
         text
     }
@@ -506,7 +509,8 @@ mod tests {
         let session = open(dir.path(), "notes.md");
         let response = exchange(session, r#"{"id":1,"cmd":"check"}"#);
         assert!(
-            response.starts_with(r#"{"id":null,"ok":false,"error":"Notes root is not a directory: "#),
+            response
+                .starts_with(r#"{"id":null,"ok":false,"error":"Notes root is not a directory: "#),
             "{response}"
         );
         unsafe { onyx_session_close(session) };
@@ -538,15 +542,19 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let session = open(dir.path(), ".");
         let pointer = unsafe { onyx_session_exchange(session, std::ptr::null()) };
-        let text = unsafe { CStr::from_ptr(pointer) }.to_string_lossy().into_owned();
+        let text = unsafe { CStr::from_ptr(pointer) }
+            .to_string_lossy()
+            .into_owned();
         unsafe { onyx_string_free(pointer) };
-        assert_eq!(text, r#"{"id":null,"ok":false,"error":"request line is null"}"#);
+        assert_eq!(
+            text,
+            r#"{"id":null,"ok":false,"error":"request line is null"}"#
+        );
 
         // A bad line never closes the session.
         assert!(
-            exchange(session, "{not json").starts_with(
-                r#"{"id":null,"ok":false,"error":"invalid JSON request: "#
-            )
+            exchange(session, "{not json")
+                .starts_with(r#"{"id":null,"ok":false,"error":"invalid JSON request: "#)
         );
         unsafe { onyx_session_close(session) };
     }
