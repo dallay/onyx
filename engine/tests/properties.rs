@@ -149,7 +149,10 @@ fn set_property_appends_a_key_the_note_does_not_have() {
         read(workspace.path(), "alpine.md"),
         "---\nid: alpine\ntitle: Alpine\nauthor: Alguien\n---\n\nBody.\n"
     );
-    assert_eq!(response["result"]["frontmatter"]["author"], json!("Alguien"));
+    assert_eq!(
+        response["result"]["frontmatter"]["author"],
+        json!("Alguien")
+    );
 
     // The same key twice is the same entry, not a second one: a block cannot hold both.
     let again = server.request(json!({
@@ -205,7 +208,10 @@ fn removing_a_key_that_owns_a_list_takes_the_whole_entry() {
         read(workspace.path(), "alpine.md"),
         "---\ntitle: Alpine\nauthor: Alguien\n---\n\nBody.\n"
     );
-    assert_eq!(response["result"]["frontmatter"]["author"], json!("Alguien"));
+    assert_eq!(
+        response["result"]["frontmatter"]["author"],
+        json!("Alguien")
+    );
     server.close();
 }
 
@@ -273,7 +279,11 @@ fn set_property_keeps_crlf_line_endings() {
 #[test]
 fn a_value_with_a_colon_and_a_quote_is_written_as_yaml() {
     let workspace = tempdir().unwrap();
-    note_file(workspace.path(), "alpine.md", "---\ntitle: Alpine\n---\n\nBody.\n");
+    note_file(
+        workspace.path(),
+        "alpine.md",
+        "---\ntitle: Alpine\n---\n\nBody.\n",
+    );
     let mut server = Server::open(workspace.path());
 
     let response = server.request(json!({
@@ -323,7 +333,10 @@ fn the_type_sent_is_the_type_stored() {
     }));
     assert_eq!(number["ok"], json!(true), "{number}");
     assert_eq!(number["result"]["frontmatter"]["weight"], json!(7));
-    assert!(number["result"]["frontmatter"]["weight"].is_i64(), "{number}");
+    assert!(
+        number["result"]["frontmatter"]["weight"].is_i64(),
+        "{number}"
+    );
 
     let text = server.request(json!({
         "id": 2, "cmd": "set-property", "note": "Alpine", "key": "code", "value": "7"
@@ -335,13 +348,20 @@ fn the_type_sent_is_the_type_stored() {
     let flag = server.request(json!({
         "id": 3, "cmd": "set-property", "note": "Alpine", "key": "draft", "value": true
     }));
-    assert_eq!(flag["result"]["frontmatter"]["draft"], json!(true), "{flag}");
+    assert_eq!(
+        flag["result"]["frontmatter"]["draft"],
+        json!(true),
+        "{flag}"
+    );
 
     let list = server.request(json!({
         "id": 4, "cmd": "set-property", "note": "Alpine", "key": "tags", "value": ["a", "b c", 7]
     }));
     assert_eq!(list["ok"], json!(true), "{list}");
-    assert_eq!(list["result"]["frontmatter"]["tags"], json!(["a", "b c", 7]));
+    assert_eq!(
+        list["result"]["frontmatter"]["tags"],
+        json!(["a", "b c", 7])
+    );
 
     // A date-looking string is quoted, so the file holds a string and not a timestamp.
     let date = server.request(json!({
@@ -376,7 +396,11 @@ fn set_property_refuses_an_empty_key_and_the_id() {
         let response = server.request(json!({
             "id": key, "cmd": "set-property", "note": "Alpine: a note", "key": key, "value": value
         }));
-        assert_eq!(response["ok"], json!(false), "{key:?} must be refused: {response}");
+        assert_eq!(
+            response["ok"],
+            json!(false),
+            "{key:?} must be refused: {response}"
+        );
         assert_eq!(response["error"], json!(message), "{key:?}");
     }
 
@@ -408,7 +432,11 @@ fn a_request_without_a_usable_value_is_refused_without_writing() {
     ];
     for case in cases {
         let response = server.request(case.clone());
-        assert_eq!(response["ok"], json!(false), "{case} must be refused: {response}");
+        assert_eq!(
+            response["ok"],
+            json!(false),
+            "{case} must be refused: {response}"
+        );
         assert!(response["error"].is_string(), "{response}");
     }
 
@@ -421,7 +449,11 @@ fn a_key_that_needs_quoting_is_found_again_on_the_next_edit() {
     // A key ending in a colon has to be written quoted, and a second edit must replace that entry
     // rather than append a duplicate the block could not hold.
     let workspace = tempdir().unwrap();
-    note_file(workspace.path(), "alpine.md", "---\ntitle: Alpine\n---\n\nBody.\n");
+    note_file(
+        workspace.path(),
+        "alpine.md",
+        "---\ntitle: Alpine\n---\n\nBody.\n",
+    );
     let mut server = Server::open(workspace.path());
 
     let first = server.request(json!({
@@ -486,7 +518,10 @@ fn an_unknown_note_is_refused() {
     }));
 
     assert_eq!(response["ok"], json!(false), "{response}");
-    assert!(response["error"].as_str().unwrap().contains("not found"), "{response}");
+    assert!(
+        response["error"].as_str().unwrap().contains("not found"),
+        "{response}"
+    );
     assert_eq!(read(workspace.path(), "alpine.md"), RICH);
     server.close();
 }

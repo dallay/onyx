@@ -113,10 +113,7 @@ fn new_names_the_file_after_the_title_as_it_was_written() {
 
     // Capitals, spaces and accents are the title, so they are the file name.
     let first = successful(run(root, &["new", "Reunión de Equipo"]));
-    assert!(
-        first.trim().ends_with("Reunión de Equipo.md"),
-        "{first}"
-    );
+    assert!(first.trim().ends_with("Reunión de Equipo.md"), "{first}");
     assert!(root.join("Reunión de Equipo.md").is_file());
 
     // The name is taken, so the next one is numbered beside it and nothing is overwritten.
@@ -131,7 +128,8 @@ fn new_names_the_file_after_the_title_as_it_was_written() {
     let refused = run(root, &["new", "???"]);
     assert!(!refused.status.success());
     assert!(
-        String::from_utf8_lossy(&refused.stderr).contains("A note title needs a letter or a number"),
+        String::from_utf8_lossy(&refused.stderr)
+            .contains("A note title needs a letter or a number"),
         "{}",
         String::from_utf8_lossy(&refused.stderr)
     );
@@ -603,7 +601,10 @@ fn delete_moves_the_note_into_the_vault_trash_and_prints_where() {
     let trashed = trashed.trim();
     assert!(trashed.starts_with(".trash/"), "{trashed}");
     assert!(trashed.ends_with("-alpine.md"), "{trashed}");
-    assert!(!root.join("alpine.md").exists(), "the note left the notes root");
+    assert!(
+        !root.join("alpine.md").exists(),
+        "the note left the notes root"
+    );
     assert_eq!(fs::read_to_string(root.join(trashed)).unwrap(), body);
     assert_eq!(
         successful(run(root, &["check"])).trim(),
@@ -617,7 +618,6 @@ fn delete_moves_the_note_into_the_vault_trash_and_prints_where() {
     assert_eq!(fs::read_to_string(root.join(trashed)).unwrap(), body);
 }
 
-
 #[test]
 fn rename_names_the_file_after_the_title_and_rewrites_the_links_to_it() {
     let workspace = tempdir().unwrap();
@@ -628,7 +628,11 @@ fn rename_names_the_file_after_the_title_and_rewrites_the_links_to_it() {
         "---\nid: kotlin\ntitle: Kotlin\nstatus: active\n---\n\nCuerpo.\n",
     )
     .unwrap();
-    fs::write(root.join("cortex.md"), "---\ntitle: Cortex\n---\n\nUsa [[Kotlin]].\n").unwrap();
+    fs::write(
+        root.join("cortex.md"),
+        "---\ntitle: Cortex\n---\n\nUsa [[Kotlin]].\n",
+    )
+    .unwrap();
 
     let output = run(root, &["rename", "Kotlin", "Kotlin JVM"]);
     assert_eq!(
@@ -637,7 +641,10 @@ fn rename_names_the_file_after_the_title_and_rewrites_the_links_to_it() {
         "a rename that fixes every link has nothing to warn about"
     );
     assert_eq!(successful(output).trim(), "Kotlin JVM.md");
-    assert!(!root.join("k1.md").exists(), "the file is named after the title");
+    assert!(
+        !root.join("k1.md").exists(),
+        "the file is named after the title"
+    );
     assert_eq!(
         fs::read_to_string(root.join("Kotlin JVM.md")).unwrap(),
         "---\nid: kotlin\ntitle: Kotlin JVM\nstatus: active\n---\n\nCuerpo.\n"
@@ -665,7 +672,9 @@ fn rename_names_the_file_after_the_title_and_rewrites_the_links_to_it() {
     let blank = run(root, &["rename", "Kotlin VM", "   "]);
     assert!(!blank.status.success());
     assert!(String::from_utf8_lossy(&blank.stderr).contains("A note needs a title"));
-    assert!(fs::read_to_string(root.join("Kotlin VM.md"))
-        .unwrap()
-        .contains("title: Kotlin VM"));
+    assert!(
+        fs::read_to_string(root.join("Kotlin VM.md"))
+            .unwrap()
+            .contains("title: Kotlin VM")
+    );
 }

@@ -51,7 +51,11 @@ fn write_notes(root: &Path, notes: usize) {
     };
     let mut titles = Vec::with_capacity(notes);
     for index in 0..notes {
-        titles.push(format!("{} {}", TOPICS[index % TOPICS.len()], index / TOPICS.len() + 1));
+        titles.push(format!(
+            "{} {}",
+            TOPICS[index % TOPICS.len()],
+            index / TOPICS.len() + 1
+        ));
     }
     let mut relations: Vec<Vec<(String, usize)>> = vec![Vec::new(); notes];
     for index in 1..notes {
@@ -318,9 +322,14 @@ fn a_layout_keeps_every_note_inside_the_world_it_simulates_in() {
     // And it is a picture, not a point: the notes are spread over the world they were given.
     let xs: Vec<f32> = report.points.chunks(2).map(|pair| pair[0]).collect();
     let ys: Vec<f32> = report.points.chunks(2).map(|pair| pair[1]).collect();
-    let width = xs.iter().cloned().fold(f32::MIN, f32::max) - xs.iter().cloned().fold(f32::MAX, f32::min);
-    let height = ys.iter().cloned().fold(f32::MIN, f32::max) - ys.iter().cloned().fold(f32::MAX, f32::min);
-    assert!(width > 0.1 && height > 0.1, "the layout collapsed: {width} by {height}");
+    let width =
+        xs.iter().cloned().fold(f32::MIN, f32::max) - xs.iter().cloned().fold(f32::MAX, f32::min);
+    let height =
+        ys.iter().cloned().fold(f32::MIN, f32::max) - ys.iter().cloned().fold(f32::MAX, f32::min);
+    assert!(
+        width > 0.1 && height > 0.1,
+        "the layout collapsed: {width} by {height}"
+    );
 }
 
 #[test]
@@ -356,7 +365,10 @@ fn the_layout_payload_reports_the_iterations_the_seed_and_the_cost() {
     assert_eq!(value["offset"].as_u64().unwrap(), 12);
     assert_eq!(value["converged"].as_bool().unwrap(), false);
     assert_eq!(value["seed"].as_u64().unwrap(), 9);
-    assert_eq!(value["points"].as_array().unwrap().len(), graph.notes.len() * 2);
+    assert_eq!(
+        value["points"].as_array().unwrap().len(),
+        graph.notes.len() * 2
+    );
     assert!(value["millis"].as_u64().is_some());
     assert!(value["tolerance"].as_f64().is_some());
     assert!(value["movement"].as_f64().is_some());
@@ -376,11 +388,7 @@ fn a_layout_request_is_refused_when_its_points_are_not_pairs() {
     {
         use std::io::Write;
         let stdin = child.stdin.as_mut().unwrap();
-        writeln!(
-            stdin,
-            r#"{{"id":1,"cmd":"layout","points":[0.5,0.5,0.5]}}"#
-        )
-        .unwrap();
+        writeln!(stdin, r#"{{"id":1,"cmd":"layout","points":[0.5,0.5,0.5]}}"#).unwrap();
     }
     let output = child.wait_with_output().unwrap();
     let line: Value = serde_json::from_slice(&output.stdout).unwrap();

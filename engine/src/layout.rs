@@ -143,12 +143,12 @@ pub fn layout(graph: &Graph, previous: &[f32], options: LayoutOptions) -> Layout
     // in multiples of it, so one number sets the scale of the picture.
     let spacing = 1.0 / (count as f32).sqrt();
     let tolerance = options.tolerance.max(0.0);
-    let mut points = if previous.len() == count * 2 && previous.iter().all(|value| value.is_finite())
-    {
-        previous.to_vec()
-    } else {
-        seeded_points(count, options.seed, spacing)
-    };
+    let mut points =
+        if previous.len() == count * 2 && previous.iter().all(|value| value.is_finite()) {
+            previous.to_vec()
+        } else {
+            seeded_points(count, options.seed, spacing)
+        };
 
     let cutoff = REPULSION_CELLS * spacing;
     let span = WORLD_MAX - WORLD_MIN;
@@ -226,7 +226,8 @@ pub fn layout(graph: &Graph, previous: &[f32], options: LayoutOptions) -> Layout
                                 distance_squared = 1e-12;
                             }
                             let distance = distance_squared.sqrt();
-                            let force = spacing * spacing / distance.max(spacing * DISTANCE_MIN_CELLS);
+                            let force =
+                                spacing * spacing / distance.max(spacing * DISTANCE_MIN_CELLS);
                             let unit_x = span_x / distance;
                             let unit_y = span_y / distance;
                             displacement[from * 2] -= unit_x * force;
@@ -268,15 +269,15 @@ pub fn layout(graph: &Graph, previous: &[f32], options: LayoutOptions) -> Layout
         // nodes no longer move is a picture that has converged, whatever stress is left in it.
         movement = 0.0;
         for index in 0..count {
-            let force_x =
-                displacement[index * 2] + (0.5 - points[index * 2]) * spacing * GRAVITY;
+            let force_x = displacement[index * 2] + (0.5 - points[index * 2]) * spacing * GRAVITY;
             let force_y =
                 displacement[index * 2 + 1] + (0.5 - points[index * 2 + 1]) * spacing * GRAVITY;
             let magnitude = (force_x * force_x + force_y * force_y).sqrt();
             if magnitude > 0.0 {
                 let step = magnitude.min(temperature);
                 let scale = step / magnitude;
-                points[index * 2] = (points[index * 2] + force_x * scale).clamp(WORLD_MIN, WORLD_MAX);
+                points[index * 2] =
+                    (points[index * 2] + force_x * scale).clamp(WORLD_MIN, WORLD_MAX);
                 points[index * 2 + 1] =
                     (points[index * 2 + 1] + force_y * scale).clamp(WORLD_MIN, WORLD_MAX);
                 if step > movement {
