@@ -670,13 +670,14 @@ fn free_note_path(root: &Path, graph: &Graph, previous_path: &str, name: &str) -
     };
     for attempt in 0..MAX_NAME_ATTEMPTS {
         let candidate = format!("{directory}{}", file_with_number(name, attempt));
-        if candidate == previous_path {
+        if normalize(&candidate) == normalize(previous_path) {
             return Ok(candidate);
         }
+        let normalized_candidate = normalize(&candidate);
         let taken = graph
             .notes
             .iter()
-            .any(|note| note.relative_path == candidate)
+            .any(|note| normalize(&note.relative_path) == normalized_candidate)
             || root.join(&candidate).exists();
         if !taken {
             return Ok(candidate);
@@ -2601,6 +2602,26 @@ mod tests {
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         fs::write(&path, contents).unwrap();
         path
+    }
+
+    #[test]
+    fn free_note_path_skips_case_insensitive_note_name_collisions() {
+        let dir = tempdir().unwrap();
+        let source = "---\ntitle: Kotlin\n---\n\nLenguaje.\n";
+        note(dir.path(), "kotlin.md", source);
+        let graph = Graph::build(
+            vec![Note::parse("kotlin.md".into(), source.into()).unwrap()],
+            Vec::new(),
+        );
+
+        assert_eq!(
+            free_note_path(dir.path(), &graph, "alpine.md", "Kotlin").unwrap(),
+            "Kotlin 1.md"
+        );
+        assert_eq!(
+            free_note_path(dir.path(), &graph, "kotlin.md", "Kotlin").unwrap(),
+            "Kotlin.md"
+        );
     }
 
     #[test]
