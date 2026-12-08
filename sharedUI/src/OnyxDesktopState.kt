@@ -7,10 +7,15 @@ import com.dallay.onyx.engine.Backlink
 import com.dallay.onyx.engine.EdgeDirection
 import com.dallay.onyx.engine.EngineRequestException
 import com.dallay.onyx.engine.EngineTransportException
+import com.dallay.onyx.engine.NoteProperty
+import com.dallay.onyx.engine.NotePropertySave
+import com.dallay.onyx.engine.NotePropertyValue
 import com.dallay.onyx.engine.NoteRef
 import com.dallay.onyx.engine.OnyxClient
 import com.dallay.onyx.engine.ShowResult
+import com.dallay.onyx.engine.editableText
 import com.dallay.onyx.engine.notesInPaneOrder
+import com.dallay.onyx.engine.savedFrom
 import com.dallay.onyx.graphmodel.LocalNoteGraph
 import com.dallay.onyx.graphmodel.localNoteGraph
 import com.dallay.onyx.recents.MAX_RECENT_VAULTS
@@ -33,6 +38,7 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.serialization.json.JsonPrimitive
 import java.io.IOException
 import java.nio.file.Files
 import java.nio.file.InvalidPathException
@@ -208,6 +214,27 @@ class PropertiesRecentVaultsStore(private val file: Path) : RecentVaultsStore {
         Files.write(file, text.toByteArray(Charsets.UTF_8))
     }
 }
+
+/**
+ * The Properties panel's inline editor: the row it belongs to and what is typed in it.
+ *
+ * One open editor covers all three edits the panel makes — changing a value, adding a key and
+ * naming a new one — because they are one interaction with the same two controls. [value] is the row
+ * the draft belongs to, or `null` while the key being written is a new one: a row the note already
+ * has keeps its type, and a new key has none to keep.
+ */
+data class PropertyEditor(
+    /** The key of the row being edited; empty while a new key is still to be named. */
+    val key: String,
+    /** Whether this row is a new key rather than one the note already has. */
+    val adding: Boolean,
+    /** The value the row held when the editor opened, or `null` while adding. */
+    val value: NotePropertyValue?,
+    /** What the value field holds. */
+    val draft: String,
+    /** What the key field holds; only a new row's key can be typed into. */
+    val keyDraft: String = key,
+)
 
 /**
  * Opens the engine session of one vault.
@@ -503,6 +530,30 @@ class OnyxDesktopState(
      */
     private var propertiesExpansion by mutableStateOf<Map<String, Boolean>>(emptyMap())
 
+    /**
+     * The Properties row the inline editor is open on, or `null` when no row is being edited.
+     *
+     * It is one editor for the whole panel: editing a row, adding a key and removing one are the
+     * same interaction with the same two controls, so opening a second one is not a state the panel
+     * can be in.
+     */
+    var propertyEditor by mutableStateOf<PropertyEditor?>(null)
+        private set
+
+    /**
+     * Why the last property edit was refused, already described: the panel's own sentence when it
+     * refused to send the draft, the engine's words when it refused the write.
+     *
+     * It is cleared by opening another editor, by cancelling and by a save that lands, and never by
+     * a refresh: a refusal stays on screen while the user reads it.
+     */
+    var propertyError by mutableStateOf<String?>(null)
+        private set
+
+    /** Whether a property request is running, so the row's controls cannot send it twice. */
+    var propertyBusy by mutableStateOf(false)
+        private set
+
     val isOpen: Boolean get() = openedVault != null
 
     private var client: OnyxClient? = null
@@ -624,6 +675,7 @@ class OnyxDesktopState(
         cancelRename()
         renameNotice = null
         clearEdit()
+        clearPropertyEdit()
         scope.launch {
             try {
                 withContext(Dispatchers.IO) { active?.close() }
@@ -741,6 +793,7 @@ class OnyxDesktopState(
                 error = null
                 notePaneMode = NotePaneMode.Document
                 clearGraph()
+                clearPropertyEdit()
                 closeQuickSwitcher()
                 cancelCreate()
                 cancelRename()
@@ -926,6 +979,8 @@ class OnyxDesktopState(
         if (tabs.none { it.path == open.path }) tabs = tabs + open
         selected = open
         if (!sameNote) {
+            // The editor belongs to the row it was opened on, so another note starts with no editor.
+            clearPropertyEdit()
             note = null
             backlinks = emptyList()
         }
@@ -1072,6 +1127,156 @@ class OnyxDesktopState(
     }
 
     /**
+     * Opens the inline editor on [property]'s row, seeded with the text that reads back as its value.
+     *
+     * A value the panel cannot carry faithfully — a nested mapping, a key with no value, a list of
+     * anything but comma-free text — opens nothing and says so instead. An editor that quietly
+     * turned a list of numbers into a list of strings would be worse than no editor at all.
+     */
+    fun beginPropertyEdit(property: NoteProperty) {
+        val editable = property.value.editableText
+        if (editable == null) {
+            propertyEditor = null
+            propertyError = "This value cannot be edited here without changing what it is."
+            return
+        }
+        propertyError = null
+        propertyBusy = false
+        propertyEditor = PropertyEditor(
+            key = property.key,
+            adding = false,
+            value = property.value,
+            draft = editable,
+        )
+    }
+
+    /** Opens the editor on a new row: an empty key and an empty value, and nothing sent yet. */
+    fun beginPropertyAdd() {
+        if (client == null) return
+        propertyError = null
+        propertyBusy = false
+        propertyEditor = PropertyEditor(key = "", adding = true, value = null, draft = "")
+    }
+
+    /** Replaces the value the open editor holds. */
+    fun updatePropertyDraft(text: String) {
+        val editor = propertyEditor ?: return
+        propertyEditor = editor.copy(draft = text)
+    }
+
+    /** Replaces the key of the row being added; a row the note already has keeps its own name. */
+    fun updatePropertyKeyDraft(text: String) {
+        val editor = propertyEditor ?: return
+        if (!editor.adding) return
+        propertyEditor = editor.copy(keyDraft = text)
+    }
+
+    /** Closes the open editor without sending anything, which is how a cancelled edit is undone. */
+    fun cancelPropertyEdit() {
+        if (propertyEditor == null && propertyError == null) return
+        clearPropertyEdit()
+    }
+
+    /**
+     * Sends the open row with `set-property` and shows the note the engine answers with.
+     *
+     * Two refusals happen here, before any request: a row with no usable key name, and a draft that
+     * does not fit its row's own type — a number row only takes a number, a boolean row `true` or
+     * `false`. Both are the panel's sentences in [propertyError] and nothing is sent. A new key has
+     * no type to keep, so its value is written as text.
+     *
+     * The answer is the file as it now reads, so the row shows what the engine wrote rather than an
+     * optimistic guess, and a refusal leaves every value on screen exactly as it was while the
+     * engine's own message goes in the panel.
+     */
+    fun saveProperty() {
+        val active = client ?: return
+        val editor = propertyEditor ?: return
+        val shown = note ?: return
+        val key = (if (editor.adding) editor.keyDraft else editor.key).trim()
+        if (key.isEmpty()) {
+            propertyError = "A property needs a key."
+            return
+        }
+        val value = if (editor.adding) {
+            JsonPrimitive(editor.draft)
+        } else {
+            when (val saved = editor.value?.savedFrom(editor.draft)) {
+                null -> return
+                is NotePropertySave.Refused -> {
+                    propertyError = saved.message
+                    return
+                }
+                is NotePropertySave.Value -> saved.json
+            }
+        }
+        propertyError = null
+        propertyBusy = true
+        launchProperty(active) { client -> client.setProperty(shown.title, key, value) }
+    }
+
+    /** Removes the row [key] from the shown note with `set-property` and shows what the engine answers. */
+    fun removeProperty(key: String) {
+        val active = client ?: return
+        val shown = note ?: return
+        if (key.isBlank()) {
+            propertyError = "A property needs a key."
+            return
+        }
+        propertyError = null
+        propertyBusy = true
+        launchProperty(active) { client -> client.removeProperty(shown.title, key) }
+    }
+
+    /**
+     * Runs one property request and publishes the note it answers with.
+     *
+     * The pane shows the file the engine just read back, and the listing is re-read when the answer
+     * says the note now has another title or type, because the tree is ordered and labelled by them.
+     */
+    private fun launchProperty(active: OnyxClient, send: suspend (OnyxClient) -> ShowResult) {
+        val mine = begin()
+        scope.launch {
+            try {
+                val saved = withContext(Dispatchers.IO) { send(active) }
+                if (!isCurrent(mine)) return@launch
+                note = saved
+                val listed = notes.firstOrNull { it.path == saved.path }
+                if (listed != null && listed != saved.note) {
+                    notes = notesInPaneOrder(withContext(Dispatchers.IO) { active.list() }.notes)
+                    if (!isCurrent(mine)) return@launch
+                }
+                val fresh = notes.firstOrNull { it.path == saved.path } ?: saved.note
+                selected = fresh
+                refreshTab(saved.path, fresh)
+                propertyEditor = null
+                propertyError = null
+                propertyBusy = false
+                // The graph is the pane's other view of the same note, so its labels follow.
+                if (notePaneMode == NotePaneMode.Graph) loadGraph()
+            } catch (failure: CancellationException) {
+                throw failure
+            } catch (failure: Exception) {
+                if (isCurrent(mine)) {
+                    // The row keeps the value the file holds and the engine's own sentence goes in
+                    // the panel, so a refused edit can never show a value that is not there.
+                    propertyError = describe(failure)
+                    propertyBusy = false
+                }
+            } finally {
+                end(mine)
+            }
+        }
+    }
+
+    /** Drops the inline editor and its message; a save, a cancel or a moved pane reaches here. */
+    private fun clearPropertyEdit() {
+        propertyEditor = null
+        propertyError = null
+        propertyBusy = false
+    }
+
+    /**
      * Moves the active tab [delta] places along [tabs], wrapping at either end.
      *
      * The editor pins the pane to the note it holds, exactly as it does for a click in the list, so
@@ -1102,6 +1307,7 @@ class OnyxDesktopState(
         backlinksError = null
         clearGraph()
         clearEdit()
+        clearPropertyEdit()
     }
 
     /**

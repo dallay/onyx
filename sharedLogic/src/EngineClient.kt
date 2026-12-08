@@ -108,6 +108,58 @@ class OnyxClient(private val transport: EngineTransport) : AutoCloseable {
     }
 
     /**
+     * Sets one frontmatter key of [note] to [value] and returns the note as it now reads.
+     *
+     * The engine edits the block as text over the span of that one entry, so the keys it does not
+     * model, their order, their comments, the line endings and the body survive byte for byte. The
+     * type sent is the type stored: a [JsonPrimitive] string stays a string, a number a number, a
+     * boolean a boolean, and an array a list. A key the note does not have is appended, and a note
+     * with no frontmatter gains a block.
+     *
+     * The answer is the same payload [show] returns, read from the file that was just written, so
+     * the panel shows what landed instead of guessing it.
+     *
+     * @throws EngineRequestException when the key is empty or is `id`, when the value is not a
+     *   string, a number, a boolean or a list of those, or when the block could not carry the edit;
+     *   the file is untouched in every one of those cases.
+     */
+    @Throws(EngineException::class)
+    fun setProperty(note: String, key: String, value: JsonElement): ShowResult =
+        call(
+            "set-property",
+            buildJsonObject {
+                put("note", note)
+                put("key", key)
+                put("value", value)
+            },
+        ) { result ->
+            json.decodeFromJsonElement(ShowResult.serializer(), result)
+        }
+
+    /**
+     * Removes one frontmatter key from [note] and returns the note as it now reads.
+     *
+     * Only that key's entry is removed: every other key, its order and every byte of the body stay
+     * exactly as they were. Removing a key the note does not have changes nothing and is not an
+     * error, and the file is not rewritten.
+     *
+     * @throws EngineRequestException when the key is empty or is `id`, or when the note does not
+     *   exist; the file is untouched in those cases.
+     */
+    @Throws(EngineException::class)
+    fun removeProperty(note: String, key: String): ShowResult =
+        call(
+            "set-property",
+            buildJsonObject {
+                put("note", note)
+                put("key", key)
+                put("remove", true)
+            },
+        ) { result ->
+            json.decodeFromJsonElement(ShowResult.serializer(), result)
+        }
+
+    /**
      * Creates a note with [title], an optional [type], optional [tags] and an optional [body].
      *
      * The engine writes the file through the same path its `new` command uses: named after the

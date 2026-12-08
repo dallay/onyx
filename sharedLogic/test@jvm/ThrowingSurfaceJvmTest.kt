@@ -57,6 +57,8 @@ class ThrowingSurfaceJvmTest {
             "search",
             "show",
             "setBody",
+            "setProperty",
+            "removeProperty",
             "create",
             "rename",
             "delete",

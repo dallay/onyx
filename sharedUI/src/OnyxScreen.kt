@@ -29,6 +29,7 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
@@ -62,7 +63,9 @@ import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.input.key.KeyEvent
 import androidx.compose.ui.input.key.KeyEventType
 import androidx.compose.ui.input.key.key
 import androidx.compose.ui.input.key.onKeyEvent
@@ -86,6 +89,7 @@ import com.dallay.onyx.engine.NoteProperty
 import com.dallay.onyx.engine.NotePropertyValue
 import com.dallay.onyx.engine.NoteRef
 import com.dallay.onyx.engine.ShowResult
+import com.dallay.onyx.engine.editableText
 import kotlinx.coroutines.launch
 
 /** How wide the window must be before it draws the three panes side by side. */
@@ -953,12 +957,10 @@ private fun NoteContent(shown: ShowResult, state: OnyxDesktopState, modifier: Mo
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
         }
-        // Nothing is drawn for a note without frontmatter: an empty Properties box would say only
-        // that the note has no metadata, which the note itself already says.
-        if (shown.properties.isNotEmpty()) {
-            Spacer(Modifier.height(16.dp))
-            PropertiesSection(properties = shown.properties, path = shown.path, state = state)
-        }
+        // The section is drawn even for a note without frontmatter: the way to add the first key
+        // is part of the panel, and a panel that could only show keys would not be one.
+        Spacer(Modifier.height(16.dp))
+        PropertiesSection(properties = shown.properties, path = shown.path, state = state)
         Spacer(Modifier.height(20.dp))
         HorizontalDivider()
         Spacer(Modifier.height(20.dp))
@@ -1010,13 +1012,17 @@ private fun NoteContent(shown: ShowResult, state: OnyxDesktopState, modifier: Mo
 }
 
 /**
- * The note's frontmatter as a collapsible table: one row per key, the key quiet on the left and the
- * value on the right.
+ * The note's frontmatter as a collapsible table of editable rows.
  *
  * The header is the whole control, so a click anywhere on it folds the section away; whether it
  * starts folded is the state's decision (see [PROPERTIES_EXPANDED_MAX_KEYS]) and the user's choice
  * is remembered for the session. The rows keep the order the engine published and are laid out with
  * weights, so a long value wraps inside the pane instead of widening it.
+ *
+ * A row is read until it is edited: the value itself opens the inline editor, and the row's own
+ * menu holds the same Edit and the Remove that a key cannot be edited out of. A value the panel
+ * cannot carry faithfully ([com.dallay.onyx.engine.editableText] answers `null`) is shown without an
+ * editor, and the last row is always the way to add a key the note does not have.
  */
 @Composable
 private fun PropertiesSection(
@@ -1028,6 +1034,7 @@ private fun PropertiesSection(
     val expanded = state.propertiesExpanded(path, properties.size)
     val interaction = remember(path) { MutableInteractionSource() }
     val hovered by interaction.collectIsHoveredAsState()
+    val editor = state.propertyEditor
     Column(Modifier.fillMaxWidth()) {
         Row(
             modifier = Modifier
@@ -1051,15 +1058,42 @@ private fun PropertiesSection(
             Text(text = properties.size.toString(), style = Onyx.type.badge, color = colors.textTertiary)
         }
         if (expanded) {
-            properties.forEach { property -> PropertyRow(property) }
+            properties.forEach { property ->
+                if (editor != null && !editor.adding && editor.key == property.key) {
+                    PropertyEditorRow(editor = editor, state = state)
+                } else {
+                    PropertyRow(property = property, state = state)
+                }
+            }
+            when {
+                editor != null && editor.adding -> PropertyEditorRow(editor = editor, state = state)
+                state.propertyBusy -> Hint("Saving the property…")
+                else -> AddPropertyRow(state)
+            }
+            state.propertyError?.let { message ->
+                Text(
+                    text = message,
+                    modifier = Modifier.padding(horizontal = Onyx.space.xs, vertical = Onyx.space.xs),
+                    style = Onyx.type.caption,
+                    color = colors.dangerText,
+                )
+            }
         }
     }
 }
 
-/** One frontmatter key and its value: the key in secondary text, the value on the right. */
+/**
+ * One frontmatter key and its value: the key in secondary text, the value on the right.
+ *
+ * The value is the control that edits it, and the row's menu carries the same Edit beside the
+ * Remove. Both actions go through the state, so the window cannot write a property the tests do not
+ * cover.
+ */
 @Composable
-private fun PropertyRow(property: NoteProperty) {
+private fun PropertyRow(property: NoteProperty, state: OnyxDesktopState) {
     val colors = Onyx.colors
+    val editable = property.value.editableText
+    var menuOpen by remember(property.key) { mutableStateOf(false) }
     Row(
         modifier = Modifier.fillMaxWidth().padding(vertical = Onyx.space.xs, horizontal = Onyx.space.xs),
         verticalAlignment = Alignment.Top,
@@ -1071,10 +1105,196 @@ private fun PropertyRow(property: NoteProperty) {
             style = Onyx.type.caption,
             color = colors.textSecondary,
         )
-        Box(Modifier.weight(1f - PROPERTY_KEY_WEIGHT)) {
-            PropertyValueView(property.value)
+        Box(
+            modifier = Modifier
+                .weight(1f - PROPERTY_KEY_WEIGHT)
+                .then(
+                    if (editable == null) {
+                        Modifier
+                    } else {
+                        Modifier
+                            .clip(RoundedCornerShape(Onyx.radius.chip))
+                            .clickable(role = Role.Button) { state.beginPropertyEdit(property) }
+                            .semantics { contentDescription = "Edit ${property.key}" }
+                    },
+                ),
+        ) {
+            Column {
+                PropertyValueView(property.value)
+                if (editable == null) {
+                    Text(
+                        text = "Not editable here",
+                        style = Onyx.type.badge,
+                        color = colors.textTertiary,
+                    )
+                }
+            }
+        }
+        Box {
+            OnyxGlyphButton(
+                description = "Actions for ${property.key}",
+                onClick = { menuOpen = true },
+                size = 18.dp,
+            ) { color -> MoreGlyph(size = 12.dp, color = color) }
+            DropdownMenu(expanded = menuOpen, onDismissRequest = { menuOpen = false }) {
+                DropdownMenuItem(
+                    text = { Text("Edit…") },
+                    onClick = {
+                        menuOpen = false
+                        state.beginPropertyEdit(property)
+                    },
+                    enabled = editable != null && !state.propertyBusy,
+                )
+                DropdownMenuItem(
+                    text = { Text("Remove") },
+                    onClick = {
+                        menuOpen = false
+                        state.removeProperty(property.key)
+                    },
+                    enabled = !state.propertyBusy,
+                )
+            }
         }
     }
+}
+
+/** The way to add a key the note does not have: one row that opens the editor on an empty one. */
+@Composable
+private fun AddPropertyRow(state: OnyxDesktopState) {
+    val colors = Onyx.colors
+    TextButton(
+        onClick = state::beginPropertyAdd,
+        enabled = !state.propertyBusy,
+    ) {
+        Text(text = "+ Add property", style = Onyx.type.caption, color = colors.textSecondary)
+    }
+}
+
+/**
+ * The Properties panel's inline editor: the key it belongs to, a field for the value, and Save and
+ * Cancel.
+ *
+ * The text is the only thing this holds. What a draft becomes, which refusals happen before a
+ * request and what the panel shows afterwards are all [OnyxDesktopState.saveProperty]'s, so the two
+ * ways to finish an edit — the buttons and the keyboard — cannot disagree. Enter saves and Escape
+ * cancels.
+ */
+@Composable
+private fun PropertyEditorRow(editor: PropertyEditor, state: OnyxDesktopState) {
+    val colors = Onyx.colors
+    val valueFocus = remember(editor.key, editor.adding) { FocusRequester() }
+    val keyFocus = remember(editor.key, editor.adding) { FocusRequester() }
+    LaunchedEffect(editor.key, editor.adding) {
+        if (editor.adding) keyFocus.requestFocus() else valueFocus.requestFocus()
+    }
+
+    fun handleKey(event: KeyEvent): Boolean {
+        if (event.type != KeyEventType.KeyDown) return false
+        return when (event.key) {
+            Key.Enter, Key.NumPadEnter -> {
+                state.saveProperty()
+                true
+            }
+
+            Key.Escape -> {
+                state.cancelPropertyEdit()
+                true
+            }
+
+            else -> false
+        }
+    }
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .onPreviewKeyEvent(::handleKey)
+            .padding(vertical = Onyx.space.xs, horizontal = Onyx.space.xs),
+        verticalArrangement = Arrangement.spacedBy(Onyx.space.sm),
+    ) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(Onyx.space.md),
+        ) {
+            if (editor.adding) {
+                PropertyField(
+                    value = editor.keyDraft,
+                    onValueChange = state::updatePropertyKeyDraft,
+                    hint = "Key",
+                    modifier = Modifier.weight(PROPERTY_KEY_WEIGHT).focusRequester(keyFocus),
+                )
+            } else {
+                Text(
+                    text = editor.key,
+                    modifier = Modifier.weight(PROPERTY_KEY_WEIGHT),
+                    style = Onyx.type.caption,
+                    color = colors.textSecondary,
+                )
+            }
+            PropertyField(
+                value = editor.draft,
+                onValueChange = state::updatePropertyDraft,
+                hint = if (editor.value is NotePropertyValue.Items) "Items, separated by commas" else "Value",
+                modifier = Modifier
+                    .weight(1f - PROPERTY_KEY_WEIGHT)
+                    .then(if (editor.adding) Modifier else Modifier.focusRequester(valueFocus)),
+            )
+        }
+        Row(horizontalArrangement = Arrangement.spacedBy(Onyx.space.sm)) {
+            OnyxPrimaryButton(
+                label = if (state.propertyBusy) "Saving…" else "Save",
+                onClick = state::saveProperty,
+                enabled = !state.propertyBusy,
+            )
+            OnyxSecondaryButton(
+                label = "Cancel",
+                onClick = state::cancelPropertyEdit,
+                enabled = !state.propertyBusy,
+            )
+        }
+    }
+}
+
+/**
+ * A one-line field of the Properties editor, as compact as the row it sits in.
+ *
+ * Material's outlined field reserves the height of a form; a table cell is not a form, so this is
+ * the bare text field with the panel's own hairline around it and the hint drawn where a value would
+ * be. [hint] is also the field's accessible name.
+ */
+@Composable
+private fun PropertyField(
+    value: String,
+    onValueChange: (String) -> Unit,
+    hint: String,
+    modifier: Modifier = Modifier,
+) {
+    val colors = Onyx.colors
+    val shape = RoundedCornerShape(Onyx.radius.chip)
+    BasicTextField(
+        value = value,
+        onValueChange = onValueChange,
+        modifier = modifier
+            .border(1.dp, colors.borderStrong, shape)
+            .clip(shape)
+            .padding(horizontal = Onyx.space.sm, vertical = Onyx.space.xs)
+            .semantics { contentDescription = hint },
+        textStyle = MaterialTheme.typography.bodyMedium.copy(color = colors.textPrimary),
+        cursorBrush = SolidColor(colors.accent),
+        singleLine = true,
+        decorationBox = { inner ->
+            Box {
+                if (value.isEmpty()) {
+                    Text(
+                        text = hint,
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = colors.textTertiary,
+                    )
+                }
+                inner()
+            }
+        },
+    )
 }
 
 /**

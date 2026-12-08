@@ -1,10 +1,12 @@
 package com.dallay.onyx.engine
 
+import kotlinx.serialization.ExperimentalSerializationApi
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.JsonUnquotedLiteral
 import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.doubleOrNull
 
@@ -88,11 +90,104 @@ sealed interface NotePropertyValue {
 }
 
 /**
+ * The text an inline editor starts from for this value, or `null` when the panel must not offer an
+ * editor at all.
+ *
+ * A value is editable only when the draft can be read back as **the same value**: a string as
+ * itself, a number as the literal YAML wrote (so `7` never comes back `7.0`), a boolean as `true`
+ * or `false`, and a list of plain, comma-free text as its items separated by `, `.
+ *
+ * Everything else is refused rather than flattened: a nested mapping has no one line that reads
+ * back as itself, a key with no value has no type to keep, and a list holding a number, a nested
+ * value, a comma or surrounding spaces would come back as different items — or as strings where it
+ * held numbers. The panel then shows the value and offers no editor, which is the honest answer.
+ */
+val NotePropertyValue.editableText: String?
+    get() = when (this) {
+        is NotePropertyValue.Text -> text
+        is NotePropertyValue.Number -> literal
+        is NotePropertyValue.Bool -> value.toString()
+        is NotePropertyValue.Items -> items.carriedAsText()?.joinToString(separator = ", ") { it }
+        is NotePropertyValue.Fields -> null
+        NotePropertyValue.Empty -> null
+    }
+
+/**
+ * What a draft becomes when it is saved: the JSON value the engine is asked to write, or the reason
+ * this row cannot hold the draft at all.
+ *
+ * The row's own type decides, never the shape of the text: a text row keeps text even when the
+ * draft looks like a number, and a number row refuses a draft that is not one. That is what makes
+ * "a number stays a number" a rule instead of a hope.
+ */
+sealed interface NotePropertySave {
+    /** The value to send: a string, a number, a boolean, or a list of strings. */
+    data class Value(val json: JsonElement) : NotePropertySave
+
+    /** Why this draft cannot become this row's own type, as the sentence the panel shows. */
+    data class Refused(val message: String) : NotePropertySave
+}
+
+/** The value [draft] becomes for this row, or the sentence saying why it cannot. */
+@OptIn(ExperimentalSerializationApi::class)
+fun NotePropertyValue.savedFrom(draft: String): NotePropertySave = when (this) {
+    is NotePropertyValue.Text -> NotePropertySave.Value(JsonPrimitive(draft))
+
+    is NotePropertyValue.Number -> {
+        val literal = draft.trim()
+        if (JSON_NUMBER.matches(literal)) {
+            // Written as the literal that was typed: turning it into a Double would rewrite `7` as
+            // `7.0` in the note.
+            NotePropertySave.Value(JsonUnquotedLiteral(literal))
+        } else {
+            NotePropertySave.Refused(NUMBER_MESSAGE)
+        }
+    }
+
+    is NotePropertyValue.Bool -> when (draft.trim().lowercase()) {
+        "true" -> NotePropertySave.Value(JsonPrimitive(true))
+        "false" -> NotePropertySave.Value(JsonPrimitive(false))
+        else -> NotePropertySave.Refused(BOOLEAN_MESSAGE)
+    }
+
+    is NotePropertyValue.Items -> if (items.carriedAsText() == null) {
+        NotePropertySave.Refused(LIST_MESSAGE)
+    } else {
+        // Items are separated by commas and trimmed; a blank one is nothing the user meant to keep.
+        val items = draft.split(',')
+            .map { it.trim() }
+            .filter { it.isNotEmpty() }
+            .map { JsonPrimitive(it) }
+        NotePropertySave.Value(JsonArray(items))
+    }
+
+    is NotePropertyValue.Fields -> NotePropertySave.Refused("A nested mapping cannot be edited here")
+
+    NotePropertyValue.Empty -> NotePropertySave.Refused("A key with no value cannot be edited here")
+}
+
+/** The items of a list as text, or `null` when a comma-separated line could not read back as them. */
+private fun List<NotePropertyValue>.carriedAsText(): List<String>? {
+    val texts = map { item -> (item as? NotePropertyValue.Text)?.text ?: return null }
+    val faithful = texts.all { text ->
+        text.isNotEmpty() && text == text.trim() && !text.contains(',')
+    }
+    return texts.takeIf { faithful }
+}
+
+/** The JSON spelling of a number: what the engine turns into a YAML number, exactly as typed. */
+private val JSON_NUMBER = Regex("-?(0|[1-9][0-9]*)(\\.[0-9]+)?([eE][+-]?[0-9]+)?")
+
+private const val NUMBER_MESSAGE = "A number property needs a number, like 7 or 1.5"
+private const val BOOLEAN_MESSAGE = "A boolean property needs true or false"
+private const val LIST_MESSAGE = "This list cannot be edited without changing what it holds"
+
+/**
  * The rows of a note's Properties panel, in the order the engine published them.
  *
  * The engine sorts the block by key, and [JsonObject] keeps the order it was read in, so the panel
  * draws the same table for the same file. A note without frontmatter publishes `{}`, which is an
- * empty list here — the panel then draws nothing at all.
+ * empty list here — the panel then draws nothing but the way to add a key.
  */
 fun JsonObject.asNoteProperties(): List<NoteProperty> =
     entries.map { (key, element) -> NoteProperty(key, element.asNotePropertyValue()) }

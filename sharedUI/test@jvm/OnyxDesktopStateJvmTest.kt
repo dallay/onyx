@@ -4,8 +4,9 @@ import com.dallay.onyx.engine.Backlink
 import com.dallay.onyx.engine.EngineException
 import com.dallay.onyx.engine.EngineTransport
 import com.dallay.onyx.engine.EngineTransportException
-import com.dallay.onyx.engine.NoteRef
+import com.dallay.onyx.engine.NoteProperty
 import com.dallay.onyx.engine.NotePropertyValue
+import com.dallay.onyx.engine.NoteRef
 import com.dallay.onyx.engine.OnyxClient
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -16,6 +17,7 @@ import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.add
 import kotlinx.serialization.json.addJsonObject
+import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
@@ -1121,6 +1123,201 @@ class OnyxDesktopStateJvmTest {
     }
 
     @Test
+    fun `editing a property shows the value the engine answered`() {
+        val transport = propertiesTransport()
+        val state = state(transport, newVaultDir())
+        openAlpine(state)
+
+        state.beginPropertyEdit(propertyRow(state, "status"))
+        assertEquals("active", state.propertyEditor?.draft)
+        state.updatePropertyDraft("done")
+        transport.results["set-property"] = shownPayload(
+            source = FRONTMATTER + "\nBody text.\n",
+            frontmatter = buildJsonObject {
+                put("id", "alpine")
+                put("status", "done")
+                put("title", "Alpine")
+            },
+        )
+
+        state.saveProperty()
+        awaitIdle(state)
+
+        // The row shows what the engine wrote, not what was typed.
+        assertEquals(NotePropertyValue.Text("done"), propertyRow(state, "status").value)
+        assertNull(state.propertyEditor)
+        assertNull(state.propertyError)
+        val sent = lastPropertyRequest(transport)
+        assertEquals("status", sent.getValue("key").jsonPrimitive.content)
+        assertEquals("done", sent.getValue("value").jsonPrimitive.content)
+        assertFalse(sent.containsKey("remove"))
+    }
+
+    @Test
+    fun `a refused property edit keeps the old value and shows the engine message`() {
+        val transport = propertiesTransport()
+        val state = state(transport, newVaultDir())
+        openAlpine(state)
+        state.beginPropertyEdit(propertyRow(state, "id"))
+        state.updatePropertyDraft("otra")
+        transport.rejected["set-property"] =
+            "The id of a note cannot be changed from its properties: its vault refers to the note by it"
+
+        state.saveProperty()
+        awaitIdle(state)
+
+        // The panel does not lie: the value on screen is still the one in the file.
+        assertEquals(NotePropertyValue.Text("alpine"), propertyRow(state, "id").value)
+        assertEquals(
+            "The engine rejected set-property: The id of a note cannot be changed from its properties: " +
+                "its vault refers to the note by it",
+            state.propertyError,
+        )
+        // The draft stays in the field so the edit is not retyped.
+        assertNotNull(state.propertyEditor)
+        assertEquals("otra", state.propertyEditor?.draft)
+    }
+
+    @Test
+    fun `a cancelled property edit sends nothing`() {
+        val transport = propertiesTransport()
+        val state = state(transport, newVaultDir())
+        openAlpine(state)
+
+        state.beginPropertyEdit(propertyRow(state, "status"))
+        state.updatePropertyDraft("done")
+        state.cancelPropertyEdit()
+        awaitIdle(state)
+
+        assertNull(state.propertyEditor)
+        assertNull(state.propertyError)
+        assertTrue("set-property" !in transport.commands, "a cancel must not reach the engine")
+        assertEquals(NotePropertyValue.Text("active"), propertyRow(state, "status").value)
+    }
+
+    @Test
+    fun `removing a property sends the remove flag and drops the row`() {
+        val transport = propertiesTransport()
+        val state = state(transport, newVaultDir())
+        openAlpine(state)
+        transport.results["set-property"] = shownPayload(
+            source = FRONTMATTER + "\nBody text.\n",
+            frontmatter = buildJsonObject {
+                put("id", "alpine")
+                put("title", "Alpine")
+            },
+        )
+
+        state.removeProperty("status")
+        awaitIdle(state)
+
+        assertTrue(state.note?.properties.orEmpty().none { it.key == "status" })
+        val sent = lastPropertyRequest(transport)
+        assertEquals("status", sent.getValue("key").jsonPrimitive.content)
+        assertEquals(true, sent.getValue("remove").jsonPrimitive.booleanOrNull)
+        assertFalse(sent.containsKey("value"))
+    }
+
+    @Test
+    fun `adding a property needs a key name before anything is sent`() {
+        val transport = propertiesTransport()
+        val state = state(transport, newVaultDir())
+        openAlpine(state)
+
+        state.beginPropertyAdd()
+        state.updatePropertyKeyDraft("   ")
+        state.updatePropertyDraft("Alguien")
+        state.saveProperty()
+        awaitIdle(state)
+
+        assertEquals("A property needs a key.", state.propertyError)
+        assertTrue("set-property" !in transport.commands, "a blank key must not reach the engine")
+    }
+
+    @Test
+    fun `adding a property sends its key and its value`() {
+        val transport = propertiesTransport()
+        val state = state(transport, newVaultDir())
+        openAlpine(state)
+        transport.results["set-property"] = shownPayload(
+            source = FRONTMATTER + "\nBody text.\n",
+            frontmatter = buildJsonObject {
+                put("author", "Alguien")
+                put("id", "alpine")
+                put("title", "Alpine")
+            },
+        )
+
+        state.beginPropertyAdd()
+        state.updatePropertyKeyDraft(" author ")
+        state.updatePropertyDraft("Alguien")
+        state.saveProperty()
+        awaitIdle(state)
+
+        assertNull(state.propertyEditor)
+        assertEquals(NotePropertyValue.Text("Alguien"), propertyRow(state, "author").value)
+        val sent = lastPropertyRequest(transport)
+        assertEquals("author", sent.getValue("key").jsonPrimitive.content)
+        assertEquals("Alguien", sent.getValue("value").jsonPrimitive.content)
+        assertTrue(sent.getValue("value").jsonPrimitive.isString, "a new property is written as text")
+    }
+
+    @Test
+    fun `a number property is saved as a number`() {
+        val transport = propertiesTransport()
+        val state = state(transport, newVaultDir())
+        openAlpine(state)
+
+        state.beginPropertyEdit(propertyRow(state, "weight"))
+        assertEquals("7", state.propertyEditor?.draft)
+        state.updatePropertyDraft("8")
+        transport.results["set-property"] = shownPayload(
+            source = FRONTMATTER + "\nBody text.\n",
+            frontmatter = buildJsonObject {
+                put("id", "alpine")
+                put("weight", 8)
+            },
+        )
+        state.saveProperty()
+        awaitIdle(state)
+
+        val sent = lastPropertyRequest(transport)
+        val value = sent.getValue("value").jsonPrimitive
+        assertEquals("8", value.content)
+        assertFalse(value.isString, "a number stays a number: $sent")
+        assertEquals(NotePropertyValue.Number("8"), propertyRow(state, "weight").value)
+    }
+
+    @Test
+    fun `a value the panel cannot carry faithfully offers no editor`() {
+        val transport = propertiesTransport()
+        val state = state(transport, newVaultDir())
+        openAlpine(state)
+
+        state.beginPropertyEdit(propertyRow(state, "meta"))
+
+        assertNull(state.propertyEditor, "a nested mapping must not open an editor")
+        assertNotNull(state.propertyError)
+        assertTrue("set-property" !in transport.commands)
+    }
+
+    @Test
+    fun `a draft that does not fit its row is refused before any request`() {
+        val transport = propertiesTransport()
+        val state = state(transport, newVaultDir())
+        openAlpine(state)
+
+        state.beginPropertyEdit(propertyRow(state, "weight"))
+        state.updatePropertyDraft("seven")
+        state.saveProperty()
+        awaitIdle(state)
+
+        assertEquals("A number property needs a number, like 7 or 1.5", state.propertyError)
+        assertTrue("set-property" !in transport.commands)
+        assertEquals(NotePropertyValue.Number("7"), propertyRow(state, "weight").value)
+    }
+
+    @Test
     fun `saving a note leaves its tab active and in step with the pane`() {
         val transport = editingTransport()
         transport.results["set-body"] = shownPayload(source = FRONTMATTER + "\nSaved body.\n")
@@ -1770,6 +1967,35 @@ class OnyxDesktopStateJvmTest {
             ),
         )
     }
+
+    private fun propertiesTransport(): ScriptedTransport = ScriptedTransport().also { transport ->
+        transport.results["list"] = notesPayload(ALPINE)
+        transport.results["show"] = shownPayload(
+            source = FRONTMATTER + "\nBody text.\n",
+            frontmatter = buildJsonObject {
+                put("id", "alpine")
+                put("meta", buildJsonObject { put("region", "eu") })
+                put("status", "active")
+                put("title", "Alpine")
+                put("weight", 7)
+            },
+        )
+        transport.results["backlinks"] = backlinksPayload()
+    }
+
+    private fun openAlpine(state: OnyxDesktopState) {
+        state.openVault()
+        awaitIdle(state)
+        state.select(ALPINE)
+        awaitIdle(state)
+    }
+
+    private fun propertyRow(state: OnyxDesktopState, key: String): NoteProperty =
+        state.note?.properties?.firstOrNull { it.key == key }
+            ?: fail("the note has no $key property: ${state.note?.properties}")
+
+    private fun lastPropertyRequest(transport: ScriptedTransport): JsonObject =
+        transport.sent.last { it.getValue("cmd").jsonPrimitive.content == "set-property" }
 
     private fun editingTransport(): ScriptedTransport = ScriptedTransport().also { transport ->
         transport.results["list"] = notesPayload(ALPINE, BOREAL)

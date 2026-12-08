@@ -1139,6 +1139,188 @@ pub fn set_body(note_path: &Path, body: &str) -> Result<()> {
     write_atomically(note_path, &rewritten)
 }
 
+/// Set, or remove, one frontmatter key of an existing note, preserving every other byte of the
+/// file.
+///
+/// A rewrite that changes nothing is not written at all, so removing a key the note does not have
+/// leaves the file — its modification time included — exactly as it was.
+pub fn set_property(note_path: &Path, key: &str, value: Option<&Value>) -> Result<()> {
+    let original = fs::read_to_string(note_path)?;
+    let rewritten = set_property_source(&original, key, value)?;
+    if rewritten == original {
+        return Ok(());
+    }
+    write_atomically(note_path, &rewritten)
+}
+
+/// [original] with the frontmatter key [key] set to [value], or removed when [value] is `None`.
+///
+/// The block is edited as text over the span of that one entry, never rebuilt from the model: the
+/// keys the engine does not model keep their order, their comments and their spelling, the line
+/// ending the file was written with stays, and the body follows untouched. A key that is not there
+/// is appended to the block, and a note with no block gains the smallest one that can hold it; a
+/// removal takes the entry and nothing else, so the blank lines around it stay where they were.
+///
+/// The rewrite is verified before it is returned: the block must read back holding [key] as
+/// [value]. A block that could not carry it — a flow mapping with no entry line, say — is refused
+/// with an error instead of producing a note the engine can no longer read.
+pub fn set_property_source(original: &str, key: &str, value: Option<&Value>) -> Result<String> {
+    let key = property_key(key)?;
+    let entry = value.map(|value| yaml_entry(&key, value)).transpose()?;
+    let rewritten = match split_frontmatter(original)? {
+        Some(split) => {
+            let block = &original[split.yaml.0..split.yaml.1];
+            let line_ending = if block.contains("\r\n") { "\r\n" } else { "\n" };
+            let edited = match &entry {
+                Some(entry) => {
+                    set_block_entry(block, &key, &entry.replace('\n', line_ending), line_ending)
+                }
+                None => remove_block_entry(block, &key),
+            };
+            let mut whole = String::with_capacity(original.len() + edited.len());
+            whole.push_str(&original[..split.yaml.0]);
+            whole.push_str(&edited);
+            whole.push_str(&original[split.yaml.1..]);
+            whole
+        }
+        None => match &entry {
+            Some(entry) => {
+                let line_ending = if original.contains("\r\n") {
+                    "\r\n"
+                } else {
+                    "\n"
+                };
+                let entry = entry.replace('\n', line_ending);
+                // A byte-order mark belongs at the very start of the file, so the new block is
+                // written after it rather than in front of it.
+                let (bom, text) = match original.strip_prefix('\u{feff}') {
+                    Some(text) => ("\u{feff}", text),
+                    None => ("", original),
+                };
+                format!(
+                    "{bom}---{line_ending}{entry}{line_ending}---{line_ending}{line_ending}{text}"
+                )
+            }
+            // Nothing to take out of a block the note never had.
+            None => original.to_owned(),
+        },
+    };
+    ensure_property_landed(&rewritten, &key, value)?;
+    Ok(rewritten)
+}
+
+/// Refuse [source] unless its frontmatter block reads back holding [key] as [value], or holding no
+/// such key at all when [value] is `None`.
+///
+/// This is the guard that lets the edit be a text edit: whatever the block does with the text that
+/// was written — a duplicate key, a flow mapping that swallowed it, a value quoted into something
+/// else — is caught here, before the file is touched.
+fn ensure_property_landed(source: &str, key: &str, value: Option<&Value>) -> Result<()> {
+    let landed = match split_frontmatter(source)? {
+        Some(split) => {
+            let yaml = source[split.yaml.0..split.yaml.1].replace("\r\n", "\n");
+            serde_saphyr::from_str::<Option<BTreeMap<String, Value>>>(&yaml).map_err(|error| {
+                format!("A property cannot be written here: this note's frontmatter block cannot carry {key:?}: {error}")
+            })?
+            .unwrap_or_default()
+        }
+        None => BTreeMap::new(),
+    };
+    let landed = match (landed.get(key), value) {
+        (None, None) => true,
+        (Some(found), Some(wanted)) => found == wanted,
+        _ => false,
+    };
+    if !landed {
+        return Err(format!(
+            "A property cannot be written here: this note's frontmatter block cannot carry {key:?} unchanged"
+        )
+        .into());
+    }
+    Ok(())
+}
+
+/// The key a `set-property` request names, refused when the block could not carry it.
+///
+/// A key is trimmed first. It is refused when it is empty, because there is no key to write; when
+/// it holds a double quote, a backslash or a control character, because the entry would have to be
+/// written with escapes the engine could never find again and the next edit would append a second
+/// key; and when it is `id`, because the identity a vault refers to a note by is not a property of
+/// it.
+fn property_key(key: &str) -> Result<String> {
+    let key = key.trim();
+    if key.is_empty() {
+        return Err("A property needs a key".into());
+    }
+    if key.chars().any(char::is_control) || key.contains(['"', '\\']) {
+        return Err(format!(
+            "A property key cannot hold a quote, a backslash or a control character: {key:?}"
+        )
+        .into());
+    }
+    if key == "id" {
+        return Err(
+            "The id of a note cannot be changed from its properties: its vault refers to the note by it"
+                .into(),
+        );
+    }
+    Ok(key.to_owned())
+}
+
+/// The YAML text of one frontmatter entry, [key] and [value], without its final line ending.
+///
+/// Serialized by the same library the engine reads YAML with, so a value that would otherwise be
+/// read back as something else — a number, a boolean, a null, a YAML 1.1 date — is written quoted.
+/// That is the whole rule for what a value becomes: the JSON type the request sent is the YAML type
+/// the file holds, and nothing is guessed from what the text looks like.
+fn yaml_entry(key: &str, value: &Value) -> Result<String> {
+    if !is_property_value(value) {
+        return Err(format!(
+            "A property value must be a string, a number, a boolean or a list of those: {value:?} is none of them"
+        )
+        .into());
+    }
+    let mut entry = BTreeMap::new();
+    entry.insert(key, PropertyEntry(value));
+    let yaml = serde_saphyr::to_string(&entry)?;
+    Ok(yaml.trim_end_matches('\n').to_owned())
+}
+
+/// Whether [value] is a value a frontmatter property can hold: a scalar, or a list of them.
+fn is_property_value(value: &Value) -> bool {
+    match value {
+        Value::Array(items) => items.iter().all(is_property_scalar),
+        scalar => is_property_scalar(scalar),
+    }
+}
+
+/// Whether [value] is one of the scalars a frontmatter property may hold.
+fn is_property_scalar(value: &Value) -> bool {
+    matches!(value, Value::String(_) | Value::Number(_) | Value::Bool(_))
+}
+
+/// One property value as YAML writes it: a scalar as itself, a list in flow style.
+///
+/// A list is written on one line — `[a, b]` — so an entry stays a span of consecutive lines the
+/// next edit can find again without guessing where it ended. The library decides which items need
+/// quoting: a comma, a bracket or a leading indicator would break the flow sequence.
+struct PropertyEntry<'a>(&'a Value);
+
+impl Serialize for PropertyEntry<'_> {
+    fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        match self.0 {
+            Value::Array(items) => {
+                let items = items.iter().map(PropertyEntry).collect::<Vec<_>>();
+                serde_saphyr::FlowSeq(items).serialize(serializer)
+            }
+            scalar => scalar.serialize(serializer),
+        }
+    }
+}
+
 /// Replace the `title` of an existing note, preserving every other byte of the file.
 pub fn set_title(note_path: &Path, title: &str) -> Result<()> {
     let original = fs::read_to_string(note_path)?;
@@ -1194,13 +1376,7 @@ fn retitle(source: &str, title: &str) -> Result<Option<String>> {
 
 /// Whether a frontmatter block carries a top-level `title` key.
 fn block_has_title(block: &str) -> bool {
-    block.split_inclusive('\n').any(|line| {
-        let text = line.trim_end_matches(['\r', '\n']);
-        !text.is_empty()
-            && !text.starts_with(' ')
-            && !text.starts_with('\t')
-            && is_title_key(text)
-    })
+    entry_span(block, "title").is_some()
 }
 
 /// The `title: ...` entry for [title], as YAML writes it, without its final line ending.
@@ -1217,45 +1393,45 @@ fn yaml_title(title: &str) -> Result<String> {
 
 /// [block] with its top-level `title` entry replaced by [entry], or [entry] appended when it has
 /// none, keeping every other line exactly as it was.
-///
-/// A top-level entry starts at a line with no indentation and runs until the next such line, so a
-/// block scalar or a list under any other key belongs to that key and is never cut in half.
 fn replace_title_entry(block: &str, entry: &str, line_ending: &str) -> String {
-    let mut offset = 0;
-    let mut start = None;
-    let mut end = None;
-    // The first blank line after the entry begins, so the blank lines before the next key stay.
-    let mut trailing_blank = None;
-    for line in block.split_inclusive('\n') {
-        let text = line.trim_end_matches(['\r', '\n']);
-        let blank = text.trim().is_empty();
-        let top_level = !blank && !text.starts_with(' ') && !text.starts_with('\t');
-        if start.is_some() {
-            if blank {
-                trailing_blank.get_or_insert(offset);
-            } else if top_level {
-                end = Some(trailing_blank.unwrap_or(offset));
-                break;
-            } else {
-                // An indented line is the value of the entry being replaced, however many lines.
-                trailing_blank = None;
-            }
-        } else if top_level && is_title_key(text) {
-            start = Some(offset);
-        }
-        offset += line.len();
-    }
-    let end = end.or_else(|| start.map(|_| trailing_blank.unwrap_or(block.len())));
-    match (start, end) {
-        (Some(start), Some(end)) => {
+    replace_entry(block, entry_span(block, "title"), entry, line_ending)
+}
+
+/// [block] with its top-level entry for [key] replaced by [entry], or [entry] appended when the
+/// block has none, keeping every other line exactly as it was.
+fn set_block_entry(block: &str, key: &str, entry: &str, line_ending: &str) -> String {
+    replace_entry(block, entry_span(block, key), entry, line_ending)
+}
+
+/// [block] without its top-level entry for [key], and without nothing else.
+fn remove_block_entry(block: &str, key: &str) -> String {
+    let Some(span) = entry_span(block, key) else {
+        return block.to_owned();
+    };
+    let mut removed = String::with_capacity(block.len());
+    removed.push_str(&block[..span.start]);
+    removed.push_str(&block[span.end..]);
+    removed
+}
+
+/// [block] with the entry at [span] replaced by [entry], or [entry] appended at the end when there
+/// is no such entry.
+fn replace_entry(
+    block: &str,
+    span: Option<Range<usize>>,
+    entry: &str,
+    line_ending: &str,
+) -> String {
+    match span {
+        Some(span) => {
             let mut replaced = String::with_capacity(block.len() + entry.len());
-            replaced.push_str(&block[..start]);
+            replaced.push_str(&block[..span.start]);
             replaced.push_str(entry);
             replaced.push_str(line_ending);
-            replaced.push_str(&block[end..]);
+            replaced.push_str(&block[span.end..]);
             replaced
         }
-        _ => {
+        None => {
             let mut appended = String::with_capacity(block.len() + entry.len() + line_ending.len());
             appended.push_str(block);
             appended.push_str(entry);
@@ -1265,12 +1441,92 @@ fn replace_title_entry(block: &str, entry: &str, line_ending: &str) -> String {
     }
 }
 
-/// Whether [line] is the top-level `title` key of a block, quoted or not.
-fn is_title_key(line: &str) -> bool {
-    let Some((key, _)) = line.split_once(':') else {
-        return false;
-    };
-    matches!(key.trim(), "title" | "'title'" | "\"title\"")
+/// The byte span of the top-level frontmatter entry named [key] in [block], or `None` when the
+/// block has no such entry.
+///
+/// An entry starts at a line with no indentation whose key is [key], quoted or not, and runs until
+/// the next top-level key, keeping the blank lines that follow it. An indented line, and a block
+/// sequence item at column zero, belong to the entry above them, so a block scalar or a list under
+/// any key is never cut in half.
+fn entry_span(block: &str, key: &str) -> Option<Range<usize>> {
+    let mut offset = 0;
+    let mut start = None;
+    let mut end = None;
+    // The first blank line after the entry begins, so the blank lines before the next key stay.
+    let mut trailing_blank = None;
+    for line in block.split_inclusive('\n') {
+        let text = line.trim_end_matches(['\r', '\n']);
+        let blank = text.trim().is_empty();
+        let nested = text.starts_with(' ') || text.starts_with('\t') || is_sequence_item(text);
+        let top_level = !blank && !nested;
+        if start.is_some() {
+            if blank {
+                trailing_blank.get_or_insert(offset);
+            } else if top_level {
+                end = Some(trailing_blank.unwrap_or(offset));
+                break;
+            } else {
+                // A nested line is the value of the entry being replaced, however many lines.
+                trailing_blank = None;
+            }
+        } else if top_level && entry_key(text) == Some(key) {
+            start = Some(offset);
+        }
+        offset += line.len();
+    }
+    let end = end.or_else(|| start.map(|_| trailing_blank.unwrap_or(block.len())))?;
+    Some(start?..end)
+}
+
+/// Whether [line] is a block sequence item: `- value`, or a lone `-`.
+fn is_sequence_item(line: &str) -> bool {
+    line == "-" || line.starts_with("- ") || line.starts_with("-\t")
+}
+
+/// The key [line] names as a top-level frontmatter entry, unquoted, or `None` when it names none.
+///
+/// A quoted key ends at its own closing quote, so a key that holds a colon — the one kind that is
+/// always written quoted — is still found the next time it is edited.
+fn entry_key(line: &str) -> Option<&str> {
+    if let Some(after) = line.strip_prefix('"') {
+        let mut escaped = false;
+        for (index, character) in after.char_indices() {
+            if escaped {
+                escaped = false;
+                continue;
+            }
+            match character {
+                '\\' => escaped = true,
+                '"' => return quoted_key_end(&after[..index], &after[index + 1..]),
+                _ => {}
+            }
+        }
+        return None;
+    }
+    if let Some(after) = line.strip_prefix('\'') {
+        // A single-quoted key carries its own quote by doubling it.
+        let mut index = 0;
+        while index < after.len() {
+            if after.as_bytes()[index] == b'\'' {
+                if after.as_bytes().get(index + 1) == Some(&b'\'') {
+                    index += 2;
+                    continue;
+                }
+                return quoted_key_end(&after[..index], &after[index + 1..]);
+            }
+            index += 1;
+        }
+        return None;
+    }
+    let (raw, _) = line.split_once(':')?;
+    let raw = raw.trim();
+    (!raw.is_empty()).then_some(raw)
+}
+
+/// The key [key] a quoted line names, when [rest] — what follows its closing quote — is the colon
+/// that separates a key from its value.
+fn quoted_key_end<'a>(key: &'a str, rest: &str) -> Option<&'a str> {
+    rest.trim_start().starts_with(':').then_some(key)
 }
 
 /// Write [contents] over [note_path] atomically, keeping the permissions the file had.
@@ -1847,6 +2103,7 @@ fn respond(vault: &mut Vault, line: &str) -> String {
 fn answer(vault: &mut Vault, request: &Value, id: &Value) -> Result<String> {
     match request.get("cmd").and_then(Value::as_str) {
         Some("set-body") => return write_body(vault, request, id),
+        Some("set-property") => return write_property(vault, request, id),
         Some("create") => return create(vault, request, id),
         Some("rename") => return rename(vault, request, id),
         Some("delete") => return delete(vault, request, id),
@@ -1879,6 +2136,56 @@ fn write_body(vault: &mut Vault, request: &Value, id: &Value) -> Result<String> 
     vault.refresh()?;
     let index = vault.graph().resolve(&note)?;
     show_line(vault.graph(), &vault.graph().notes[index], id)
+}
+
+/// Set or remove one frontmatter key and answer with the note as it now reads, in the same shape
+/// `show` produces, so a properties panel needs no follow-up request after a save.
+///
+/// The note is found by the path it had before the edit, because the edit may itself have changed
+/// the `title` the vault knows it by.
+fn write_property(vault: &mut Vault, request: &Value, id: &Value) -> Result<String> {
+    let note = required(request, "set-property", "note")?;
+    let key = required(request, "set-property", "key")?;
+    let value = property_value(request)?;
+    let relative = {
+        let graph = vault.graph();
+        let index = graph.resolve(&note)?;
+        graph.notes[index].relative_path.clone()
+    };
+    set_property(&vault.root().join(&relative), &key, value.as_ref())?;
+    vault.invalidate(&relative);
+    vault.refresh()?;
+    let index = vault
+        .graph()
+        .notes
+        .iter()
+        .position(|note| note.relative_path == relative)
+        .ok_or_else(|| format!("the note {relative} is missing from the vault"))?;
+    show_line(vault.graph(), &vault.graph().notes[index], id)
+}
+
+/// The value a `set-property` request sets, or `None` when it removes the key.
+///
+/// The request names one of two things, never both: a `value` to write, or `remove: true`. A value
+/// that is not a string, a number, a boolean or a list of those is refused here; what the file
+/// holds is then exactly the type that was sent.
+fn property_value(request: &Value) -> Result<Option<Value>> {
+    let remove = match request.get("remove") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(flag)) => *flag,
+        Some(_) => return Err("\"remove\" must be true or false".into()),
+    };
+    match (request.get("value"), remove) {
+        (Some(_), true) => {
+            Err("a set-property request cannot set a value and remove the key at once".into())
+        }
+        (None, true) => Ok(None),
+        (None, false) => Err("a set-property request needs a \"value\" or \"remove\": true".into()),
+        (Some(Value::Null), false) => Err(
+            "a property value must be a string, a number, a boolean or a list of those".into(),
+        ),
+        (Some(value), false) => Ok(Some(value.clone())),
+    }
 }
 
 /// Create one note through the same path the CLI uses and answer with it in the `show` shape,

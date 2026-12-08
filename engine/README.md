@@ -49,7 +49,7 @@ relations:
 Prototipo local.
 ```
 
-Un destino puede ser un ID, un nombre de nota o una ruta relativa a la raíz de notas. Usa el ID cuando la referencia no deba depender de un nombre: un renombrado reescribe los `[[enlaces]]` y las `relations`, pero nunca toca un ID. Las notas sin frontmatter usan el nombre del archivo como título y el tipo `Note`. Los tipos y predicados son abiertos. La búsqueda literal y los filtros ignoran mayúsculas y minúsculas. El motor modela cinco claves del frontmatter (`id`, `title`, `type`, `tags` y `relations`); las demás no las interpreta, pero tampoco las pierde: `set-body` las conserva byte a byte y `show --json` las publica en el campo `frontmatter`.
+Un destino puede ser un ID, un nombre de nota o una ruta relativa a la raíz de notas. Usa el ID cuando la referencia no deba depender de un nombre: un renombrado reescribe los `[[enlaces]]` y las `relations`, pero nunca toca un ID. Las notas sin frontmatter usan el nombre del archivo como título y el tipo `Note`. Los tipos y predicados son abiertos. La búsqueda literal y los filtros ignoran mayúsculas y minúsculas. El motor modela cinco claves del frontmatter (`id`, `title`, `type`, `tags` y `relations`); las demás no las interpreta, pero tampoco las pierde: `set-body` y `set-property` las conservan byte a byte y `show --json` las publica en el campo `frontmatter`.
 
 `check` comprueba el frontmatter, los IDs duplicados y los destinos que falten o tengan varias coincidencias. Devuelve un código de error si hay incidencias. Las demás consultas muestran los avisos y operan sobre los datos que pudieron leer y resolver. El cuerpo de una nota también crea relaciones: cada `[[Destino]]` escrito en el texto añade una relación `LINKS`, de modo que `graph <nota> --direction incoming --predicate links` lista las notas que la enlazan. Los destinos entre acentos graves o dentro de un bloque de código no cuentan, y los enlaces del cuerpo y los del frontmatter conviven en el mismo grafo.
 
@@ -70,6 +70,8 @@ Una nota se serializa como `{id, title, kind, path, tags}`: `id` vale `null` si 
 | `backlinks` | `{backlinks, warnings}`, y cada entrada es `{source, predicate}`: la nota que apunta y la relación con la que lo hace |
 | `rename` | la nota en la forma de `show` más `previous_path` (la ruta que tenía), `rewritten` y `rewritten_paths` (las notas reescritas) y `broken_links` |
 | `delete` | `{path, trashed, warnings}`, con la ruta que tenía la nota y la de la papelera relativa al vault |
+
+Los comandos del protocolo (`create`, `set-body`, `set-property`, `rename` y `delete`) no existen como subcomandos de la CLI: se piden por `serve` o por `Session`.
 
 ```sh
 ./target/debug/onyx -w examples/profile-tailors --notes-root notes --json check
@@ -161,6 +163,23 @@ El comando `set-body` también existe en el protocolo. Escribe el cuerpo y respo
 ```
 
 Tras guardar, la caché de esa nota se invalida antes de reindexar, así que una reescritura del mismo tamaño jamás devuelve el contenido que se acaba de sustituir. Si la nota no existe o falta `body`, la respuesta es `ok: false` con el motivo y el archivo no se toca.
+
+### Editar una propiedad del frontmatter
+
+`set-property` escribe o borra **una** clave del frontmatter:
+
+```json
+{"id": 11, "cmd": "set-property", "note": "Mi proyecto", "key": "status", "value": "active"}
+{"id": 12, "cmd": "set-property", "note": "Mi proyecto", "key": "status", "remove": true}
+```
+
+La petición nombra una de dos cosas, nunca las dos: `value`, que se escribe, o `remove: true`, que borra esa entrada. El bloque se edita como texto sobre el tramo de esa única entrada, nunca reconstruyendo el documento, así que las demás claves, su orden, sus comentarios, sus comillas, los finales de línea (incluido CRLF) y el cuerpo quedan byte a byte como estaban. Una clave que no existe se añade al final del bloque, y una nota sin frontmatter gana el bloque mínimo que la puede contener. Un borrado que quita una clave que la nota no tiene no reescribe el archivo.
+
+El tipo JSON que se envía es el tipo YAML que queda en el archivo, y nada se adivina por el aspecto del texto: una cadena sigue siendo cadena —se entrecomilla cuando YAML la leería de otro modo, así que `"7"`, `"true"` y `"2024-01-02"` no se convierten en número, booleano ni fecha—, un número sigue siendo número y un booleano, booleano. Una lista se escribe en una sola línea, en estilo flujo (`tags: [a, b]`), y cada elemento se entrecomilla solo si lo necesita. Un valor que no sea cadena, número, booleano o una lista de esos se rechaza.
+
+Se rechazan con `ok: false` y sin tocar el archivo: una clave vacía (`A property needs a key`), la clave `id` (`The id of a note cannot be changed from its properties: its vault refers to the note by it`), una clave con una comilla doble, una barra invertida o un carácter de control, un valor de un tipo no admitido, una petición con `value` y `remove` a la vez, y un bloque que no puede recibir la edición, como un mapeo en estilo flujo. Antes de escribir, la reescritura se vuelve a leer y tiene que contener la clave con el valor pedido: si no, se rechaza en lugar de dejar una nota que el motor no podría volver a leer.
+
+La respuesta es la nota tal como queda, con la misma forma que `show`, con `source` y `frontmatter` incluidos, de modo que un cliente no necesita una segunda petición. La caché de esa nota se invalida antes de reindexar, así que la respuesta nunca es el bloque que la edición acaba de sustituir.
 
 `rename` mueve el archivo, actualiza su `title` y reescribe los enlaces que apuntaban a la nota, y responde con la nota en la misma forma que `show` más lo que cambió a su alrededor:
 
