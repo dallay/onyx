@@ -1,0 +1,32 @@
+name: Kotlin CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  kotlin-jvm:
+    runs-on: macos-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+        with:
+          toolchain: stable
+
+      - name: Build host engine
+        run: cargo build --release --locked --manifest-path engine/Cargo.toml
+
+      - name: Test Kotlin/JVM
+        run: ./kotlin test --platform jvm
+
+      - name: Build Kotlin/JVM
+        run: ./kotlin build --platform jvm
