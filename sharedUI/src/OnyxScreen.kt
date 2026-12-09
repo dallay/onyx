@@ -1237,8 +1237,11 @@ private fun NoteContent(shown: ShowResult, state: OnyxDesktopState, modifier: Mo
         Spacer(Modifier.height(20.dp))
         HorizontalDivider()
         Spacer(Modifier.height(20.dp))
-        val body = noteBody(shown.source).trim()
-        if (body.isEmpty()) {
+        // The body is parsed exactly as the engine read it — not trimmed — because a task item
+        // records the line it was written on, and the checkbox toggle edits that line of this same
+        // text; a trimmed copy could shift the numbering and turn a click into a refusal.
+        val body = noteBody(shown.source)
+        if (body.isBlank()) {
             SelectionContainer {
                 Text(
                     text = "This note has no body.",
@@ -1285,6 +1288,10 @@ private fun NoteContent(shown: ShowResult, state: OnyxDesktopState, modifier: Mo
                             },
                         ),
                         chain = listOf(shown.path),
+                        // The note the user has open is the one body a checkbox may write into:
+                        // the click goes through the state's toggle, which refuses while a draft
+                        // holds the note. A transcluded body renders without this path.
+                        onTaskToggle = { line -> state.toggleTaskCheckbox(line) },
                         modifier = Modifier.fillMaxWidth(),
                     )
                 }

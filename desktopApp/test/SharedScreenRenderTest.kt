@@ -267,7 +267,7 @@ private class ScreenTransport : EngineTransport {
                 """{"entries":[{"kind":"note","path":"welcome.md"},{"kind":"note","path":"cortex.md"},{"kind":"note","path":"kotlin.md"}],"warnings":[]}"""
             "show" -> """{"id":"welcome","title":"Bienvenido","kind":"Note","path":"welcome.md",""" +
                 """"tags":["welcome"],""" +
-                """"source":"---\nid: welcome\ntitle: Bienvenido\ntype: Note\n---\n\n# Onyx\n\nA local-first vault. Start with [[Cortex]] and follow the graph from there.\n",""" +
+                """"source":${jsonString(SOURCE)},""" +
                 """"links":["Cortex"],"frontmatter":{"id":"welcome","title":"Bienvenido","type":"Note","tags":["welcome"]},"warnings":[]}"""
             "search" -> """{"notes":[$CORTEX],"warnings":[]}"""
             "backlinks" -> """{"backlinks":[{"source":$CORTEX,"predicate":"LINKS"},{"source":$KOTLIN,"predicate":"MENTIONS"}],"warnings":[]}"""
@@ -276,6 +276,50 @@ private class ScreenTransport : EngineTransport {
         }
         return """{"id":$id,"ok":true,"result":$result}"""
     }
+
+    /** The shown note's source, with the constructs T8 renders: callouts, tasks and footnotes. */
+    private val SOURCE = """---
+id: welcome
+title: Bienvenido
+type: Note
+---
+
+# Onyx
+
+A local-first vault. Start with [[Cortex]] and follow the graph from there.
+
+> [!tip]+ Open by default
+> A callout body with a [[wikilink]] inside.
+
+> [!mystery]- Collapsed by default
+> An unknown type falls back to the note look.
+
+- [ ] First task
+  - [ ] Nested task
+
+- [x] Done task
+
+A footnote [^1] reference.
+
+[^1]: A footnote definition, shown at the end.
+"""
+
+    private fun jsonString(value: String): String =
+        buildString {
+            append('"')
+            for (char in value) {
+                when (char) {
+                        '\\' -> append("\\\\")
+
+                    '"' -> append("\\\"")
+
+                    '\n' -> append("\\n")
+
+                    else -> append(char)
+                }
+            }
+            append('"')
+        }
 
     private companion object {
         const val NOTE = """{"id":"welcome","title":"Bienvenido","kind":"Note","path":"welcome.md","tags":["welcome"]}"""

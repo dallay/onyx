@@ -2,8 +2,11 @@ package com.dallay.onyx
 
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -11,6 +14,7 @@ import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -27,6 +31,7 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Size
@@ -36,7 +41,9 @@ import androidx.compose.ui.graphics.PathEffect
 import androidx.compose.ui.graphics.drawscope.Stroke as DrawStroke
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.LinkAnnotation
@@ -48,6 +55,7 @@ import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.BaselineShift
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextOverflow
@@ -80,6 +88,12 @@ private val BODY_LINE_HEIGHT = 26.sp
  * the page as the target it names, the way any other unmodelled markup does. [chain] is the chain
  * of notes already being rendered above this body, the page's own note included, which is what a
  * transclusion checks before it renders another note inside this one.
+ *
+ * The Obsidian constructs T8 adds draw here too: a `> [!type]` quote as a callout with its chip,
+ * title and fold control, `[^name]` references as small markers with the document's definitions
+ * collected into a Footnotes section at the end, and a `- [ ]` item as a checkbox. The checkbox
+ * toggles through [onTaskToggle] — supplied for the note the user has open, never for a body
+ * drawn inside another — and only there does the box do anything when clicked.
  */
 @Composable
 internal fun MarkdownBody(
@@ -89,8 +103,10 @@ internal fun MarkdownBody(
     modifier: Modifier = Modifier,
     embeds: EmbedViews? = null,
     chain: List<String> = emptyList(),
+    onTaskToggle: ((line: Int) -> Unit)? = null,
 ) {
     val colors = MaterialTheme.colorScheme
+    var highlightedFootnote by remember { mutableStateOf<String?>(null) }
     val style = InlineStyle(
         link = colors.primary,
         missing = colors.onSurfaceVariant,
@@ -99,10 +115,15 @@ internal fun MarkdownBody(
         onWikilink = onWikilink,
         embeds = embeds,
         chain = chain,
+        onTaskToggle = onTaskToggle,
+        footnoteNames = definedFootnoteNames(document),
+        onFootnoteRef = { name -> highlightedFootnote = name },
+        highlightedFootnote = highlightedFootnote,
     )
 
     Column(modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(BLOCK_SPACING)) {
-        document.blocks.forEach { block -> MarkdownBlockView(block, style) }
+        bodyBlocks(document).forEach { block -> MarkdownBlockView(block, style) }
+        FootnotesSection(document, style)
     }
 }
 
@@ -133,6 +154,21 @@ private class InlineStyle(
     val embeds: EmbedViews?,
     /** The notes already being rendered above this body, outermost first. */
     val chain: List<String>,
+    /**
+     * Toggles the task checkbox of one body line, or `null` when this body is not editable.
+     *
+     * The note pane supplies it for the note the user has open, and nothing else does: a note
+     * drawn inside another as a transclusion renders read-only, which is the pinned meaning of
+     * "not editable" here — a checkbox is drawn either way, but only the note's own body carries
+     * the write path. The state itself refuses further cases (an open draft, a stale line).
+     */
+    val onTaskToggle: ((line: Int) -> Unit)?,
+    /** The footnote names the document defines, which a reference links against. */
+    val footnoteNames: Set<String>,
+    /** Marks [highlightedFootnote]'s definition, when a reference to it is clicked. */
+    val onFootnoteRef: (String) -> Unit,
+    /** The footnote definition the reader last jumped to, highlighted until another is. */
+    val highlightedFootnote: String?,
 )
 
 @Composable
@@ -164,7 +200,7 @@ private fun MarkdownBlockView(block: MarkdownBlock, style: InlineStyle) {
             verticalArrangement = Arrangement.spacedBy(ITEM_SPACING),
         ) {
             block.items.forEachIndexed { index, item ->
-                ListItemView("${block.start + index}.", item, style)
+                ListItemView("${block.start + index}.", item, style, numberStart = block.start)
             }
         }
 
@@ -172,29 +208,225 @@ private fun MarkdownBlockView(block: MarkdownBlock, style: InlineStyle) {
 
         is MarkdownBlock.Blockquote -> BlockquoteView(block, style)
 
+        is MarkdownBlock.Callout -> CalloutView(block, style)
+
+        // A definition is never drawn here: it moves to the Footnotes section the body closes
+        // with, so an empty branch is all this arm needs to stay exhaustive.
+        is MarkdownBlock.FootnoteDefinition -> Unit
+
         is MarkdownBlock.Table -> TableView(block, style)
 
         MarkdownBlock.ThematicBreak -> HorizontalDivider(Modifier.padding(vertical = 4.dp))
     }
 }
 
+/** How far one nesting level of list items shifts to the right. */
+private val NESTED_ITEM_INDENT = 18.dp
+
 @Composable
-private fun ListItemView(marker: String, item: MarkdownListItem, style: InlineStyle) {
-    Row(Modifier.fillMaxWidth()) {
+private fun ListItemView(
+    marker: String,
+    item: MarkdownListItem,
+    style: InlineStyle,
+    depth: Int = 0,
+    numberStart: Int? = null,
+) {
+    Row(Modifier.fillMaxWidth().padding(start = NESTED_ITEM_INDENT * depth)) {
+        if (item.checkbox == null) {
+            Text(
+                text = marker,
+                modifier = Modifier.width(LIST_MARKER_WIDTH).padding(end = 6.dp),
+                style = MaterialTheme.typography.bodyLarge,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                textAlign = TextAlign.End,
+            )
+        } else {
+            TaskCheckboxView(item, style, Modifier.width(LIST_MARKER_WIDTH))
+        }
+        Column(Modifier.weight(1f)) {
+            BlockTextView(
+                spans = item.spans,
+                style = style,
+                textStyle = MaterialTheme.typography.bodyLarge,
+                lineHeight = BODY_LINE_HEIGHT,
+                modifier = Modifier.fillMaxWidth(),
+            )
+            item.children.forEachIndexed { index, child ->
+                // The kind of marker a child was written with is not kept, so nested items draw
+                // as bullets; a nested ordered list keeps counting from its parent's number.
+                val childMarker = if (numberStart != null) "${numberStart + index}." else "•"
+                ListItemView(
+                    marker = childMarker,
+                    item = child,
+                    style = style,
+                    depth = depth + 1,
+                    numberStart = numberStart?.let { it + index },
+                )
+            }
+        }
+    }
+}
+
+/**
+ * One task's checkbox, drawn by hand so it sits where the bullet sat: a small rounded square the
+ * row can carry, checked or not.
+ *
+ * A click toggles the box through [InlineStyle.onTaskToggle], which edits exactly the line the
+ * item was written on and saves the note; without that path the box draws disabled — the read-only
+ * meaning is the renderer's own — and only the appearance says it.
+ */
+@Composable
+private fun TaskCheckboxView(item: MarkdownListItem, style: InlineStyle, modifier: Modifier) {
+    val colors = Onyx.colors
+    val checked = item.checkbox == true
+    Box(
+        modifier = modifier
+            .padding(end = 6.dp)
+            .size(18.dp)
+            .clip(RoundedCornerShape(Onyx.radius.chip))
+            .background(if (checked) colors.accent.copy(alpha = 0.85f) else Color.Transparent)
+            .border(1.dp, colors.borderStrong, RoundedCornerShape(Onyx.radius.chip))
+            .clickable(enabled = style.onTaskToggle != null) {
+                style.onTaskToggle?.invoke(item.line)
+            }
+            .semantics {
+                role = Role.Checkbox
+                contentDescription =
+                    "Task: ${spansPlainText(item.spans)}, ${if (checked) "done" else "not done"}"
+            },
+        contentAlignment = Alignment.Center,
+    ) {
+        if (checked) {
+            Text(text = "✓", style = Onyx.type.badge, color = colors.onAccent)
+        }
+    }
+}
+
+/** The text a run of spans reads as, for a description a screen reader or a test can match. */
+private fun spansPlainText(spans: List<MarkdownSpan>): String = spans.joinToString("") { span ->
+    when (span) {
+        is MarkdownSpan.Text -> span.text
+        is MarkdownSpan.Strong -> spansPlainText(span.spans)
+        is MarkdownSpan.Emphasis -> spansPlainText(span.spans)
+        is MarkdownSpan.Code -> span.text
+        is MarkdownSpan.WikiLink -> span.label
+        is MarkdownSpan.Link -> span.label
+        else -> ""
+    }
+}
+
+/**
+ * The callout a `> [!type] title` quote draws as: a bar and a tint in the type's color, a chip
+ * with the type's name, the title row, and the body — foldable when the marker asked for it.
+ *
+ * The title row is the fold control when the callout folds: clicking it shows or hides the body,
+ * and the chevron beside the title says which way it goes. The body renders the same blocks any
+ * other part of the note does, so nested markup inside a callout renders as usual.
+ */
+@Composable
+private fun CalloutView(block: MarkdownBlock.Callout, style: InlineStyle) {
+    val colors = Onyx.colors
+    val look = calloutLook(block.type)
+    var expanded by remember(block) { mutableStateOf(calloutStartsExpanded(block.fold)) }
+    val foldable = block.fold != CalloutFold.NotFoldable
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(Onyx.radius.control))
+            .background(look.color.copy(alpha = 0.10f))
+            .drawBehind {
+                drawRect(color = look.color, size = Size(QUOTE_BAR_WIDTH.toPx(), size.height))
+            }
+            .semantics { contentDescription = "Callout: ${calloutTitleText(block)}" }
+            .padding(start = 14.dp),
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .then(if (foldable) Modifier.clickable { expanded = !expanded } else Modifier)
+                .padding(top = 8.dp, bottom = if (expanded) 4.dp else 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(Onyx.space.sm),
+        ) {
+            OnyxBadge(text = look.label)
+            BlockTextView(
+                spans = block.title ?: listOf(MarkdownSpan.Text(calloutFallbackTitle(block.type))),
+                style = style,
+                textStyle = MaterialTheme.typography.titleSmall,
+                modifier = Modifier.weight(1f),
+            )
+            if (foldable) {
+                val (glyph, description) =
+                    if (expanded) "▾" to "Fold callout" else "▸" to "Expand callout"
+                Text(
+                    text = glyph,
+                    modifier = Modifier.semantics { contentDescription = description },
+                    style = MaterialTheme.typography.labelLarge,
+                    color = colors.textSecondary,
+                )
+            }
+        }
+        if (expanded) {
+            Column(
+                Modifier.fillMaxWidth().padding(bottom = 8.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                block.blocks.forEach { inner -> MarkdownBlockView(inner, style) }
+            }
+        }
+    }
+}
+
+/** The plain text a callout's title reads as, its fallback included. */
+private fun calloutTitleText(block: MarkdownBlock.Callout): String =
+    block.title?.let(::spansPlainText) ?: calloutFallbackTitle(block.type)
+
+/**
+ * The Footnotes section the body closes with: every definition the document carries, the way
+ * Obsidian shows them.
+ *
+ * Clicking a reference highlights the definition it names here — the in-page jump a small note
+ * body needs; nothing scrolls.
+ */
+@Composable
+private fun FootnotesSection(document: MarkdownDocument, style: InlineStyle) {
+    val definitions = footnoteDefinitions(document)
+    if (definitions.isEmpty()) return
+    val colors = MaterialTheme.colorScheme
+    Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(ITEM_SPACING)) {
+        HorizontalDivider(Modifier.padding(vertical = 4.dp))
         Text(
-            text = marker,
-            modifier = Modifier.width(LIST_MARKER_WIDTH).padding(end = 6.dp),
-            style = MaterialTheme.typography.bodyLarge,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-            textAlign = TextAlign.End,
+            text = "Footnotes",
+            style = MaterialTheme.typography.labelLarge,
+            color = colors.onSurfaceVariant,
         )
-        BlockTextView(
-            spans = item.spans,
-            style = style,
-            textStyle = MaterialTheme.typography.bodyLarge,
-            lineHeight = BODY_LINE_HEIGHT,
-            modifier = Modifier.weight(1f),
-        )
+        definitions.forEach { definition ->
+            val highlighted = style.highlightedFootnote == definition.name
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(
+                        if (highlighted) colors.surfaceVariant.copy(alpha = 0.9f) else Color.Transparent,
+                        RoundedCornerShape(Onyx.radius.chip),
+                    )
+                    .padding(horizontal = 6.dp, vertical = 2.dp)
+                    .semantics { contentDescription = "Footnote definition ${definition.name}" },
+                horizontalArrangement = Arrangement.spacedBy(Onyx.space.sm),
+            ) {
+                Text(
+                    text = "[^${definition.name}]:",
+                    style = MaterialTheme.typography.bodySmall,
+                    fontFamily = FontFamily.Monospace,
+                    color = colors.onSurfaceVariant,
+                )
+                BlockTextView(
+                    spans = definition.spans,
+                    style = style,
+                    textStyle = MaterialTheme.typography.bodySmall,
+                    modifier = Modifier.weight(1f),
+                )
+            }
+        }
     }
 }
 
@@ -662,8 +894,41 @@ private fun AnnotatedString.Builder.appendSpans(spans: List<MarkdownSpan>, style
             is MarkdownSpan.Embed -> embedAsText(span.target, style)
 
             is MarkdownSpan.Image -> embedAsText(span.alt.ifBlank { span.target }, style)
+
+            is MarkdownSpan.FootnoteRef -> appendFootnoteRef(span, style)
         }
     }
+}
+
+/**
+ * Appends a footnote reference: the name, small and raised, as a click that highlights the
+ * definition it names in the Footnotes section.
+ *
+ * A reference the document never defines stays the text it was written as — `[^name]`, dulled —
+ * because a marker with nothing to jump to is not a link.
+ */
+private fun AnnotatedString.Builder.appendFootnoteRef(span: MarkdownSpan.FootnoteRef, style: InlineStyle) {
+    if (span.name !in style.footnoteNames) {
+        withStyle(SpanStyle(color = style.missing)) { append("[^") ; append(span.name) ; append("]") }
+        return
+    }
+    withLink(
+        LinkAnnotation.Clickable(
+            tag = "footnote-${span.name}",
+            styles = TextLinkStyles(
+                SpanStyle(
+                    color = style.link,
+                    fontSize = 11.sp,
+                    baselineShift = BaselineShift.Superscript,
+                ),
+            ),
+            linkInteractionListener = object : LinkInteractionListener {
+                override fun onClick(link: LinkAnnotation) {
+                    style.onFootnoteRef(span.name)
+                }
+            },
+        ),
+    ) { append(span.name) }
 }
 
 /**

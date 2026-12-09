@@ -28,6 +28,31 @@ sealed interface MarkdownBlock {
     /** A `>` quote, with the blocks its lines parse into. */
     data class Blockquote(val blocks: List<MarkdownBlock>) : MarkdownBlock
 
+    /**
+     * A `>` quote whose first line opens a callout: `> [!type] optional title`.
+     *
+     * [type] is kept exactly as it was written, lower or upper case, known or not — what a type
+     * means is the renderer's callout table, not the parser's. [title] is the text after the
+     * header, already parsed inline, or `null` when it was omitted: the renderer then titles the
+     * callout with the capitalized type name. [blocks] are the quote's remaining lines parsed the
+     * usual way, so nested markup inside a callout body renders as anywhere else.
+     */
+    data class Callout(
+        val type: String,
+        val fold: CalloutFold,
+        val title: List<MarkdownSpan>?,
+        val blocks: List<MarkdownBlock>,
+    ) : MarkdownBlock
+
+    /**
+     * A `[^name]: text` definition line.
+     *
+     * The parser leaves it where it was written, in document order; the renderer collects every
+     * definition of a document into the Footnotes section it draws at the end, the way Obsidian
+     * shows them. A reference with no definition anywhere in the document renders as plain text.
+     */
+    data class FootnoteDefinition(val name: String, val spans: List<MarkdownSpan>) : MarkdownBlock
+
     /** A pipe table: the header cells and the body rows, both already split into spans. */
     data class Table(
         val header: List<List<MarkdownSpan>>,
@@ -38,8 +63,52 @@ sealed interface MarkdownBlock {
     data object ThematicBreak : MarkdownBlock
 }
 
+/**
+ * Whether a callout can fold, and what it starts as.
+ *
+ * The marker decides: `[!type]-` collapses the body by default, `[!type]+` expands it, and no
+ * marker at all means the body always shows.
+ */
+enum class CalloutFold {
+    /** No fold marker: the body always shows. */
+    NotFoldable,
+
+    /** A `+` marker: foldable, and open until the user folds it. */
+    ExpandedByDefault,
+
+    /** A `-` marker: foldable, and closed until the user unfolds it. */
+    CollapsedByDefault,
+}
+
 /** One entry of a list. */
-data class MarkdownListItem(val spans: List<MarkdownSpan>)
+data class MarkdownListItem(
+    val spans: List<MarkdownSpan>,
+    /**
+     * The items indented under this one, in order.
+     *
+     * The parser reads one nesting level at a time: a marker line indented deeper than its parent
+     * becomes a child of the item above it, and the child's own deeper markers recurse the same
+     * way. The kind of marker a child was written with is not kept — nested bullets render as
+     * bullets — but a checkbox is, so `- [ ]` tasks nest and stay toggleable.
+     */
+    val children: List<MarkdownListItem> = emptyList(),
+    /**
+     * Whether the item is a task, and when it is, whether its box is checked.
+     *
+     * `null` unless the item was written as `- [ ]`/`- [x]` (a numbered marker may carry one too);
+     * otherwise `false` for an empty box and `true` for a checked one. The renderer draws the box
+     * in place of the bullet, and the toggle write path edits the line it came from.
+     */
+    val checkbox: Boolean? = null,
+    /**
+     * The zero-based line of the parsed text the item was written on.
+     *
+     * The renderer only needs it for a task: clicking its box toggles `[ ]`↔`[x]` on exactly this
+     * line of the note body ([toggleTaskCheckboxLine]), so an untouched line stays byte-identical.
+     * The body the pane parses and the body the toggle edits are the same text.
+     */
+    val line: Int = -1,
+)
 
 /** A styled run inside a block. */
 sealed interface MarkdownSpan {
@@ -87,6 +156,15 @@ sealed interface MarkdownSpan {
 
     /** `![alt](target)` — an image, written the Markdown way, by a path or an address. */
     data class Image(val alt: String, val target: String) : MarkdownSpan
+
+    /**
+     * A `[^name]` footnote reference.
+     *
+     * The parser emits one for every marker it can read, whether or not the document defines it;
+     * what the renderer does with a definition-less reference — plain text, not a link — is its
+     * decision, made with the document's definitions at hand.
+     */
+    data class FootnoteRef(val name: String) : MarkdownSpan
 }
 
 /**
@@ -108,11 +186,23 @@ private fun normalize(source: String): String =
 private val HEADING = Regex("""^ {0,3}(#{1,6})(?:[ \t]+(.*))?$""")
 private val THEMATIC_BREAK = Regex("""^ {0,3}(?:(?:\*[ \t]*){3,}|(?:-[ \t]*){3,}|(?:_[ \t]*){3,})$""")
 private val QUOTE_LINE = Regex("""^ {0,3}>[ \t]?(.*)$""")
-private val BULLET_ITEM = Regex("""^ {0,3}[-*+][ \t]+(.*)$""")
-private val ORDERED_ITEM = Regex("""^ {0,3}(\d{1,9})[.)][ \t]+(.*)$""")
+private val BULLET_ITEM = Regex("""^( *)[-*+][ \t]+(.*)$""")
+private val ORDERED_ITEM = Regex("""^( *)(\d{1,9})[.)][ \t]+(.*)$""")
 private val FENCE = Regex("""^ {0,3}(`{3,}|~{3,})(.*)$""")
 private val CLOSING_HASHES = Regex("""[ \t]+#+$""")
 private val TABLE_DELIMITER_CELL = Regex("""^:?-+:?$""")
+
+/** The callout header a quote's first line may open with: `[!type]`, a fold marker, a title. */
+private val CALLOUT_HEADER = Regex("""^\[!([^\]]+)\]([+\-]?)(?:[ \t]+(.*))?$""")
+
+/** A block-level footnote definition: `[^name]: text`. */
+private val FOOTNOTE_DEFINITION = Regex("""^ {0,3}\[\^([^\]]+)\]:[ \t]*(.*)$""")
+
+/** The task box an item's text may open with: an empty box or a checked one, then the task. */
+private val TASK_BOX = Regex("""^\[([ xX])\](?:[ \t]+|$)(.*)$""")
+
+/** A task line the checkbox toggle edits: the list marker, the box, and everything after it. */
+private val TASK_LINE = Regex("""^( *(?:[-*+]|\d{1,9}[.)])[ \t]+)\[([ xX])\](.*)$""")
 
 private data class FenceMarker(val marker: Char, val length: Int, val info: String)
 
@@ -166,24 +256,41 @@ private fun parseBlocks(text: String): List<MarkdownBlock> {
                 quoted += quote.groupValues[1]
                 cursor += 1
             }
-            blocks += MarkdownBlock.Blockquote(parseBlocks(quoted.joinToString("\n")))
+            val header = CALLOUT_HEADER.matchEntire(quoted.firstOrNull() ?: "")
+            blocks += if (header != null && header.groupValues[1].trim().isNotEmpty()) {
+                MarkdownBlock.Callout(
+                    type = header.groupValues[1].trim(),
+                    fold = when (header.groupValues[2]) {
+                        "-" -> CalloutFold.CollapsedByDefault
+                        "+" -> CalloutFold.ExpandedByDefault
+                        else -> CalloutFold.NotFoldable
+                    },
+                    title = header.groupValues[3]
+                        .takeIf { it.isNotBlank() }
+                        ?.let { parseInline(it.trim()) },
+                    blocks = parseBlocks(quoted.drop(1).joinToString("\n")),
+                )
+            } else {
+                MarkdownBlock.Blockquote(parseBlocks(quoted.joinToString("\n")))
+            }
             index = cursor
             continue
         }
 
-        val bullet = BULLET_ITEM.matchEntire(line)
-        if (bullet != null) {
-            val (items, next) = listItems(lines, index, BULLET_ITEM, textGroup = 1)
-            blocks += MarkdownBlock.BulletList(items)
-            index = next
+        val list = listAt(lines, index)
+        if (list != null) {
+            blocks += list.first
+            index = list.second
             continue
         }
 
-        val ordered = ORDERED_ITEM.matchEntire(line)
-        if (ordered != null) {
-            val (items, next) = listItems(lines, index, ORDERED_ITEM, textGroup = 2)
-            blocks += MarkdownBlock.OrderedList(ordered.groupValues[1].toInt(), items)
-            index = next
+        val footnote = FOOTNOTE_DEFINITION.matchEntire(line)
+        if (footnote != null && footnote.groupValues[1].isNotEmpty()) {
+            blocks += MarkdownBlock.FootnoteDefinition(
+                name = footnote.groupValues[1],
+                spans = parseInline(footnote.groupValues[2]),
+            )
+            index += 1
             continue
         }
 
@@ -212,29 +319,69 @@ private fun parseBlocks(text: String): List<MarkdownBlock> {
 }
 
 /**
- * The items of the list that starts at [start], with the index just past the last one.
- *
- * A following line indented by two spaces continues the current item, which keeps a wrapped item
- * from becoming a paragraph of its own.
+ * The list that starts at [index] — its first line decides the kind — with the index just past
+ * its last line, or `null` when no marker starts there.
  */
-private fun listItems(
-    lines: List<String>,
-    start: Int,
-    item: Regex,
-    textGroup: Int,
-): Pair<List<MarkdownListItem>, Int> {
+private fun listAt(lines: List<String>, index: Int): Pair<MarkdownBlock, Int>? {
+    val first = lines[index].trimEnd()
+    val bullet = BULLET_ITEM.matchEntire(first)
+    val ordered = ORDERED_ITEM.matchEntire(first)
+    val marker = bullet ?: ordered ?: return null
+    val baseIndent = marker.groupValues[1].length
+    val (items, next) = readItems(lines, index, baseIndent)
+    val block = if (bullet != null) {
+        MarkdownBlock.BulletList(items)
+    } else {
+        MarkdownBlock.OrderedList(ordered!!.groupValues[2].toInt(), items)
+    }
+    return block to next
+}
+
+/**
+ * The items of one nesting level, whose marker lines are indented exactly [indent] spaces.
+ *
+ * A marker line indented deeper opens a child list of the item above it, read recursively; a
+ * shallower one belongs to a level above and ends this one. A non-marker line indented by two
+ * spaces continues the current item, which keeps a wrapped item from becoming a paragraph of its
+ * own — exactly what the flat parser did before nesting was modelled.
+ */
+private fun readItems(lines: List<String>, start: Int, indent: Int): Pair<List<MarkdownListItem>, Int> {
     val items = mutableListOf<MarkdownListItem>()
     var cursor = start
     var text: String? = null
+    var line = -1
+    var children: List<MarkdownListItem> = emptyList()
+
+    fun closeItem() {
+        val current = text
+        if (current != null) {
+            items += buildItem(current, line, children)
+            text = null
+            children = emptyList()
+        }
+    }
 
     while (cursor < lines.size) {
         val candidate = lines[cursor].trimEnd()
-        val marker = item.matchEntire(candidate)
+        val bullet = BULLET_ITEM.matchEntire(candidate)
+        val ordered = ORDERED_ITEM.matchEntire(candidate)
+        val marker = bullet ?: ordered
         if (marker != null) {
-            if (text != null) items += MarkdownListItem(parseInline(text))
-            text = marker.groupValues[textGroup].trim()
-            cursor += 1
-            continue
+            val childIndent = marker.groupValues[1].length
+            if (childIndent == indent) {
+                closeItem()
+                text = (bullet ?: ordered!!).groupValues[if (bullet != null) 2 else 3]
+                line = cursor
+                cursor += 1
+                continue
+            }
+            if (childIndent > indent && text != null) {
+                val (nested, next) = readItems(lines, cursor, childIndent)
+                children += nested
+                cursor = next
+                continue
+            }
+            break
         }
         if (text != null && candidate.startsWith("  ") && candidate.isNotBlank() &&
             !startsBlock(lines, cursor)
@@ -246,8 +393,20 @@ private fun listItems(
         break
     }
 
-    if (text != null) items += MarkdownListItem(parseInline(text))
+    closeItem()
     return items to cursor
+}
+
+/** The item one raw marker text becomes: its task box peeled off, its line and children kept. */
+private fun buildItem(text: String, line: Int, children: List<MarkdownListItem>): MarkdownListItem {
+    val box = TASK_BOX.matchEntire(text)
+    val raw = if (box == null) text else box.groupValues[2]
+    return MarkdownListItem(
+        spans = parseInline(raw.trim()),
+        children = children,
+        checkbox = box?.groupValues?.get(1)?.let { it != " " },
+        line = line,
+    )
 }
 
 /** The heading text without its closing `#` run. */
@@ -312,6 +471,7 @@ private fun startsBlock(lines: List<String>, index: Int): Boolean {
     if (HEADING.matches(line)) return true
     if (THEMATIC_BREAK.matches(line)) return true
     if (QUOTE_LINE.matches(line)) return true
+    if (FOOTNOTE_DEFINITION.matches(line)) return true
     if (BULLET_ITEM.matches(line)) return true
     if (ORDERED_ITEM.matches(line)) return true
     return tableAt(lines, index) != null
@@ -351,6 +511,7 @@ private fun spansText(spans: List<MarkdownSpan>): String = spans.joinToString(""
         is MarkdownSpan.Link -> span.label
         is MarkdownSpan.Embed -> span.target
         is MarkdownSpan.Image -> span.alt
+        is MarkdownSpan.FootnoteRef -> "[^" + span.name + "]"
     }
 }
 
@@ -384,6 +545,7 @@ private fun parseInline(text: String): List<MarkdownSpan> {
             text.startsWith("![[", index) -> embed(text, index)
             text.startsWith("[[", index) -> wikiLink(text, index)
             text.startsWith("![", index) -> markdownImage(text, index)
+            text.startsWith("[^", index) -> footnoteRef(text, index)
             text[index] == '[' -> plainLink(text, index)
             else -> null
         }
@@ -460,6 +622,39 @@ private fun wikiLink(text: String, start: Int): Pair<MarkdownSpan, Int>? {
     if (target.isEmpty()) return null
     val label = (if (bar < 0) target else inner.substring(bar + 1).trim()).ifEmpty { target }
     return MarkdownSpan.WikiLink(target = target, label = label) to (close + 2)
+}
+
+/**
+ * The `[^name]` reference that starts at [start], which is the `[` of `[^`.
+ *
+ * The rules are the wikilink's: an unclosed marker or one whose name holds a bracket leaves the
+ * characters as they were written. Whether the document defines the name is not the parser's call.
+ */
+private fun footnoteRef(text: String, start: Int): Pair<MarkdownSpan, Int>? {
+    val close = text.indexOf(']', start + 2)
+    if (close < 0) return null
+    val name = text.substring(start + 2, close)
+    if (name.isEmpty() || name.contains('[') || name.contains(']')) return null
+    return MarkdownSpan.FootnoteRef(name) to (close + 1)
+}
+
+/**
+ * Toggles the task checkbox on one line of a note body: `[ ]` becomes `[x]`, a checked box —
+ * however it was written — becomes `[ ]`, and every other byte stays exactly as it was.
+ *
+ * The answer is the whole body, so the caller can hand it to the engine's `set-body` unchanged;
+ * the frontmatter never enters here. `null` when [line] is past the text or names a line that is
+ * not a task item, which is how a stale click on a re-rendered document is refused.
+ */
+fun toggleTaskCheckboxLine(body: String, line: Int): String? {
+    val lines = body.split('\n')
+    if (line !in lines.indices) return null
+    val task = TASK_LINE.matchEntire(lines[line]) ?: return null
+    val checked = task.groupValues[2] != " "
+    val updated = task.groupValues[1] +
+        "[" + (if (checked) " " else "x") + "]" +
+        task.groupValues[3]
+    return lines.toMutableList().also { it[line] = updated }.joinToString("\n")
 }
 
 private fun plainLink(text: String, start: Int): Pair<MarkdownSpan, Int>? {

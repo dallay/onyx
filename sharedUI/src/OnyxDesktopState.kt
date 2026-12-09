@@ -1721,6 +1721,38 @@ class OnyxDesktopState(
     }
 
     /**
+     * Toggles the task checkbox on one line of the shown note's body — the one write a rendered
+     * checkbox makes.
+     *
+     * The click names the line the item was rendered from ([MarkdownListItem.line]); the toggle
+     * edits exactly that line's `[ ]`↔`[x]` and sends the whole body through the same engine
+     * `set-body` path the editor's save uses, so the frontmatter — which the body never carries —
+     * stays byte-identical, and the note on screen is refreshed from the engine's answer.
+     *
+     * **When the note is not editable.** A click is refused while the editor holds a draft of the
+     * note (the draft owns the body), when no vault is open or no note is shown, and when the line
+     * the click names is not a task in the body as the engine last read it — which is what a click
+     * on a stale render, or on a note whose body changed underneath it, is.
+     */
+    fun toggleTaskCheckbox(line: Int) {
+        val active = client ?: return
+        val shown = note ?: return
+        if (editing) return
+        val body = noteBody(shown.source)
+        val updated = toggleTaskCheckboxLine(body, line) ?: return
+        launchQuery { active, mine ->
+            val saved = withContext(Dispatchers.IO) { active.setBody(shown.title, updated) }
+            if (!isCurrent(mine)) return@launchQuery
+            note = saved
+            // A note retitled on disk is listed under its new title; the list stays the truth.
+            val fresh = notes.firstOrNull { it.path == saved.path } ?: saved.note
+            selected = fresh
+            refreshTab(saved.path, fresh)
+            if (notePaneMode == NotePaneMode.Graph) loadGraph()
+        }
+    }
+
+    /**
      * The type the create form starts on: the kind this vault uses most, or `Note` when it is not
      * clear.
      *
