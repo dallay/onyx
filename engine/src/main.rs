@@ -414,7 +414,8 @@ fn new_folder_at(workspace: &Path, notes_root: &Path, path: &str, json: bool) ->
     Ok(())
 }
 
-/// Move a note or a folder and print the path it has now.
+/// Move a note or a folder and print the path it has now, with the count of references
+/// that were rewritten so they still resolve to what moved.
 fn move_at(
     workspace: &Path,
     notes_root: &Path,
@@ -428,6 +429,16 @@ fn move_at(
         return emit(&move_payload(&moved, vault.graph().warnings.as_slice()));
     }
     println!("{}", moved.path);
+    if moved.links_updated > 0 {
+        let notes = moved.updated_paths.len();
+        println!(
+            "Updated {} link{} in {} note{}.",
+            moved.links_updated,
+            if moved.links_updated == 1 { "" } else { "s" },
+            notes,
+            if notes == 1 { "" } else { "s" },
+        );
+    }
     Ok(())
 }
 

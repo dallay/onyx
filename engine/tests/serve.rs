@@ -923,6 +923,165 @@ fn move_renames_notes_and_folder_subtrees_and_refuses_collisions_and_escapes() {
 }
 
 #[test]
+fn move_rewrites_the_wikilinks_that_resolved_to_the_moved_note() {
+    let workspace = tempdir().unwrap();
+    let root = workspace.path();
+    note_file(
+        root,
+        "langs/kotlin.md",
+        "---\nid: kotlin\ntitle: Kotlin\ntype: Technology\n---\n\nLenguaje tipado.\n",
+    );
+    // Every link form the vault's grammar has, plus the code the rewriting must skip.
+    let cortex = "---\ntitle: Cortex\ntype: Project\nstatus: active\n---\n\nUsa [[langs/kotlin]], \
+                 [[langs/kotlin|Kotlin notes]], [[langs/kotlin.md]] y [[Kotlin]].\n\n\
+                 El nombre también aparece en un ejemplo:\n\n```md\n[[langs/kotlin]]\n```\n\n\
+                 Y dentro de código en línea: `[[langs/kotlin]]`.\n";
+    note_file(root, "cortex.md", cortex);
+
+    let mut server = Server::open(root);
+    let response = server.request(json!({
+        "id": 1, "cmd": "move", "path": "langs/kotlin.md", "new_path": "languages/kotlin.md"
+    }));
+    assert_eq!(response["ok"], true, "{response}");
+    assert_eq!(response["result"]["path"], "languages/kotlin.md");
+    assert_eq!(response["result"]["previous_path"], "langs/kotlin.md");
+    // Three references followed the note: the bare path, the alias and the .md form.
+    // `[[Kotlin]]` names the note by its title, which the move did not change, and the
+    // fenced block and the inline code are code, not references.
+    assert_eq!(response["result"]["links_updated"], 3, "{response}");
+    assert_eq!(response["result"]["updated_paths"], json!(["cortex.md"]));
+
+    // Frontmatter, line endings and every other byte stay; only the three link names moved.
+    let rewritten = "---\ntitle: Cortex\ntype: Project\nstatus: active\n---\n\n\
+                     Usa [[languages/kotlin]], [[languages/kotlin|Kotlin notes]], \
+                     [[languages/kotlin.md]] y [[Kotlin]].\n\n\
+                     El nombre también aparece en un ejemplo:\n\n```md\n[[langs/kotlin]]\n```\n\n\
+                     Y dentro de código en línea: `[[langs/kotlin]]`.\n";
+    assert_eq!(fs::read_to_string(root.join("cortex.md")).unwrap(), rewritten);
+
+    // The note that moved keeps its bytes exactly as they were.
+    assert_eq!(
+        fs::read_to_string(root.join("languages/kotlin.md")).unwrap(),
+        "---\nid: kotlin\ntitle: Kotlin\ntype: Technology\n---\n\nLenguaje tipado.\n"
+    );
+
+    // The references still resolve to the note under its new path.
+    let backlinks = server.request(json!({"id": 2, "cmd": "backlinks", "note": "languages/kotlin"}));
+    let sources = backlinks["result"]["backlinks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|edge| edge["source"]["path"].as_str().unwrap().to_owned())
+        .collect::<Vec<_>>();
+    assert_eq!(sources, vec!["cortex.md"], "{backlinks}");
+    let check = server.request(json!({"id": 3, "cmd": "check"}));
+    assert_eq!(check["result"]["warnings"], json!([]), "{check}");
+
+    // A move onto the path the entry already has updates nothing.
+    let before = fs::read_to_string(root.join("cortex.md")).unwrap();
+    let noop = server.request(json!({
+        "id": 4, "cmd": "move", "path": "languages/kotlin.md", "new_path": "languages/kotlin.md"
+    }));
+    assert_eq!(noop["ok"], true, "{noop}");
+    assert_eq!(noop["result"]["links_updated"], 0, "{noop}");
+    assert_eq!(noop["result"]["updated_paths"], json!([]), "{noop}");
+    assert_eq!(fs::read_to_string(root.join("cortex.md")).unwrap(), before);
+
+    let (status, stderr, stray) = server.close();
+    assert!(status.success());
+    assert_eq!(stderr, "");
+    assert_eq!(stray, "");
+}
+
+#[test]
+fn move_of_a_folder_rewrites_the_links_to_every_note_under_it() {
+    let workspace = tempdir().unwrap();
+    let root = workspace.path();
+    note_file(root, "langs/kotlin.md", "---\ntitle: Kotlin\n---\n\nLenguaje.\n");
+    note_file(root, "langs/java.md", "---\ntitle: Java\n---\n\nVerboso.\n");
+    // A note inside the folder links its siblings by path: it moves with the folder,
+    // and its links to them have to keep resolving from the new place.
+    let index = "---\ntitle: Índice\n---\n\nVer [[langs/kotlin]] y [[langs/java]].\n";
+    note_file(root, "langs/index.md", index);
+    let reader = "---\ntitle: Lector\n---\n\nLee [[langs/kotlin]] y [[langs/java]].\n";
+    note_file(root, "reader.md", reader);
+
+    let mut server = Server::open(root);
+    let response = server.request(json!({
+        "id": 1, "cmd": "move", "path": "langs", "new_path": "languages"
+    }));
+    assert_eq!(response["ok"], true, "{response}");
+    assert_eq!(response["result"]["path"], "languages");
+    assert_eq!(response["result"]["previous_path"], "langs");
+    assert_eq!(response["result"]["links_updated"], 4, "{response}");
+    assert_eq!(
+        response["result"]["updated_paths"],
+        json!(["languages/index.md", "reader.md"]),
+        "{response}"
+    );
+
+    assert_eq!(
+        fs::read_to_string(root.join("reader.md")).unwrap(),
+        "---\ntitle: Lector\n---\n\nLee [[languages/kotlin]] y [[languages/java]].\n"
+    );
+    // The note that moved with the folder was rewritten at the place it arrived at.
+    assert_eq!(
+        fs::read_to_string(root.join("languages/index.md")).unwrap(),
+        "---\ntitle: Índice\n---\n\nVer [[languages/kotlin]] y [[languages/java]].\n"
+    );
+
+    // Every note under the moved folder is still linked where it now sits.
+    for (id, target) in [(2, "languages/kotlin"), (3, "languages/java")] {
+        let backlinks = server.request(json!({"id": id, "cmd": "backlinks", "note": target}));
+        let mut sources = backlinks["result"]["backlinks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|edge| edge["source"]["path"].as_str().unwrap().to_owned())
+            .collect::<Vec<_>>();
+        sources.sort();
+        assert_eq!(
+            sources,
+            vec!["languages/index.md", "reader.md"],
+            "{backlinks}"
+        );
+    }
+
+    let (status, stderr, stray) = server.close();
+    assert!(status.success());
+    assert_eq!(stderr, "");
+    assert_eq!(stray, "");
+}
+
+#[test]
+fn move_rewrites_the_wikilink_inside_relations_too() {
+    let workspace = tempdir().unwrap();
+    let root = workspace.path();
+    note_file(root, "langs/kotlin.md", "---\ntitle: Kotlin\n---\n\nLenguaje.\n");
+    let profile = "---\ntitle: Profile\nstatus: active\nrelations:\n  - predicate: USES\n    target: \"[[langs/kotlin]]\"\n---\n\nCuerpo.\n";
+    note_file(root, "profile.md", profile);
+
+    let mut server = Server::open(root);
+    let response = server.request(json!({
+        "id": 1, "cmd": "move", "path": "langs/kotlin.md", "new_path": "languages/kotlin.md"
+    }));
+    assert_eq!(response["ok"], true, "{response}");
+    assert_eq!(response["result"]["links_updated"], 1, "{response}");
+
+    // The relations target is a wikilink the graph resolves, so it follows the move;
+    // the rest of the frontmatter block stays byte for byte as it was.
+    assert_eq!(
+        fs::read_to_string(root.join("profile.md")).unwrap(),
+        "---\ntitle: Profile\nstatus: active\nrelations:\n  - predicate: USES\n    target: \"[[languages/kotlin]]\"\n---\n\nCuerpo.\n"
+    );
+
+    let (status, stderr, stray) = server.close();
+    assert!(status.success());
+    assert_eq!(stderr, "");
+    assert_eq!(stray, "");
+}
+
+#[test]
 fn trash_sends_to_the_os_trash_where_one_exists_and_never_deletes() {
     let workspace = tempdir().unwrap();
     let root = workspace.path();

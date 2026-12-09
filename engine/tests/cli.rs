@@ -1,3 +1,4 @@
+use serde_json::{Value, json};
 use std::fs;
 use std::path::Path;
 use std::process::{Command, Output};
@@ -807,6 +808,51 @@ fn move_moves_notes_and_folders_refusing_collisions_and_keeping_the_rest_intact(
     assert_eq!(
         successful(run(root, &["show", "languages/kotlin"])),
         body
+    );
+}
+
+#[test]
+fn move_rewrites_wikilinks_that_resolved_to_the_moved_note_and_reports_the_count() {
+    let workspace = tempdir().unwrap();
+    let root = workspace.path();
+    fs::create_dir_all(root.join("langs")).unwrap();
+    fs::write(
+        root.join("langs/kotlin.md"),
+        "---\ntitle: Kotlin\n---\n\nLenguaje.\n",
+    )
+    .unwrap();
+    let cortex = "---\ntitle: Cortex\n---\n\nUsa [[langs/kotlin]] y [[langs/kotlin|el lenguaje]].\n";
+    fs::write(root.join("cortex.md"), cortex).unwrap();
+
+    let note = successful(run(root, &["move", "langs/kotlin.md", "languages/kotlin.md"]));
+    assert_eq!(
+        note,
+        "languages/kotlin.md\nUpdated 2 links in 1 note.\n",
+        "the move reports how many links followed it"
+    );
+    assert_eq!(
+        fs::read_to_string(root.join("cortex.md")).unwrap(),
+        "---\ntitle: Cortex\n---\n\nUsa [[languages/kotlin]] y [[languages/kotlin|el lenguaje]].\n"
+    );
+
+    // The JSON payload carries the same count and the notes it rewrote.
+    fs::create_dir_all(root.join("notes")).unwrap();
+    fs::write(
+        root.join("notes/spring.md"),
+        "---\ntitle: Spring\n---\n\nFramework.\n",
+    )
+    .unwrap();
+    let reader = "---\ntitle: Lector\n---\n\nLee [[notes/spring]].\n";
+    fs::write(root.join("reader.md"), reader).unwrap();
+    let json = successful(run(root, &["--json", "move", "notes/spring.md", "frameworks/spring.md"]));
+    let payload: Value = serde_json::from_str(&json).unwrap();
+    assert_eq!(payload["path"], "frameworks/spring.md", "{payload}");
+    assert_eq!(payload["previous_path"], "notes/spring.md");
+    assert_eq!(payload["links_updated"], 1, "{payload}");
+    assert_eq!(payload["updated_paths"], json!(["reader.md"]));
+    assert_eq!(
+        fs::read_to_string(root.join("reader.md")).unwrap(),
+        "---\ntitle: Lector\n---\n\nLee [[frameworks/spring]].\n"
     );
 }
 

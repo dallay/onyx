@@ -5,6 +5,7 @@ pub use layout::{LayoutOptions, LayoutReport, layout};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::error::Error;
 use std::fs;
@@ -767,6 +768,15 @@ impl Vault {
     /// occupies is refused, and so is a destination outside the notes root; a move that
     /// cannot be made leaves the source exactly where it was. A move onto the path the
     /// entry already has is answered as a success without touching anything.
+    ///
+    /// Every `[[wikilink]]` that resolved to a note the move relocated is rewritten in
+    /// the note that holds it, so the links keep pointing at the note after the change —
+    /// the same text edit a rename makes: only the name inside the brackets changes, the
+    /// code fences and the inline code are skipped, and every other byte of the
+    /// referencing note, frontmatter included, stays exactly as it was. A reference that
+    /// still names its note without a rewrite — one spelling the title, or the stem of a
+    /// file that keeps its name — is left alone, and so is one that pointed somewhere
+    /// else, or nowhere.
     pub fn move_path(&mut self, path: &str, new_path: &str) -> Result<Moved> {
         let previous_components = vault_path_components(path)?;
         let new_components = vault_path_components(new_path)?;
@@ -777,6 +787,8 @@ impl Vault {
             return Ok(Moved {
                 path: new_relative,
                 previous_path: previous_relative,
+                links_updated: 0,
+                updated_paths: Vec::new(),
             });
         }
         let source = self
@@ -802,18 +814,118 @@ impl Vault {
             }
             Err(_) => {}
         }
+        self.refresh()?;
+
+        // Everything the rewrites need before anything moves: which notes the subtree
+        // carries, and the new text of every note whose references point at one of them.
+        let (pending, links_updated) = {
+            let graph = self.graph();
+            let moved: BTreeSet<usize> = graph
+                .notes
+                .iter()
+                .enumerate()
+                .filter(|(_, note)| {
+                    note.relative_path == previous_relative
+                        || note
+                            .relative_path
+                            .starts_with(&format!("{previous_relative}/"))
+                })
+                .map(|(index, _)| index)
+                .collect();
+            // Where each moved note lands: the entry itself, or the same tail below the
+            // new folder the subtree is moving to.
+            let path_after = |relative: &str| {
+                if relative == previous_relative {
+                    new_relative.clone()
+                } else {
+                    format!("{new_relative}{}", &relative[previous_relative.len()..])
+                }
+            };
+            // The graph the vault answers with after the move, the subtree's notes at
+            // their new paths and every other note where it is. A reference that still
+            // names its note there — one spelling the title, or the stem of a file that
+            // keeps its name — needs no rewrite at all.
+            let mut hypothetical = graph.notes.clone();
+            for index in &moved {
+                hypothetical[*index].relative_path = path_after(&hypothetical[*index].relative_path);
+            }
+            let after = Graph::build(hypothetical.clone(), Vec::new());
+            let updated = Cell::new(0usize);
+            let mut pending: Vec<(String, String)> = Vec::new();
+            for (position, note) in graph.notes.iter().enumerate() {
+                if let Some(rewritten) = rewrite_references(&note.source, |name| {
+                    let Ok(index) = graph.resolve_body_link(name) else {
+                        return None;
+                    };
+                    if !moved.contains(&index) {
+                        // It pointed somewhere else, or nowhere: this move did not name it.
+                        return None;
+                    }
+                    if after
+                        .resolve_body_link(name)
+                        .is_ok_and(|found| found == index)
+                    {
+                        // It still names the note from where it now sits: no byte changes.
+                        return None;
+                    }
+                    let renamed = reference_after_move(
+                        name,
+                        &graph.notes[index].relative_path,
+                        &hypothetical[index].relative_path,
+                    )?;
+                    updated.set(updated.get() + 1);
+                    Some(renamed)
+                }) {
+                    // A note inside the subtree is rewritten where it arrived at, not
+                    // where it was: the move already carried it there.
+                    let path = if moved.contains(&position) {
+                        path_after(&note.relative_path)
+                    } else {
+                        note.relative_path.clone()
+                    };
+                    pending.push((path, rewritten));
+                }
+            }
+            (pending, updated.into_inner())
+        };
+
         if let Some(parent) = destination.parent() {
             fs::create_dir_all(parent)?;
         }
         // A rename, never a copy: the bytes are not rewritten, and a failed move leaves
         // them where they were instead of half-way through a copy.
         fs::rename(&source, &destination)?;
+
+        // The subtree is where the move put it. Now the references that pointed at it: a
+        // failure from here on names what changed and what did not.
+        let root = self.root.clone();
+        let mut changed: Vec<String> = Vec::new();
+        for (position, (path, rewritten)) in pending.iter().enumerate() {
+            if let Err(error) = write_atomically(&root.join(path), rewritten) {
+                let untouched = pending[position..]
+                    .iter()
+                    .map(|(path, _)| path.clone())
+                    .collect::<Vec<_>>();
+                return Err(stop_move(
+                    &error.to_string(),
+                    &previous_relative,
+                    &new_relative,
+                    &changed,
+                    &untouched,
+                ));
+            }
+            changed.push(path.clone());
+        }
+        changed.sort();
+
         self.invalidate_subtree(&previous_relative);
         self.invalidate_subtree(&new_relative);
         self.refresh()?;
         Ok(Moved {
             path: new_relative,
             previous_path: previous_relative,
+            links_updated,
+            updated_paths: changed,
         })
     }
 
@@ -950,6 +1062,59 @@ fn stop_rename(
     .into()
 }
 
+/// The name a reference to the note at [previous_path] takes so it names the same note
+/// at [new_path], and `None` when it does not name it by something that moved.
+///
+/// The reference keeps the shape it was written in: a full path becomes the new full
+/// path, a path without its `.md` becomes the new one without it, and a bare stem becomes
+/// the new stem. A name that matches none of the three — a title, say, which a move does
+/// not change — has no reason to be rewritten, and a reference whose text the move does
+/// not change answers `None` so an untouched note is never rewritten.
+fn reference_after_move(name: &str, previous_path: &str, new_path: &str) -> Option<String> {
+    let key = normalize(name);
+    let candidate = if key == normalize(previous_path) {
+        new_path.to_owned()
+    } else if key == normalize(&without_extension(previous_path)) {
+        without_extension(new_path)
+    } else if key == normalize(&stem_of(previous_path)) {
+        stem_of(new_path)
+    } else {
+        return None;
+    };
+    (candidate != name).then_some(candidate)
+}
+
+/// A relative path without its extension: `langs/kotlin.md` is `langs/kotlin`.
+fn without_extension(relative_path: &str) -> String {
+    Path::new(relative_path)
+        .with_extension("")
+        .to_string_lossy()
+        .into_owned()
+}
+
+/// The failure of a write half-way through a move, naming every file on both sides of it.
+fn stop_move(
+    cause: &str,
+    previous_path: &str,
+    new_path: &str,
+    changed: &[String],
+    untouched: &[String],
+) -> Box<dyn Error> {
+    let describe = |paths: &[String]| {
+        if paths.is_empty() {
+            "none".to_owned()
+        } else {
+            paths.join(", ")
+        }
+    };
+    format!(
+        "Move stopped: {cause}. The entry is {new_path} (was {previous_path}). Changed: {}; not changed: {}",
+        describe(changed),
+        describe(untouched)
+    )
+    .into()
+}
+
 /// What [`Vault::delete`] moved, and where it landed.
 pub struct Trashed {
     /// The path the note had, relative to the notes root.
@@ -970,6 +1135,12 @@ pub struct Moved {
     pub path: String,
     /// The path it had before, relative to the notes root.
     pub previous_path: String,
+    /// How many `[[wikilink]]` references were rewritten so they still resolve to the
+    /// notes the move relocated.
+    pub links_updated: usize,
+    /// The paths — relative to the notes root — of the notes whose references were
+    /// rewritten, sorted. A note inside the moved subtree appears at the path it has now.
+    pub updated_paths: Vec<String>,
 }
 
 /// Whether one tree entry is a folder or a Markdown note.
@@ -2193,11 +2364,14 @@ pub fn created_payload<'a>(created: &'a Created, warnings: &'a [String]) -> Payl
     })
 }
 
-/// The payload of a `move`: where the entry went and where it was.
+/// The payload of a `move`: where the entry went, where it was, and the references that
+/// followed it.
 pub fn move_payload<'a>(moved: &'a Moved, warnings: &'a [String]) -> Payload<'a> {
     Payload::Moved(MoveResponse {
         path: &moved.path,
         previous_path: &moved.previous_path,
+        links_updated: moved.links_updated,
+        updated_paths: &moved.updated_paths,
         warnings,
     })
 }
@@ -2486,11 +2660,16 @@ pub struct CreatedResponse<'a> {
     warnings: &'a [String],
 }
 
-/// The answer to `move`: where the entry went and where it was.
+/// The answer to `move`: where the entry went, where it was, and the references that
+/// followed it.
 #[derive(Serialize)]
 pub struct MoveResponse<'a> {
     path: &'a str,
     previous_path: &'a str,
+    /// How many `[[wikilink]]` references were rewritten so they still resolve.
+    links_updated: usize,
+    /// The paths of the notes whose references were rewritten, sorted.
+    updated_paths: &'a [String],
     warnings: &'a [String],
 }
 
@@ -3438,5 +3617,38 @@ Proyecto SaaS renovado.
             "notes/new-name.md"
         );
         assert_eq!(reference_after_rename("a/b/old.md", "n"), "a/b/n.md");
+    }
+
+    #[test]
+    fn a_moved_reference_keeps_the_shape_it_was_written_in() {
+        assert_eq!(
+            reference_after_move("langs/kotlin", "langs/kotlin.md", "languages/kotlin.md")
+                .unwrap(),
+            "languages/kotlin"
+        );
+        assert_eq!(
+            reference_after_move("langs/kotlin.md", "langs/kotlin.md", "languages/kotlin.md")
+                .unwrap(),
+            "languages/kotlin.md"
+        );
+        // A bare stem follows the stem, wherever the note went.
+        assert_eq!(
+            reference_after_move("kotlin", "langs/kotlin.md", "languages/kotlin-jvm.md")
+                .unwrap(),
+            "kotlin-jvm"
+        );
+        // A name the move did not change — the title, or the same stem on a folder move —
+        // has nothing to rewrite.
+        assert_eq!(
+            reference_after_move("kotlin", "langs/kotlin.md", "languages/kotlin.md"),
+            None
+        );
+        // A name that never named the note by a path or a stem is not touched. Matching is
+        // the normalized one the graph itself resolves with, so `Kotlin` names the stem
+        // `kotlin` exactly as `[[Kotlin]]` resolves today.
+        assert_eq!(
+            reference_after_move("spring", "langs/kotlin.md", "languages/kotlin.md"),
+            None
+        );
     }
 }

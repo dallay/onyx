@@ -57,7 +57,7 @@ Un destino puede ser un ID, un nombre de nota o una ruta relativa a la raíz de 
 
 ## Salida JSON
 
-La bandera global `--json` sustituye el texto por un objeto JSON de una sola línea, pensado para un cliente de escritorio que consume el motor por un subproceso. Funciona con `check`, `list`, `search`, `graph`, `graph-all`, `layout`, `shared`, `backlinks`, `show`, `rename`, `delete`, `tree`, `new-note`, `new-folder`, `move` y `trash`; `new` y `edit` no la usan, y `serve` la acepta pero la ignora porque su salida ya es JSON. En `rename` y `delete` el objeto es el mismo que responde el protocolo: `rename` publica además `previous_path`, `rewritten` y `rewritten_paths`, y el aviso de enlaces rotos viaja dentro de `broken_links` en vez de por la salida de error. Sin la bandera, cada comando imprime exactamente lo mismo que antes, incluidos los avisos `Warning:` en la salida de error.
+La bandera global `--json` sustituye el texto por un objeto JSON de una sola línea, pensado para un cliente de escritorio que consume el motor por un subproceso. Funciona con `check`, `list`, `search`, `graph`, `graph-all`, `layout`, `shared`, `backlinks`, `show`, `rename`, `delete`, `tree`, `new-note`, `new-folder`, `move` y `trash`; `new` y `edit` no la usan, y `serve` la acepta pero la ignora porque su salida ya es JSON. En `rename` y `delete` el objeto es el mismo que responde el protocolo: `rename` publica además `previous_path`, `rewritten` y `rewritten_paths`, y el aviso de enlaces rotos viaja dentro de `broken_links` en vez de por la salida de error, y `move` publica además `links_updated` y `updated_paths` (ver más abajo). Sin la bandera, cada comando imprime exactamente lo mismo que antes, incluidos los avisos `Warning:` en la salida de error.
 
 Una nota se serializa como `{id, title, kind, path, tags}`: `id` vale `null` si el frontmatter no declara ninguno y `path` es la ruta relativa a la raíz de notas, con `/` como separador. Todas las respuestas llevan `warnings` en el nivel superior, así que un cliente ve los destinos que faltan o son ambiguos en un solo sitio. Con `--json` no se escribe ninguna línea `Warning:`; los errores de resolución siguen saliendo en la salida de error con el mismo código de salida que el modo de texto. Una raíz de notas ausente o que no es un directorio también es un fallo en este modo: no se imprime ningún objeto en la salida estándar, el mensaje sale en la salida de error y el código de salida no es cero.
 
@@ -73,7 +73,7 @@ Una nota se serializa como `{id, title, kind, path, tags}`: `id` vale `null` si 
 | `tree` | `{entries, warnings}`, y cada entrada es `{kind, path}`: `folder` o `note`, con la ruta relativa a la raíz de notas, ordenada por ruta |
 | `new-note` | la nota en la forma de `show`, porque el archivo acaba de escribirse y no lleva frontmatter |
 | `new-folder` | `{path, warnings}`, con la ruta relativa a la raíz de notas |
-| `move` | `{path, previous_path, warnings}`, con la ruta que la entrada tiene ahora y la que tenía |
+| `move` | `{path, previous_path, links_updated, updated_paths, warnings}`, con la ruta que la entrada tiene ahora, la que tenía, cuántas referencias `[[...]]` se reescribieron y en qué notas |
 | `trash` | `{path, trashed, warnings}`, con la ruta que tenía la entrada y el camino absoluto donde la papelera del sistema la dejó |
 | `graph-all` | `{nodes, predicates, edges, warnings}`, el vault entero sin repetir ninguna nota (ver abajo) |
 | `layout` | `{points, nodes, offset, converged, tolerance, movement, seed, millis}`, las posiciones del dibujo |
@@ -225,9 +225,13 @@ Estos cinco comandos gestionan la jerarquía del vault por ruta, igual que el ex
 
 `move <ruta> <ruta-nueva>` mueve o renombra una nota o una carpeta —con todo lo que cuelga de ella— a la ruta nueva. El movimiento es un `rename` del sistema de archivos, nunca una copia: los bytes de cada archivo que se mueve son exactamente los que eran, frontmatter incluido. Una ruta destino que ya esté ocupada se rechaza, y también una destino fuera de la raíz de notas; un movimiento que no puede hacerse deja el origen donde estaba. Mover una nota fuera de su carpeta deja la carpeta en el sitio, como carpeta vacía.
 
+Como el `rename` de Obsidian (`fileManager.renameFile`), el movimiento reescribe cada `[[wikilink]]` que resolvía a una de las notas que se movieron, en la nota que lo escribió, de modo que los enlaces siguen apuntando a la nota después del cambio. La reescritura es la misma edición de texto que hace `rename`: sólo cambia el nombre dentro de los corchetes —la forma `[[ruta]]`, la forma `[[ruta|alias]]` y la forma con `.md` conservan la suya—, los bloques de código cercado y el código en línea se dejan como estaban, y todo lo demás de la nota que apunta, frontmatter incluido, queda byte a byte como era. Una referencia que sigue nombrando a su nota sin reescribirse —una que dice el título, o el nombre del archivo de una nota que no cambia de nombre— no se toca, y tampoco una que apuntaba a otra nota o a ninguna. Si la nota se movió dentro de una carpeta movida, se reescribe en el sitio al que llegó. En el modo de texto el comando imprime `Updated N links in M notes.` cuando la reescritura tocó alguna nota; con `--json` y en el protocolo el recuento viaja en `links_updated` y las notas reescritas, con la ruta que tienen ahora, en `updated_paths`.
+
+Si la reescritura de los enlaces se corta a mitad —un fallo de escritura, por ejemplo— el error lo dice: `Move stopped: …`, con las notas ya reescritas y las que quedaron como estaban, y el subárbol movido se queda donde el movimiento lo puso.
+
 `trash <ruta>` manda una nota o una carpeta a la papelera del sistema operativo, nunca a un borrado permanente. En macOS el archivo se manda en el propio proceso por `NSFileManager trashItemAtURL:resultingItemURL:error:`, y el comando imprime el camino absoluto donde la papelera lo dejó. En plataformas sin papelera del sistema el pedido se rechaza con `Error: Cannot move ... to the OS trash: this platform has no OS trash, and Onyx never deletes a note permanently`, y el archivo queda exactamente donde estaba: Onyx nunca borra una nota permanentemente. La papelera del vault que usa `delete` (`.trash`, dentro del vault) es otra cosa: `trash` manda el archivo fuera del vault, así que desaparece del árbol, del grafo y de la búsqueda en la misma respuesta.
 
-Tras cada operación que toca el disco —crear, mover, mandar a la papelera— el índice se invalida y el vault se releen, así que la siguiente consulta (`list`, `tree`, `backlinks`) ve el vault como quedó. El frontmatter de las notas que la operación no toca queda byte a byte como estaba: estas operaciones tocan archivos, no contenidos.
+Tras cada operación que toca el disco —crear, mover, mandar a la papelera— el índice se invalida y el vault se releen, así que la siguiente consulta (`list`, `tree`, `backlinks`) ve el vault como quedó. El frontmatter de las notas que la operación toca queda byte a byte como estaba; en `move`, además, las notas cuyos enlaces siguen a la que se movió sólo cambian en los bytes del enlace, exactamente como en `rename`.
 
 ## Servidor local
 
@@ -311,15 +315,17 @@ Los cinco comandos de estructura del vault están en el protocolo, con el mismo 
 {"id": 23, "cmd": "new-folder", "path": "projects/archive"}
 ```
 
-`move` mueve la nota o la carpeta —con su subárbol— y responde con `{path, previous_path, warnings}`:
+`move` mueve la nota o la carpeta —con su subárbol— y responde con `{path, previous_path, links_updated, updated_paths, warnings}`:
 
 ```json
 {"id": 24, "cmd": "move", "path": "projects/plan.md", "new_path": "projects/archive/plan.md"}
 ```
 
 ```json
-{"id": 24, "ok": true, "result": {"path": "projects/archive/plan.md", "previous_path": "projects/plan.md", "warnings": []}}
+{"id": 24, "ok": true, "result": {"path": "projects/archive/plan.md", "previous_path": "projects/plan.md", "links_updated": 2, "updated_paths": ["reader.md"], "warnings": []}}
 ```
+
+`links_updated` cuenta las referencias `[[...]]` que se reescribieron para que siguieran resolviendo a lo que se movió, y `updated_paths` lista las notas reescritas, ordenadas, con la ruta relativa a la raíz de notas que tienen ahora —una nota dentro del subárbol movido aparece donde llegó. Un movimiento sobre la ruta que la entrada ya tiene responde con los contadores a cero y no toca nada.
 
 `trash` manda la nota o la carpeta a la papelera del sistema operativo y responde con `{path, trashed, warnings}`, donde `trashed` es el camino absoluto donde la papelera lo dejó. En macOS la papelera del sistema se usa en el propio proceso; en una plataforma sin papelera la respuesta es `ok: false` con el motivo —Onyx nunca borra permanentemente— y nada se mueve.
 
