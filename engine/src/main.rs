@@ -2,8 +2,9 @@ use clap::{Parser, Subcommand, ValueEnum};
 use onyx_cli::layout::{DEFAULT_MAX_ITERATIONS, DEFAULT_SEED, DEFAULT_TOLERANCE};
 use onyx_cli::{
     Direction as FilterDirection, Edge, Frontmatter, Graph, LayoutOptions, Note, Query, Relation,
-    Result, Selection, Session, Vault, broken_links_note, create_note_at, delete_payload,
-    layout_payload, notes_path, payload, rename_payload, select, set_body, vault_graph_payload,
+    Result, Selection, Session, TreeKind, Vault, broken_links_note, create_note_at,
+    created_payload, delete_payload, layout_payload, move_payload, notes_path, payload,
+    rename_payload, select, set_body, tree_payload, vault_graph_payload,
 };
 use serde::Serialize;
 use std::io::{BufRead, Read, Write};
@@ -60,6 +61,16 @@ enum Action {
     Rename { note: String, title: String },
     /// Move a note to <vault>/.trash, keeping the file's bytes; never deletes it permanently.
     Delete { note: String },
+    /// Print the vault structure: every folder and Markdown note, recursively, sorted by path.
+    Tree,
+    /// Create an empty Markdown note at a vault-relative path, creating its folders on the way.
+    NewNote { path: String },
+    /// Create a folder at a vault-relative path, refusing when something is already there.
+    NewFolder { path: String },
+    /// Move a note or a folder — with its subtree — to a new vault-relative path.
+    Move { path: String, new_path: String },
+    /// Send a note or folder to the OS trash; on platforms without one it is refused.
+    Trash { path: String },
     /// List notes, optionally filtering by type.
     List {
         #[arg(long = "type")]
@@ -180,6 +191,13 @@ fn run(cli: Cli) -> Result<()> {
             return rename_at(&workspace, &notes_root, note, title, json);
         }
         Action::Delete { note } => return delete_at(&workspace, &notes_root, note, json),
+        Action::Tree => return tree_at(&workspace, &notes_root, json),
+        Action::NewNote { path } => return new_note_at(&workspace, &notes_root, path, json),
+        Action::NewFolder { path } => return new_folder_at(&workspace, &notes_root, path, json),
+        Action::Move { path, new_path } => {
+            return move_at(&workspace, &notes_root, path, new_path, json);
+        }
+        Action::Trash { path } => return trash_at(&workspace, &notes_root, path, json),
         _ => {}
     }
 
@@ -203,7 +221,12 @@ fn run(cli: Cli) -> Result<()> {
         Action::Edit { note, editor } => {
             return edit(&workspace, &notes_root, &graph, &note, editor);
         }
-        Action::New { .. } | Action::Serve | Action::Rename { .. } | Action::Delete { .. } => {
+        Action::New { .. } | Action::Serve | Action::Rename { .. } | Action::Delete { .. }
+        | Action::Tree { .. }
+        | Action::NewNote { .. }
+        | Action::NewFolder { .. }
+        | Action::Move { .. }
+        | Action::Trash { .. } => {
             unreachable!()
         }
         Action::Show { note } => run_query(&graph, Query::Show { note }, json),
@@ -335,6 +358,84 @@ fn rename_at(
 fn delete_at(workspace: &Path, notes_root: &Path, note: &str, json: bool) -> Result<()> {
     let mut vault = Vault::at(workspace, notes_root);
     let trashed = vault.delete(note)?;
+    if json {
+        return emit(&delete_payload(vault.graph(), &trashed));
+    }
+    println!("{}", trashed.trashed);
+    Ok(())
+}
+
+/// Print the vault structure, one line per folder and note, in the sorted order the JSON publishes.
+fn tree_at(workspace: &Path, notes_root: &Path, json: bool) -> Result<()> {
+    let mut vault = Vault::at(workspace, notes_root);
+    let listing = vault.tree()?;
+    if json {
+        return emit(&tree_payload(&listing, vault.graph().warnings.as_slice()));
+    }
+    for warning in vault.graph().warnings.clone() {
+        eprintln!("Warning: {warning}");
+    }
+    for entry in &listing.entries {
+        let kind = match entry.kind {
+            TreeKind::Folder => "folder",
+            TreeKind::Note => "note",
+        };
+        println!("{kind}  {}", entry.path);
+    }
+    Ok(())
+}
+
+/// Create an empty note at a vault-relative path and print the path the note has now.
+fn new_note_at(workspace: &Path, notes_root: &Path, path: &str, json: bool) -> Result<()> {
+    let mut vault = Vault::at(workspace, notes_root);
+    let created = vault.new_note(path)?;
+    if json {
+        let index = vault
+            .graph()
+            .notes
+            .iter()
+            .position(|note| note.relative_path == created.path)
+            .ok_or_else(|| format!("the new note {} is missing from the vault", created.path))?;
+        let note = &vault.graph().notes[index];
+        return emit(&payload(vault.graph(), Selection::Show(note)));
+    }
+    println!("{}", created.path);
+    Ok(())
+}
+
+/// Create a folder at a vault-relative path and print the path the folder has now.
+fn new_folder_at(workspace: &Path, notes_root: &Path, path: &str, json: bool) -> Result<()> {
+    let mut vault = Vault::at(workspace, notes_root);
+    let created = vault.new_folder(path)?;
+    if json {
+        return emit(&created_payload(&created, vault.graph().warnings.as_slice()));
+    }
+    println!("{}", created.path);
+    Ok(())
+}
+
+/// Move a note or a folder and print the path it has now.
+fn move_at(
+    workspace: &Path,
+    notes_root: &Path,
+    path: &str,
+    new_path: &str,
+    json: bool,
+) -> Result<()> {
+    let mut vault = Vault::at(workspace, notes_root);
+    let moved = vault.move_path(path, new_path)?;
+    if json {
+        return emit(&move_payload(&moved, vault.graph().warnings.as_slice()));
+    }
+    println!("{}", moved.path);
+    Ok(())
+}
+
+/// Send a note or folder to the OS trash and print where it landed, absolute, because it
+/// left the vault.
+fn trash_at(workspace: &Path, notes_root: &Path, path: &str, json: bool) -> Result<()> {
+    let mut vault = Vault::at(workspace, notes_root);
+    let trashed = vault.trash_path(path)?;
     if json {
         return emit(&delete_payload(vault.graph(), &trashed));
     }

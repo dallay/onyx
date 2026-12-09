@@ -57,7 +57,7 @@ Un destino puede ser un ID, un nombre de nota o una ruta relativa a la raíz de 
 
 ## Salida JSON
 
-La bandera global `--json` sustituye el texto por un objeto JSON de una sola línea, pensado para un cliente de escritorio que consume el motor por un subproceso. Funciona con `check`, `list`, `search`, `graph`, `graph-all`, `layout`, `shared`, `backlinks`, `show`, `rename` y `delete`; `new` y `edit` no la usan, y `serve` la acepta pero la ignora porque su salida ya es JSON. En `rename` y `delete` el objeto es el mismo que responde el protocolo: `rename` publica además `previous_path`, `rewritten` y `rewritten_paths`, y el aviso de enlaces rotos viaja dentro de `broken_links` en vez de por la salida de error. Sin la bandera, cada comando imprime exactamente lo mismo que antes, incluidos los avisos `Warning:` en la salida de error.
+La bandera global `--json` sustituye el texto por un objeto JSON de una sola línea, pensado para un cliente de escritorio que consume el motor por un subproceso. Funciona con `check`, `list`, `search`, `graph`, `graph-all`, `layout`, `shared`, `backlinks`, `show`, `rename`, `delete`, `tree`, `new-note`, `new-folder`, `move` y `trash`; `new` y `edit` no la usan, y `serve` la acepta pero la ignora porque su salida ya es JSON. En `rename` y `delete` el objeto es el mismo que responde el protocolo: `rename` publica además `previous_path`, `rewritten` y `rewritten_paths`, y el aviso de enlaces rotos viaja dentro de `broken_links` en vez de por la salida de error. Sin la bandera, cada comando imprime exactamente lo mismo que antes, incluidos los avisos `Warning:` en la salida de error.
 
 Una nota se serializa como `{id, title, kind, path, tags}`: `id` vale `null` si el frontmatter no declara ninguno y `path` es la ruta relativa a la raíz de notas, con `/` como separador. Todas las respuestas llevan `warnings` en el nivel superior, así que un cliente ve los destinos que faltan o son ambiguos en un solo sitio. Con `--json` no se escribe ninguna línea `Warning:`; los errores de resolución siguen saliendo en la salida de error con el mismo código de salida que el modo de texto. Una raíz de notas ausente o que no es un directorio también es un fallo en este modo: no se imprime ningún objeto en la salida estándar, el mensaje sale en la salida de error y el código de salida no es cero.
 
@@ -70,6 +70,11 @@ Una nota se serializa como `{id, title, kind, path, tags}`: `id` vale `null` si 
 | `backlinks` | `{backlinks, warnings}`, y cada entrada es `{source, predicate}`: la nota que apunta y la relación con la que lo hace |
 | `rename` | la nota en la forma de `show` más `previous_path` (la ruta que tenía), `rewritten` y `rewritten_paths` (las notas reescritas) y `broken_links` |
 | `delete` | `{path, trashed, warnings}`, con la ruta que tenía la nota y la de la papelera relativa al vault |
+| `tree` | `{entries, warnings}`, y cada entrada es `{kind, path}`: `folder` o `note`, con la ruta relativa a la raíz de notas, ordenada por ruta |
+| `new-note` | la nota en la forma de `show`, porque el archivo acaba de escribirse y no lleva frontmatter |
+| `new-folder` | `{path, warnings}`, con la ruta relativa a la raíz de notas |
+| `move` | `{path, previous_path, warnings}`, con la ruta que la entrada tiene ahora y la que tenía |
+| `trash` | `{path, trashed, warnings}`, con la ruta que tenía la entrada y el camino absoluto donde la papelera del sistema la dejó |
 | `graph-all` | `{nodes, predicates, edges, warnings}`, el vault entero sin repetir ninguna nota (ver abajo) |
 | `layout` | `{points, nodes, offset, converged, tolerance, movement, seed, millis}`, las posiciones del dibujo |
 
@@ -112,7 +117,7 @@ El protocolo acepta además tandas: `{"cmd": "layout", "seed": 1, "iterations": 
 
 Defectos conocidos de la simulación, medidos y no supuestos: una imagen grande no llega al equilibrio de fuerzas —queda tensión interna congelada por el enfriamiento— y el criterio de parada es por lo tanto el movimiento, no el equilibrio; y `LayoutResponse.movement` mide lo que se movió, no la fuerza que queda, precisamente porque la fuerza que queda nunca llega a cero en un grafo real.
 
-Los comandos del protocolo (`create`, `set-body`, `set-property`, `rename` y `delete`) no existen como subcomandos de la CLI: se piden por `serve` o por `Session`.
+Los comandos `tree`, `new-note`, `new-folder`, `move` y `trash` existen en las dos superficies: como subcomandos de la CLI y en el protocolo (ver [La estructura del vault](#la-estructura-del-vault-tree-new-note-new-folder-move-y-trash)). Los comandos del protocolo que quedan sin subcomando (`create`, `set-body`, `set-property`) se piden por `serve` o por `Session`.
 
 ```sh
 ./target/debug/onyx -w examples/profile-tailors --notes-root notes --json check
@@ -195,6 +200,35 @@ Una nota sin `title` en el frontmatter no recibe la clave: su título es el nomb
 
 Se rechazan las rutas que se salen de la raíz de notas y una raíz de notas que quede fuera del vault, porque mover una nota a un vault del que no salió no es un borrado. Con `--json`, los dos comandos publican el mismo objeto que el protocolo (ver más abajo).
 
+## La estructura del vault: `tree`, `new-note`, `new-folder`, `move` y `trash`
+
+Estos cinco comandos gestionan la jerarquía del vault por ruta, igual que el explorador de archivos de Obsidian, y existen en la CLI y en el protocolo. Las rutas que piden y contestan son relativas a la raíz de notas, con `/` como separador, y siguen las mismas reglas que el resto del motor: una ruta que se sale de la raíz de notas, que trepa con `.` o `..`, que lleva un componente oculto —todo lo que empieza por punto es invisible para el indexador— o que lleva un carácter de control se rechaza antes de tocar nada.
+
+`tree` devuelve la estructura completa: carpetas y notas Markdown, recursivamente, como una lista plana ordenada por ruta. Una carpeta vacía forma parte de la estructura —es una carpeta donde se puede crear una nota—; las entradas ocultas, los archivos que no son `.md` y la papelera `.trash` no lo son, exactamente igual que el indexador ve el vault:
+
+```sh
+./target/debug/onyx -w /tmp/onyx-demo tree
+# note  kotlin.md
+# folder  projects
+# note  projects/plan.md
+
+./target/debug/onyx -w /tmp/onyx-demo --json tree
+```
+
+```json
+{"entries": [{"kind": "folder", "path": "projects"}, {"kind": "note", "path": "kotlin.md"}], "warnings": []}
+```
+
+`new-note <ruta>` crea una nota Markdown vacía en la ruta pedida y crea las carpetas que falten por el camino. Nada se inventa para ella: es un archivo vacío, sin título y sin frontmatter, así que su título es el nombre del archivo. Una ruta que un archivo ya ocupa se rechaza, y nada se sobrescribe nunca. La ruta tiene que acabar en `.md`.
+
+`new-folder <ruta>` crea la carpeta pedida, también creando las de arriba, y rechaza una ruta que un archivo o una carpeta ya ocupen.
+
+`move <ruta> <ruta-nueva>` mueve o renombra una nota o una carpeta —con todo lo que cuelga de ella— a la ruta nueva. El movimiento es un `rename` del sistema de archivos, nunca una copia: los bytes de cada archivo que se mueve son exactamente los que eran, frontmatter incluido. Una ruta destino que ya esté ocupada se rechaza, y también una destino fuera de la raíz de notas; un movimiento que no puede hacerse deja el origen donde estaba. Mover una nota fuera de su carpeta deja la carpeta en el sitio, como carpeta vacía.
+
+`trash <ruta>` manda una nota o una carpeta a la papelera del sistema operativo, nunca a un borrado permanente. En macOS el archivo se manda en el propio proceso por `NSFileManager trashItemAtURL:resultingItemURL:error:`, y el comando imprime el camino absoluto donde la papelera lo dejó. En plataformas sin papelera del sistema el pedido se rechaza con `Error: Cannot move ... to the OS trash: this platform has no OS trash, and Onyx never deletes a note permanently`, y el archivo queda exactamente donde estaba: Onyx nunca borra una nota permanentemente. La papelera del vault que usa `delete` (`.trash`, dentro del vault) es otra cosa: `trash` manda el archivo fuera del vault, así que desaparece del árbol, del grafo y de la búsqueda en la misma respuesta.
+
+Tras cada operación que toca el disco —crear, mover, mandar a la papelera— el índice se invalida y el vault se releen, así que la siguiente consulta (`list`, `tree`, `backlinks`) ve el vault como quedó. El frontmatter de las notas que la operación no toca queda byte a byte como estaba: estas operaciones tocan archivos, no contenidos.
+
 ## Servidor local
 
 El comando `set-body` también existe en el protocolo. Escribe el cuerpo y responde con la nota tal como queda, con la misma forma que `show`, de modo que un cliente no necesita una segunda petición después de guardar:
@@ -257,6 +291,44 @@ El archivo conserva sus bytes; solo cambia de sitio. La nota desaparece del árb
 
 Un título vacío, un título que no deja nada con lo que nombrar el archivo, un título que empieza por un punto, un `type` en blanco, unos `tags` que no son un array de cadenas o una petición sin `title` responden `ok: false` con el motivo y no crean ningún archivo. Un título repetido no es un problema: la segunda nota se llama `<nombre> 1.md` en vez de pisar a la primera, así que dos notas pueden llamarse igual y cada una conserva su propia ruta. La respuesta es el archivo que acaba de escribirse — `id`, `title`, `kind`, `path`, `tags`, `source`, `links`, `frontmatter` y `warnings` —, no una suposición de lo que contendrá.
 
+### La estructura del vault por el protocolo
+
+Los cinco comandos de estructura del vault están en el protocolo, con el mismo payload que `--json` publica en la CLI:
+
+```json
+{"id": 21, "cmd": "tree"}
+```
+
+```json
+{"id": 21, "ok": true, "result": {"entries": [{"kind": "folder", "path": "projects"},
+  {"kind": "note", "path": "projects/plan.md"}], "warnings": []}}
+```
+
+`new-note` crea la nota vacía —creando sus carpetas— y responde con ella en la misma forma que `show`, así que el cliente no necesita una segunda petición después de crearla; `new-folder` responde `{path, warnings}`:
+
+```json
+{"id": 22, "cmd": "new-note", "path": "projects/ideas/hoy.md"}
+{"id": 23, "cmd": "new-folder", "path": "projects/archive"}
+```
+
+`move` mueve la nota o la carpeta —con su subárbol— y responde con `{path, previous_path, warnings}`:
+
+```json
+{"id": 24, "cmd": "move", "path": "projects/plan.md", "new_path": "projects/archive/plan.md"}
+```
+
+```json
+{"id": 24, "ok": true, "result": {"path": "projects/archive/plan.md", "previous_path": "projects/plan.md", "warnings": []}}
+```
+
+`trash` manda la nota o la carpeta a la papelera del sistema operativo y responde con `{path, trashed, warnings}`, donde `trashed` es el camino absoluto donde la papelera lo dejó. En macOS la papelera del sistema se usa en el propio proceso; en una plataforma sin papelera la respuesta es `ok: false` con el motivo —Onyx nunca borra permanentemente— y nada se mueve.
+
+```json
+{"id": 25, "cmd": "trash", "path": "projects/archive/plan.md"}
+```
+
+Una ruta que trepa fuera de la raíz de notas, que lleva un componente oculto o de control, que no acaba en `.md` para `new-note`, o un destino ya ocupado para `new-note`, `new-folder` y `move` responden `ok: false` con el motivo y no tocan nada.
+
 
 `onyx serve` atiende un cliente de escritorio sin volver a leer el espacio en cada consulta. El proceso vive hasta que se cierra su entrada estándar y entonces termina con código 0. El protocolo es JSON por líneas: cada línea de la entrada es una petición y genera exactamente una línea de respuesta, en el mismo orden. Por la salida estándar solo salen respuestas; los diagnósticos van a la salida de error.
 
@@ -266,7 +338,7 @@ La raíz de notas se valida al arrancar, antes de leer la primera petición. Si 
 ./target/debug/onyx -w examples/profile-tailors --notes-root notes serve
 ```
 
-Una petición es un objeto con `id`, `cmd` y los parámetros del comando: `query`, para `search`; `note`, para `show`, `graph`, `backlinks`, `rename` y `delete`; `left` y `right`, para `shared`; `title`, `type`, `tags` y `body`, para `create`; `title`, además, para `rename`; y `type`, `predicate` y `direction`, como filtros opcionales. Los nombres repiten los de la CLI. El campo `id` admite cualquier valor JSON y se devuelve sin cambios, para que el cliente pueda emparejar cada respuesta con su petición:
+Una petición es un objeto con `id`, `cmd` y los parámetros del comando: `query`, para `search`; `note`, para `show`, `graph`, `backlinks`, `rename` y `delete`; `path`, para `new-note`, `new-folder`, `move` y `trash`; `path` y `new_path`, para `move`; `left` y `right`, para `shared`; `title`, `type`, `tags` y `body`, para `create`; `title`, además, para `rename`; y `type`, `predicate` y `direction`, como filtros opcionales. Los nombres repiten los de la CLI. El campo `id` admite cualquier valor JSON y se devuelve sin cambios, para que el cliente pueda emparejar cada respuesta con su petición:
 
 ```json
 {"id": 7, "cmd": "graph", "note": "Kotlin", "direction": "incoming"}

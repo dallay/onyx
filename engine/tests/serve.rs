@@ -191,7 +191,7 @@ fn every_command_answers_one_round_trip_with_the_same_payload_as_the_json_cli() 
     let root = dir.path();
     let mut server = Server::open(root);
 
-    let cases: [(Value, &[&str]); 8] = [
+    let cases: [(Value, &[&str]); 9] = [
         (json!({"id": 1, "cmd": "check"}), &["check"]),
         (
             json!({"id": "dos", "cmd": "list", "type": "Technology"}),
@@ -240,6 +240,7 @@ fn every_command_answers_one_round_trip_with_the_same_payload_as_the_json_cli() 
             json!({"id": "ultimo", "cmd": "backlinks", "note": "Kotlin"}),
             &["backlinks", "Kotlin"],
         ),
+        (json!({"id": 6, "cmd": "tree"}), &["tree"]),
     ];
 
     for (request, args) in cases {
@@ -648,6 +649,436 @@ impl Server {
         self.send_raw(line);
         self.read_line()
     }
+}
+
+/// A vault with nested folders, an empty folder, a file that is not a note and hidden
+/// entries: exactly the shapes the tree has to tell apart.
+fn nested_vault() -> tempfile::TempDir {
+    let dir = tempdir().unwrap();
+    note_file(dir.path(), "kotlin.md", KOTLIN);
+    note_file(dir.path(), "cortex.md", CORTEX);
+    note_file(dir.path(), "projects/README.md", "# Proyectos\n");
+    note_file(
+        dir.path(),
+        "projects/2024/plan.md",
+        "---\ntitle: Plan\n---\n\nCuerpo del plan.\n",
+    );
+    fs::create_dir_all(dir.path().join("projects/empty")).unwrap();
+    fs::write(dir.path().join("notas.txt"), "No es una nota.\n").unwrap();
+    fs::create_dir_all(dir.path().join(".hidden")).unwrap();
+    fs::write(dir.path().join(".hidden/secret.md"), "Oculta.\n").unwrap();
+    dir
+}
+
+#[test]
+fn tree_lists_folders_and_notes_of_a_nested_vault_in_a_deterministic_order() {
+    let dir = nested_vault();
+    let root = dir.path();
+    let mut server = Server::open(root);
+
+    let response = server.request(json!({"id": 1, "cmd": "tree"}));
+    assert_eq!(response["id"], 1);
+    assert_eq!(response["ok"], true, "{response}");
+    assert_eq!(
+        response["result"]["entries"],
+        json!([
+            {"kind": "note", "path": "cortex.md"},
+            {"kind": "note", "path": "kotlin.md"},
+            {"kind": "folder", "path": "projects"},
+            {"kind": "folder", "path": "projects/2024"},
+            {"kind": "note", "path": "projects/2024/plan.md"},
+            {"kind": "note", "path": "projects/README.md"},
+            {"kind": "folder", "path": "projects/empty"},
+        ]),
+        "folders, notes, nested folders and empty folders, sorted by path: {response}"
+    );
+    assert_eq!(response["result"]["warnings"], json!([]));
+
+    // The same payload the protocol publishes is what `--json` prints.
+    assert_eq!(response["result"], cli_json(root, &["tree"]));
+
+    // A second tree over the same vault answers identically: the order is not the walk's.
+    let again = server.request(json!({"id": 2, "cmd": "tree"}));
+    assert_eq!(again["result"]["entries"], response["result"]["entries"]);
+
+    let (status, stderr, stray) = server.close();
+    assert!(status.success());
+    assert_eq!(stderr, "");
+    assert_eq!(stray, "");
+}
+
+#[test]
+fn new_note_creates_parent_folders_and_refuses_to_overwrite() {
+    let workspace = tempdir().unwrap();
+    let notes = workspace.path().join("notes");
+    fs::create_dir_all(&notes).unwrap();
+    let mut server = Server::open_with_notes_root(workspace.path(), "notes");
+
+    let created = server.request(json!({
+        "id": 1, "cmd": "new-note", "path": "projects/ideas/primera.md"
+    }));
+    assert_eq!(created["ok"], true, "{created}");
+    assert_eq!(created["result"]["path"], "projects/ideas/primera.md");
+    assert_eq!(created["result"]["title"], "primera");
+    assert_eq!(created["result"]["id"], Value::Null, "no id is invented");
+    assert_eq!(created["result"]["source"], "", "a new note is empty");
+    let path = notes.join("projects/ideas/primera.md");
+    assert!(path.is_file(), "the missing parent folders were created");
+    assert_eq!(
+        fs::read(&path).unwrap().len(),
+        0,
+        "the note is an empty file, so no byte is invented"
+    );
+
+    // The same path again is refused, and the file is exactly what it was.
+    let again = server.request(json!({
+        "id": 2, "cmd": "new-note", "path": "projects/ideas/primera.md"
+    }));
+    assert_eq!(again["ok"], false, "{again}");
+    assert!(
+        again["error"]
+            .as_str()
+            .unwrap()
+            .contains("already exists"),
+        "{again}"
+    );
+    assert_eq!(fs::read(&path).unwrap().len(), 0, "{path:?} is untouched");
+
+    // A path that climbs out of the notes root is refused, like every vault path.
+    let escape = server.request(json!({
+        "id": 3, "cmd": "new-note", "path": "../outside.md"
+    }));
+    assert_eq!(escape["ok"], false, "{escape}");
+    assert!(
+        escape["error"]
+            .as_str()
+            .unwrap()
+            .contains(". or .."),
+        "{escape}"
+    );
+
+    // A hidden component is a file the indexer would never read back.
+    let hidden = server.request(json!({
+        "id": 4, "cmd": "new-note", "path": "projects/.oculta.md"
+    }));
+    assert_eq!(hidden["ok"], false, "{hidden}");
+
+    // A note is a Markdown file: a path without the extension is refused.
+    let without_extension = server.request(json!({
+        "id": 5, "cmd": "new-note", "path": "projects/sin extension"
+    }));
+    assert_eq!(without_extension["ok"], false, "{without_extension}");
+    assert!(
+        without_extension["error"]
+            .as_str()
+            .unwrap()
+            .contains(".md"),
+        "{without_extension}"
+    );
+
+    // Only the parents of the one accepted note exist.
+    assert_eq!(
+        files_under(notes.as_path()),
+        vec!["projects/ideas/primera.md".to_owned()],
+        "refused requests must not leave anything behind"
+    );
+
+    let (status, _, _) = server.close();
+    assert!(status.success(), "refused requests never end the session");
+}
+
+#[test]
+fn new_folder_creates_a_folder_and_refuses_a_duplicate_or_a_file() {
+    let workspace = tempdir().unwrap();
+    let root = workspace.path();
+    note_file(root, "kotlin.md", KOTLIN);
+    let mut server = Server::open(root);
+
+    let created = server.request(json!({
+        "id": 1, "cmd": "new-folder", "path": "projects/archive/2025"
+    }));
+    assert_eq!(created["ok"], true, "{created}");
+    assert_eq!(created["result"]["path"], "projects/archive/2025");
+    assert!(root.join("projects/archive/2025").is_dir());
+
+    let again = server.request(json!({
+        "id": 2, "cmd": "new-folder", "path": "projects/archive/2025"
+    }));
+    assert_eq!(again["ok"], false, "{again}");
+    assert!(
+        again["error"]
+            .as_str()
+            .unwrap()
+            .contains("already exists"),
+        "{again}"
+    );
+
+    // A path a note already occupies is not a folder, and the note is untouched.
+    let occupied = server.request(json!({"id": 3, "cmd": "new-folder", "path": "kotlin.md"}));
+    assert_eq!(occupied["ok"], false, "{occupied}");
+    assert_eq!(fs::read_to_string(root.join("kotlin.md")).unwrap(), KOTLIN);
+
+    let (status, _, _) = server.close();
+    assert!(status.success());
+}
+
+#[test]
+fn move_renames_notes_and_folder_subtrees_and_refuses_collisions_and_escapes() {
+    let dir = nested_vault();
+    let root = dir.path();
+    let mut server = Server::open(root);
+
+    // A note moves with a new name and a new folder in one request.
+    let note = server.request(json!({
+        "id": 1, "cmd": "move", "path": "kotlin.md", "new_path": "languages/kotlin.md"
+    }));
+    assert_eq!(note["ok"], true, "{note}");
+    assert_eq!(note["result"]["path"], "languages/kotlin.md");
+    assert_eq!(note["result"]["previous_path"], "kotlin.md");
+    assert!(
+        !root.join("kotlin.md").exists(),
+        "the note left its old path"
+    );
+    assert_eq!(
+        fs::read_to_string(root.join("languages/kotlin.md")).unwrap(),
+        KOTLIN,
+        "the bytes of the note are exactly what they were"
+    );
+    let listed = server.request(json!({"id": 2, "cmd": "show", "note": "languages/kotlin"}));
+    assert_eq!(listed["ok"], true, "{listed}");
+
+    // A folder moves with everything under it.
+    let folder = server.request(json!({
+        "id": 3, "cmd": "move", "path": "projects/2024", "new_path": "archive"
+    }));
+    assert_eq!(folder["ok"], true, "{folder}");
+    assert_eq!(folder["result"]["path"], "archive");
+    assert_eq!(folder["result"]["previous_path"], "projects/2024");
+    assert_eq!(
+        fs::read_to_string(root.join("archive/plan.md")).unwrap(),
+        "---\ntitle: Plan\n---\n\nCuerpo del plan.\n",
+        "the subtree moved with its bytes intact"
+    );
+    assert!(!root.join("projects/2024").exists());
+
+    // A collision is refused, and both sides stay where they were.
+    let collision = server.request(json!({
+        "id": 4, "cmd": "move", "path": "cortex.md", "new_path": "languages/kotlin.md"
+    }));
+    assert_eq!(collision["ok"], false, "{collision}");
+    assert!(
+        collision["error"]
+            .as_str()
+            .unwrap()
+            .contains("already exists"),
+        "{collision}"
+    );
+    assert_eq!(
+        fs::read_to_string(root.join("languages/kotlin.md")).unwrap(),
+        KOTLIN,
+        "a refused move never overwrites the destination"
+    );
+    assert_eq!(fs::read_to_string(root.join("cortex.md")).unwrap(), CORTEX);
+
+    // A destination outside the notes root is refused.
+    let escape = server.request(json!({
+        "id": 5, "cmd": "move", "path": "cortex.md", "new_path": "../outside.md"
+    }));
+    assert_eq!(escape["ok"], false, "{escape}");
+    assert!(
+        escape["error"]
+            .as_str()
+            .unwrap()
+            .contains(". or .."),
+        "{escape}"
+    );
+
+    // A source that does not exist is refused.
+    let missing = server.request(json!({
+        "id": 6, "cmd": "move", "path": "missing.md", "new_path": "languages/x.md"
+    }));
+    assert_eq!(missing["ok"], false, "{missing}");
+
+    // The tree answers with the vault as it now stands.
+    let tree = server.request(json!({"id": 7, "cmd": "tree"}));
+    let paths = tree["result"]["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|entry| entry["path"].as_str().unwrap().to_owned())
+        .collect::<Vec<_>>();
+    assert!(
+        paths.contains(&"archive/plan.md".to_owned()),
+        "the moved subtree is where the move put it: {paths:?}"
+    );
+    assert!(
+        !paths.iter().any(|path| path.starts_with("projects/2024")),
+        "the old folder is gone from the tree: {paths:?}"
+    );
+
+    let (status, stderr, stray) = server.close();
+    assert!(status.success(), "a refused move never ends the session");
+    assert_eq!(stderr, "");
+    assert_eq!(stray, "");
+}
+
+#[test]
+fn trash_sends_to_the_os_trash_where_one_exists_and_never_deletes() {
+    let workspace = tempdir().unwrap();
+    let root = workspace.path();
+    let body = "---\nid: alpine\ntitle: Alpine\nstatus: active\n---\n\nCuerpo con bytes.\n";
+    note_file(root, "alpine.md", body);
+    let mut server = Server::open(root);
+
+    let response = server.request(json!({"id": 1, "cmd": "trash", "path": "alpine.md"}));
+    if cfg!(target_os = "macos") {
+        assert_eq!(response["ok"], true, "{response}");
+        assert_eq!(response["result"]["path"], "alpine.md");
+        let trashed = response["result"]["trashed"].as_str().unwrap();
+        assert!(
+            !trashed.starts_with(".trash/"),
+            "the OS trash is not the vault's own .trash: {trashed}"
+        );
+        assert!(
+            !root.join("alpine.md").exists(),
+            "the note left the vault"
+        );
+        let check = server.request(json!({"id": 2, "cmd": "check"}));
+        assert_eq!(
+            check["result"]["notes"], 0,
+            "the tree, the graph and the search stop seeing it at once: {check}"
+        );
+        // Where the file landed is the platform's business; the vault is empty, that is
+        // everything this protocol can assert.
+    } else {
+        assert_eq!(response["ok"], false, "{response}");
+        let message = response["error"].as_str().unwrap();
+        assert!(message.contains("trash"), "{message}");
+        assert!(
+            message.contains("never deletes"),
+            "the refusal says what never happens: {message}"
+        );
+        assert_eq!(
+            fs::read_to_string(root.join("alpine.md")).unwrap(),
+            body,
+            "without an OS trash the file stays exactly where it was"
+        );
+    }
+
+    let (status, _, _) = server.close();
+    assert!(status.success());
+}
+
+#[test]
+fn trash_sends_whole_folders_to_the_os_trash_or_refuses_without_deleting() {
+    let workspace = tempdir().unwrap();
+    let root = workspace.path();
+    note_file(
+        root,
+        "archive/a.md",
+        "---\ntitle: A\nstatus: active\n---\n\nCuerpo A.\n",
+    );
+    note_file(
+        root,
+        "archive/deep/b.md",
+        "---\ntitle: B\nstatus: draft\n---\n\nCuerpo B.\n",
+    );
+    let mut server = Server::open(root);
+
+    let response = server.request(json!({"id": 1, "cmd": "trash", "path": "archive"}));
+    if cfg!(target_os = "macos") {
+        assert_eq!(response["ok"], true, "{response}");
+        assert_eq!(response["result"]["path"], "archive");
+        assert_eq!(files_under(root), Vec::<String>::new(), "{response}");
+        let check = server.request(json!({"id": 2, "cmd": "check"}));
+        assert_eq!(check["result"]["notes"], 0, "{check}");
+    } else {
+        assert_eq!(response["ok"], false, "{response}");
+        assert_eq!(
+            files_under(root),
+            vec![
+                "archive/a.md".to_owned(),
+                "archive/deep/b.md".to_owned(),
+            ],
+            "without an OS trash nothing is deleted"
+        );
+    }
+
+    let (status, _, _) = server.close();
+    assert!(status.success());
+}
+
+#[test]
+fn the_full_mutation_sequence_answers_over_one_connection_and_keeps_the_rest_intact() {
+    // The sequence a desktop explorer performs: tree, create, move, tree, trash — the
+    // folder the notes live in and the notes beside it must come out byte for byte.
+    let dir = nested_vault();
+    let root = dir.path();
+    let untouched = [
+        ("kotlin.md", KOTLIN),
+        ("cortex.md", CORTEX),
+        ("projects/README.md", "# Proyectos\n"),
+    ];
+    let mut server = Server::open(root);
+
+    let tree = server.request(json!({"id": 1, "cmd": "tree"}));
+    assert_eq!(tree["result"]["entries"].as_array().unwrap().len(), 7);
+
+    let created = server.request(json!({
+        "id": 2, "cmd": "new-note", "path": "projects/journal/hoy.md"
+    }));
+    assert_eq!(created["ok"], true, "{created}");
+
+    let moved = server.request(json!({
+        "id": 3, "cmd": "move", "path": "projects/journal/hoy.md", "new_path": "archive/hoy.md"
+    }));
+    assert_eq!(moved["ok"], true, "{moved}");
+    assert_eq!(moved["result"]["path"], "archive/hoy.md");
+
+    let after = server.request(json!({"id": 4, "cmd": "tree"}));
+    let paths = after["result"]["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|entry| entry["path"].as_str().unwrap().to_owned())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        paths,
+        vec![
+            "archive".to_owned(),
+            "archive/hoy.md".to_owned(),
+            "cortex.md".to_owned(),
+            "kotlin.md".to_owned(),
+            "projects".to_owned(),
+            "projects/2024".to_owned(),
+            "projects/2024/plan.md".to_owned(),
+            "projects/README.md".to_owned(),
+            "projects/empty".to_owned(),
+            "projects/journal".to_owned(),
+        ],
+        "the journal folder stays as an empty folder when its note moves away: {paths:?}"
+    );
+
+    let trashed = server.request(json!({"id": 5, "cmd": "trash", "path": "archive/hoy.md"}));
+    if cfg!(target_os = "macos") {
+        assert_eq!(trashed["ok"], true, "{trashed}");
+        assert!(!root.join("archive/hoy.md").exists());
+    } else {
+        assert_eq!(trashed["ok"], false, "{trashed}");
+        assert!(root.join("archive/hoy.md").exists());
+    }
+
+    // Frontmatter of every note the sequence did not touch: byte for byte what it was.
+    for (path, body) in untouched {
+        assert_eq!(
+            fs::read_to_string(root.join(path)).unwrap(),
+            body,
+            "{path} must be untouched"
+        );
+    }
+
+    let (status, _, _) = server.close();
+    assert!(status.success());
 }
 
 #[test]

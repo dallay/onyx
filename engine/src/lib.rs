@@ -642,6 +642,224 @@ impl Vault {
             trashed: trashed.trashed,
         })
     }
+
+    /// Read the vault structure: every folder and Markdown note under the notes root,
+    /// recursively, as a flat list of vault-relative paths sorted by path.
+    ///
+    /// Folders come ahead of their contents only because `/` sorts before any character
+    /// a name after it can start with; the order is the sort itself, never the walk, so
+    /// two trees over the same vault always answer the same list. Hidden entries —
+    /// everything that begins with a dot, the `.trash` included — and files that are not
+    /// Markdown are not part of the structure, exactly as the indexer sees the vault. An
+    /// empty folder is part of it: it is a folder a client can put a note into.
+    pub fn tree(&mut self) -> Result<TreeListing> {
+        self.refresh()?;
+        let root = self.root.clone();
+        let mut entries: Vec<TreeEntry> = Vec::new();
+        let mut pending = vec![root.clone()];
+        while let Some(directory) = pending.pop() {
+            for entry in fs::read_dir(&directory)? {
+                let entry = entry?;
+                if entry.file_name().to_string_lossy().starts_with('.') {
+                    continue;
+                }
+                let file_type = entry.file_type()?;
+                let path = entry.path();
+                let relative = path
+                    .strip_prefix(&root)?
+                    .components()
+                    .map(|part| part.as_os_str().to_string_lossy().into_owned())
+                    .collect::<Vec<_>>()
+                    .join("/");
+                if file_type.is_dir() {
+                    entries.push(TreeEntry {
+                        kind: TreeKind::Folder,
+                        path: relative,
+                    });
+                    pending.push(path);
+                } else if file_type.is_file()
+                    && path
+                        .extension()
+                        .and_then(|extension| extension.to_str())
+                        .is_some_and(|extension| extension.eq_ignore_ascii_case("md"))
+                {
+                    entries.push(TreeEntry {
+                        kind: TreeKind::Note,
+                        path: relative,
+                    });
+                }
+            }
+        }
+        entries.sort_by(|left, right| {
+            left.path
+                .cmp(&right.path)
+                .then_with(|| left.kind.cmp(&right.kind))
+        });
+        Ok(TreeListing { entries })
+    }
+
+    /// Create an empty Markdown note at [path], creating the folders it needs on the way.
+    ///
+    /// A path something already occupies is refused: nothing is ever overwritten. A path
+    /// that climbs out of the notes root, that holds a hidden component or that does not
+    /// end in `.md` is refused before anything is written, so a note the indexer would
+    /// never read back is never created. The note is an empty file: no byte of content,
+    /// no title and no frontmatter are invented for it.
+    pub fn new_note(&mut self, path: &str) -> Result<Created> {
+        let relative = note_relative_path(path)?;
+        let target = self.root.join(&relative);
+        match target.symlink_metadata() {
+            Ok(_) => return Err(format!("A file already exists at {path:?}").into()),
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+                return Err(error.into())
+            }
+            Err(_) => {}
+        }
+        let parent = target
+            .parent()
+            .ok_or("note path has no parent directory")?
+            .to_path_buf();
+        fs::create_dir_all(&parent)?;
+        // The note is written as a synced temporary file that only lands when the name
+        // is still free, the same write a create makes: either it is on disk whole or a
+        // refusal arrives instead.
+        let temporary = NamedTempFile::new_in(&parent)?;
+        temporary.as_file().sync_all()?;
+        match temporary.persist_noclobber(&target) {
+            Ok(_) => {}
+            Err(error) if error.error.kind() == std::io::ErrorKind::AlreadyExists => {
+                return Err(format!("A file already exists at {path:?}").into());
+            }
+            Err(error) => return Err(error.error.into()),
+        }
+        self.invalidate(&relative);
+        self.refresh()?;
+        Ok(Created { path: relative })
+    }
+
+    /// Create the folder [path] names, creating the folders above it on the way.
+    ///
+    /// A path a file or a folder already occupies is refused, and the file that occupies
+    /// it is left exactly as it was. Nothing is indexed by a folder on its own, so the
+    /// graph does not need to be rebuilt for one.
+    pub fn new_folder(&mut self, path: &str) -> Result<Created> {
+        let components = vault_path_components(path)?;
+        let target = self.root.join(&components.iter().collect::<PathBuf>());
+        match target.symlink_metadata() {
+            Ok(_) => {
+                return Err(format!("A file or folder already exists at {path:?}").into())
+            }
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+                return Err(error.into())
+            }
+            Err(_) => {}
+        }
+        fs::create_dir_all(&target)?;
+        Ok(Created {
+            path: components.join("/"),
+        })
+    }
+
+    /// Move a note or a folder — with everything under it — to a new vault-relative path.
+    ///
+    /// The move is one rename of the filesystem, so the bytes of every file that moves
+    /// are exactly what they were, frontmatter included. A destination anything already
+    /// occupies is refused, and so is a destination outside the notes root; a move that
+    /// cannot be made leaves the source exactly where it was. A move onto the path the
+    /// entry already has is answered as a success without touching anything.
+    pub fn move_path(&mut self, path: &str, new_path: &str) -> Result<Moved> {
+        let previous_components = vault_path_components(path)?;
+        let new_components = vault_path_components(new_path)?;
+        let previous_relative = previous_components.join("/");
+        let new_relative = new_components.join("/");
+        if previous_relative == new_relative {
+            self.refresh()?;
+            return Ok(Moved {
+                path: new_relative,
+                previous_path: previous_relative,
+            });
+        }
+        let source = self
+            .root
+            .join(&previous_components.iter().collect::<PathBuf>());
+        let destination = self.root.join(&new_components.iter().collect::<PathBuf>());
+        match fs::symlink_metadata(&source) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Err(format!("{path:?} does not exist in the vault").into())
+            }
+            Err(error) => return Err(error.into()),
+            Ok(_) => {}
+        }
+        match fs::symlink_metadata(&destination) {
+            Ok(_) => {
+                return Err(format!(
+                    "Cannot move {path:?} to {new_path:?}: the destination already exists"
+                )
+                .into())
+            }
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+                return Err(error.into())
+            }
+            Err(_) => {}
+        }
+        if let Some(parent) = destination.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        // A rename, never a copy: the bytes are not rewritten, and a failed move leaves
+        // them where they were instead of half-way through a copy.
+        fs::rename(&source, &destination)?;
+        self.invalidate_subtree(&previous_relative);
+        self.invalidate_subtree(&new_relative);
+        self.refresh()?;
+        Ok(Moved {
+            path: new_relative,
+            previous_path: previous_relative,
+        })
+    }
+
+    /// Send a note or a folder — with everything under it — to the operating system's
+    /// trash, and answer where it landed.
+    ///
+    /// On macOS the file is trashed in process, through `NSFileManager
+    /// trashItemAtURL:resultingURL:error:`. On a platform without an OS trash the request
+    /// is refused and the file stays exactly where it was: Onyx never deletes a note
+    /// permanently, not even by accident.
+    pub fn trash_path(&mut self, path: &str) -> Result<Trashed> {
+        let components = vault_path_components(path)?;
+        let relative = components.join("/");
+        let target = self.root.join(&components.iter().collect::<PathBuf>());
+        match fs::symlink_metadata(&target) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Err(format!("{path:?} does not exist in the vault").into())
+            }
+            Err(error) => return Err(error.into()),
+            Ok(_) => {}
+        }
+        let trashed = os_trash(&target)
+            .map_err(|cause| format!("Cannot move {path:?} to the OS trash: {cause}"))?;
+        self.invalidate_subtree(&relative);
+        self.refresh()?;
+        Ok(Trashed { path: relative, trashed })
+    }
+
+    /// Drop every cached note under [root], the path itself included, so the next
+    /// `refresh` re-reads the subtree a move or a trash just disturbed.
+    ///
+    /// The walk finds a note that left its old path and the one it arrived at, but the
+    /// stat stamps it kept for both would still look valid, so they are dropped instead
+    /// of trusted.
+    fn invalidate_subtree(&mut self, root: &str) {
+        let prefix = format!("{root}/");
+        let keys: Vec<String> = self
+            .cache
+            .keys()
+            .filter(|key| key.as_str() == root || key.starts_with(&prefix))
+            .cloned()
+            .collect();
+        for key in keys {
+            self.invalidate(&key);
+        }
+    }
 }
 
 /// What a [`Vault::rename`] changed.
@@ -740,9 +958,166 @@ pub struct Trashed {
     pub trashed: String,
 }
 
+/// What [`Vault::new_note`] and [`Vault::new_folder`] created, relative to the notes root.
+pub struct Created {
+    /// The path the new entry has, with `/` as the separator.
+    pub path: String,
+}
+
+/// What [`Vault::move_path`] moved.
+pub struct Moved {
+    /// The path the entry has now, relative to the notes root.
+    pub path: String,
+    /// The path it had before, relative to the notes root.
+    pub previous_path: String,
+}
+
+/// Whether one tree entry is a folder or a Markdown note.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub enum TreeKind {
+    Folder,
+    Note,
+}
+
+/// One entry of the vault structure: what it is and its vault-relative path.
+pub struct TreeEntry {
+    pub kind: TreeKind,
+    pub path: String,
+}
+
+/// The vault structure one [`Vault::tree`] answer lists.
+pub struct TreeListing {
+    pub entries: Vec<TreeEntry>,
+}
+
 /// The one directory deletions write to: `<vault>/.trash`, which the indexer skips because it is a
 /// dot-directory.
 pub const TRASH_DIRECTORY: &str = ".trash";
+
+/// Send the file or folder at [target] to the operating system's trash, answering where it
+/// landed, or the cause the OS gave for the refusal.
+fn os_trash(target: &Path) -> std::result::Result<String, String> {
+    #[cfg(target_os = "macos")]
+    {
+        macos_trash::trash(target)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = target;
+        Err("this platform has no OS trash, and Onyx never deletes a note permanently"
+            .to_owned())
+    }
+}
+
+/// The one place Onyx talks to the macOS trash: `NSFileManager
+/// trashItemAtURL:resultingURL:error:`, in process, over libobjc, with no dependency.
+///
+/// Each selector is answered through `objc_msgSend` with the signature that selector
+/// answers; the file never changes its bytes, so nothing here can delete or rewrite a
+/// note — the framework only moves the file out of the vault.
+#[cfg(target_os = "macos")]
+mod macos_trash {
+    use std::ffi::{CStr, CString};
+    use std::os::raw::c_char;
+    use std::os::unix::ffi::OsStrExt;
+    use std::path::Path;
+
+    type Id = *mut std::ffi::c_void;
+    type Sel = *const std::ffi::c_void;
+
+    // Foundation is linked in so the classes below are registered before the first lookup.
+    #[link(name = "Foundation", kind = "framework")]
+    unsafe extern "C" {}
+
+    #[link(name = "objc")]
+    // objc_msgSend is variadic in the C headers, so every typed wrapper below "clashes"
+    // with it by design: spelling the signature each selector answers is how variadic
+    // Objective-C methods are called safely from Rust.
+    #[allow(clashing_extern_declarations)]
+    unsafe extern "C" {
+        fn objc_getClass(name: *const c_char) -> Id;
+        fn sel_registerName(name: *const c_char) -> Sel;
+
+        // objc_msgSend is one symbol for every signature; each wrapper below spells the
+        // types the selector it carries answers.
+        #[link_name = "objc_msgSend"]
+        fn send_class_message(receiver: Id, sel: Sel) -> Id;
+        #[link_name = "objc_msgSend"]
+        fn send_object_message(receiver: Id, sel: Sel, objc: Id) -> Id;
+        #[link_name = "objc_msgSend"]
+        fn send_string_message(receiver: Id, sel: Sel, objc: *const c_char) -> Id;
+        #[link_name = "objc_msgSend"]
+        fn read_string_message(receiver: Id, sel: Sel) -> *const c_char;
+        #[link_name = "objc_msgSend"]
+        fn send_trash_message(
+            receiver: Id,
+            sel: Sel,
+            objc: Id,
+            resulting: *mut Id,
+            error: *mut Id,
+        ) -> bool;
+    }
+
+    /// The class [name] answers with, or the panic that says the framework is not loaded.
+    fn class(name: &str) -> Id {
+        let name = CString::new(name).expect("class names hold no NUL");
+        let class = unsafe { objc_getClass(name.as_ptr()) };
+        assert!(
+            !class.is_null(),
+            "{name:?} must be registered: Foundation is linked in"
+        );
+        class
+    }
+
+    fn selector(name: &str) -> Sel {
+        let name = CString::new(name).expect("selector names hold no NUL");
+        unsafe { sel_registerName(name.as_ptr()) }
+    }
+
+    /// The UTF-8 text of one NSString, for the descriptions the framework answers with.
+    fn utf8(native: Id) -> String {
+        unsafe { CStr::from_ptr(read_string_message(native, selector("UTF8String"))) }
+            .to_string_lossy()
+            .into_owned()
+    }
+
+    /// Trash [path], answering the absolute path the file or folder landed at.
+    pub(super) fn trash(path: &Path) -> std::result::Result<String, String> {
+        let bytes = CString::new(path.as_os_str().as_bytes())
+            .map_err(|_| "the path holds a NUL byte".to_owned())?;
+        unsafe {
+            let native = send_string_message(
+                class("NSString"),
+                selector("stringWithUTF8String:"),
+                bytes.as_ptr(),
+            );
+            let url = send_object_message(class("NSURL"), selector("fileURLWithPath:"), native);
+            let manager = send_class_message(class("NSFileManager"), selector("defaultManager"));
+            let mut resulting: Id = std::ptr::null_mut();
+            let mut error: Id = std::ptr::null_mut();
+            if send_trash_message(
+                manager,
+                selector("trashItemAtURL:resultingItemURL:error:"),
+                url,
+                &mut resulting,
+                &mut error,
+            ) {
+                let trashed = if resulting.is_null() {
+                    String::new()
+                } else {
+                    utf8(send_class_message(resulting, selector("path")))
+                };
+                return Ok(trashed);
+            }
+            let description = if error.is_null() {
+                "the system gave no reason".to_owned()
+            } else {
+                utf8(send_class_message(error, selector("localizedDescription")))
+            };
+            Err(description)
+        }
+    }
+}
 
 /// Move the note at [relative] inside the vault's [root] to `<vault>/.trash/<stamp>-<relative>`.
 ///
@@ -810,6 +1185,63 @@ fn note_below(root: &Path, relative: &str) -> Result<PathBuf> {
         return Err(format!("{relative:?} is not a path inside the notes root").into());
     }
     Ok(candidate)
+}
+
+/// The components [path] names under the notes root, refused when it holds none, when one
+/// is empty, climbs out with `.` or `..`, hides under a dot, or carries a control character.
+///
+/// The indexer skips every entry whose name begins with a dot, so an entry written into a
+/// hidden component would be a file the vault writes and can never read again: the same
+/// rule that refuses a title beginning with a dot refuses a component here.
+fn vault_path_components(path: &str) -> Result<Vec<String>> {
+    if path.is_empty() {
+        return Err("A vault path cannot be empty".into());
+    }
+    let mut components = Vec::new();
+    for component in path.split('/') {
+        if component.is_empty() {
+            return Err(
+                format!("A vault path cannot hold an empty component: {path:?}").into(),
+            );
+        }
+        if component == "." || component == ".." {
+            return Err(format!(
+                "A vault path cannot climb out of the notes root with . or ..: {path:?}"
+            )
+            .into());
+        }
+        if component.starts_with('.') {
+            return Err(format!(
+                "A vault path cannot hold a hidden component, which the notes root does not index: {path:?}"
+            )
+            .into());
+        }
+        if component.chars().any(char::is_control) {
+            return Err(
+                format!("A vault path cannot hold a control character: {path:?}").into(),
+            );
+        }
+        components.push(component.to_owned());
+    }
+    Ok(components)
+}
+
+/// The path under the notes root that [path] names for a note, refused when any component
+/// is empty, climbs out, hides under a dot, or when the last one does not name a Markdown file.
+fn note_relative_path(path: &str) -> Result<String> {
+    let components = vault_path_components(path)?;
+    let file = components.last().unwrap();
+    if !file.to_lowercase().ends_with(".md") {
+        return Err(format!("A note path needs an .md extension: {path:?}").into());
+    }
+    let stem = &file[..file.len() - 3];
+    if stem.trim().is_empty() {
+        return Err(format!(
+            "A note path needs a name before the extension: {path:?}"
+        )
+        .into());
+    }
+    Ok(components.join("/"))
 }
 
 /// [path] made absolute against the current directory, with `.` and `..` collapsed lexically.
@@ -1735,6 +2167,41 @@ pub fn delete_payload<'a>(graph: &'a Graph, trashed: &'a Trashed) -> Payload<'a>
     })
 }
 
+/// The payload of a `tree`: the vault structure flat, folders and Markdown notes sorted by path.
+pub fn tree_payload<'a>(listing: &'a TreeListing, warnings: &'a [String]) -> Payload<'a> {
+    Payload::Tree(TreeResponse {
+        entries: listing
+            .entries
+            .iter()
+            .map(|entry| TreeEntryJson {
+                kind: match entry.kind {
+                    TreeKind::Folder => "folder",
+                    TreeKind::Note => "note",
+                },
+                path: &entry.path,
+            })
+            .collect(),
+        warnings,
+    })
+}
+
+/// The payload of a `new-note` or a `new-folder`: what was created, relative to the notes root.
+pub fn created_payload<'a>(created: &'a Created, warnings: &'a [String]) -> Payload<'a> {
+    Payload::Created(CreatedResponse {
+        path: &created.path,
+        warnings,
+    })
+}
+
+/// The payload of a `move`: where the entry went and where it was.
+pub fn move_payload<'a>(moved: &'a Moved, warnings: &'a [String]) -> Payload<'a> {
+    Payload::Moved(MoveResponse {
+        path: &moved.path,
+        previous_path: &moved.previous_path,
+        warnings,
+    })
+}
+
 /// The one sentence about the links a rename left behind, so no surface has to phrase it twice.
 pub fn broken_links_note(count: usize) -> String {
     if count == 1 {
@@ -1987,11 +2454,43 @@ pub struct RenameResponse<'a> {
     warnings: &'a [String],
 }
 
-/// The answer to `delete`: what moved, and where it landed, relative to the vault.
+/// The answer to `delete` (and to `trash`): what moved, and where it landed.
+///
+/// For `delete` the `trashed` path is relative to the vault; for `trash` it is the
+/// absolute path where the OS trash put the file, because that file left the vault.
 #[derive(Serialize)]
 pub struct DeleteResponse<'a> {
     path: &'a str,
     trashed: &'a str,
+    warnings: &'a [String],
+}
+
+/// One entry of a `tree` answer: what it is and its vault-relative path.
+#[derive(Serialize)]
+pub struct TreeEntryJson<'a> {
+    kind: &'a str,
+    path: &'a str,
+}
+
+/// The answer to `tree`: the vault structure, flat and sorted.
+#[derive(Serialize)]
+pub struct TreeResponse<'a> {
+    entries: Vec<TreeEntryJson<'a>>,
+    warnings: &'a [String],
+}
+
+/// The answer to `new-note` and `new-folder`: what was created, relative to the notes root.
+#[derive(Serialize)]
+pub struct CreatedResponse<'a> {
+    path: &'a str,
+    warnings: &'a [String],
+}
+
+/// The answer to `move`: where the entry went and where it was.
+#[derive(Serialize)]
+pub struct MoveResponse<'a> {
+    path: &'a str,
+    previous_path: &'a str,
     warnings: &'a [String],
 }
 
@@ -2071,6 +2570,9 @@ pub enum Payload<'a> {
     Backlinks(BacklinksResponse<'a>),
     Rename(RenameResponse<'a>),
     Delete(DeleteResponse<'a>),
+    Tree(TreeResponse<'a>),
+    Created(CreatedResponse<'a>),
+    Moved(MoveResponse<'a>),
     VaultGraph(VaultGraphResponse<'a>),
     Layout(LayoutResponse),
 }
@@ -2236,6 +2738,11 @@ fn answer(vault: &mut Vault, request: &Value, id: &Value) -> Result<String> {
         Some("create") => return create(vault, request, id),
         Some("rename") => return rename(vault, request, id),
         Some("delete") => return delete(vault, request, id),
+        Some("tree") => return tree_line(vault, id),
+        Some("new-note") => return new_note_line(vault, request, id),
+        Some("new-folder") => return new_folder_line(vault, request, id),
+        Some("move") => return move_line(vault, request, id),
+        Some("trash") => return trash_line(vault, request, id),
         Some("graph-all") => return vault_graph_line(vault, id),
         Some("layout") => return layout_line(vault, request, id),
         _ => {}
@@ -2399,6 +2906,67 @@ fn delete(vault: &mut Vault, request: &Value, id: &Value) -> Result<String> {
         error: None,
     };
     Ok(serde_json::to_string(&response)?)
+}
+
+/// Answer with the vault structure, the same payload `--json tree` publishes.
+fn tree_line(vault: &mut Vault, id: &Value) -> Result<String> {
+    let listing = vault.tree()?;
+    line_with_payload(id, tree_payload(&listing, &vault.graph().warnings))
+}
+
+/// Create an empty Markdown note at the requested path and answer with it in the `show`
+/// shape, so a client needs no follow-up request after it creates.
+fn new_note_line(vault: &mut Vault, request: &Value, id: &Value) -> Result<String> {
+    let path = required(request, "new-note", "path")?;
+    let created = vault.new_note(&path)?;
+    note_line_after(vault, &created.path, id)
+}
+
+/// Create the folder at the requested path and answer with what was created.
+fn new_folder_line(vault: &mut Vault, request: &Value, id: &Value) -> Result<String> {
+    let path = required(request, "new-folder", "path")?;
+    let created = vault.new_folder(&path)?;
+    line_with_payload(id, created_payload(&created, &vault.graph().warnings))
+}
+
+/// Move the entry at the requested path and answer with where it went and where it was.
+fn move_line(vault: &mut Vault, request: &Value, id: &Value) -> Result<String> {
+    let path = required(request, "move", "path")?;
+    let new_path = required(request, "move", "new_path")?;
+    let moved = vault.move_path(&path, &new_path)?;
+    line_with_payload(id, move_payload(&moved, &vault.graph().warnings))
+}
+
+/// Send the entry at the requested path to the OS trash and answer where it landed.
+fn trash_line(vault: &mut Vault, request: &Value, id: &Value) -> Result<String> {
+    let path = required(request, "trash", "path")?;
+    let trashed = vault.trash_path(&path)?;
+    // The same shape `delete` answers with: what moved and where it landed, with the
+    // landing spot absolute, because an OS-trashed file left the vault.
+    line_with_payload(id, delete_payload(vault.graph(), &trashed))
+}
+
+/// One successful response line carrying a payload, so no surface has to rephrase it.
+fn line_with_payload(id: &Value, payload: Payload<'_>) -> Result<String> {
+    let response = ServeResponse {
+        id,
+        ok: true,
+        result: Some(payload),
+        error: None,
+    };
+    Ok(serde_json::to_string(&response)?)
+}
+
+/// The note as it now reads, in the same shape `show` produces, so a client that just
+/// created or moved a note needs no follow-up request.
+fn note_line_after(vault: &mut Vault, relative: &str, id: &Value) -> Result<String> {
+    let index = vault
+        .graph()
+        .notes
+        .iter()
+        .position(|note| note.relative_path == relative)
+        .ok_or_else(|| format!("the note {relative} is missing from the vault"))?;
+    show_line(vault.graph(), &vault.graph().notes[index], id)
 }
 
 /// One successful response carrying a note, in the same shape `show` produces.
