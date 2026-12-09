@@ -57,7 +57,7 @@ Un destino puede ser un ID, un nombre de nota o una ruta relativa a la raíz de 
 
 ## Salida JSON
 
-La bandera global `--json` sustituye el texto por un objeto JSON de una sola línea, pensado para un cliente de escritorio que consume el motor por un subproceso. Funciona con `check`, `list`, `search`, `graph`, `graph-all`, `layout`, `shared`, `backlinks`, `show`, `rename`, `delete`, `tree`, `new-note`, `new-folder`, `move`, `trash` y `set-properties`; `new`, `edit` y `set-body` no la usan, y `serve` la acepta pero la ignora porque su salida ya es JSON. En `rename` y `delete` el objeto es el mismo que responde el protocolo: `rename` publica además `previous_path`, `rewritten` y `rewritten_paths`, y el aviso de enlaces rotos viaja dentro de `broken_links` en vez de por la salida de error, y `move` publica además `links_updated` y `updated_paths` (ver más abajo). Sin la bandera, cada comando imprime exactamente lo mismo que antes, incluidos los avisos `Warning:` en la salida de error.
+La bandera global `--json` sustituye el texto por un objeto JSON de una sola línea, pensado para un cliente de escritorio que consume el motor por un subproceso. Funciona con `check`, `list`, `search`, `graph`, `graph-all`, `layout`, `shared`, `backlinks`, `show`, `rename`, `delete`, `tree`, `new-note`, `new-folder`, `move`, `trash`, `snapshots`, `restore-snapshot` y `set-properties`; `new`, `edit` y `set-body` no la usan, y `serve` la acepta pero la ignora porque su salida ya es JSON. En `rename` y `delete` el objeto es el mismo que responde el protocolo: `rename` publica además `previous_path`, `rewritten` y `rewritten_paths`, y el aviso de enlaces rotos viaja dentro de `broken_links` en vez de por la salida de error, y `move` publica además `links_updated` y `updated_paths` (ver más abajo). Sin la bandera, cada comando imprime exactamente lo mismo que antes, incluidos los avisos `Warning:` en la salida de error.
 
 Una nota se serializa como `{id, title, kind, path, tags}`: `id` vale `null` si el frontmatter no declara ninguno y `path` es la ruta relativa a la raíz de notas, con `/` como separador. Todas las respuestas llevan `warnings` en el nivel superior, así que un cliente ve los destinos que faltan o son ambiguos en un solo sitio. Con `--json` no se escribe ninguna línea `Warning:`; los errores de resolución siguen saliendo en la salida de error con el mismo código de salida que el modo de texto. Una raíz de notas ausente o que no es un directorio también es un fallo en este modo: no se imprime ningún objeto en la salida estándar, el mensaje sale en la salida de error y el código de salida no es cero.
 
@@ -75,6 +75,8 @@ Una nota se serializa como `{id, title, kind, path, tags}`: `id` vale `null` si 
 | `new-folder` | `{path, warnings}`, con la ruta relativa a la raíz de notas |
 | `move` | `{path, previous_path, links_updated, updated_paths, warnings}`, con la ruta que la entrada tiene ahora, la que tenía, cuántas referencias `[[...]]` se reescribieron y en qué notas |
 | `trash` | `{path, trashed, warnings}`, con la ruta que tenía la entrada y el camino absoluto donde la papelera del sistema la dejó |
+| `snapshots` | `{path, snapshots, warnings}`, y cada entrada es `{index, timestamp, op}` con el índice (0 la más nueva), la hora y la operación que produjo el snapshot |
+| `restore-snapshot` | la nota en la forma de `show`, reescrita entera con los bytes del snapshot restaurado |
 | `set-properties` | la nota en la forma de `show`, con el frontmatter que quedó tras el lote (ver más abajo) |
 | `graph-all` | `{nodes, predicates, edges, warnings}`, el vault entero sin repetir ninguna nota (ver abajo) |
 | `layout` | `{points, nodes, offset, converged, tolerance, movement, seed, millis}`, las posiciones del dibujo |
@@ -235,6 +237,57 @@ Si la reescritura de los enlaces se corta a mitad —un fallo de escritura, por 
 
 Tras cada operación que toca el disco —crear, mover, mandar a la papelera— el índice se invalida y el vault se releen, así que la siguiente consulta (`list`, `tree`, `backlinks`) ve el vault como quedó. El frontmatter de las notas que la operación toca queda byte a byte como estaba; en `move`, además, las notas cuyos enlaces siguen a la que se movió sólo cambian en los bytes del enlace, exactamente como en `rename`.
 
+## Recuperación de archivos: snapshots de cada escritura
+
+Como el plugin `file-recovery` de Obsidian, el motor guarda una copia del contenido que cada escritura reemplaza, en una carpeta oculta dentro del vault: `<vault>/.onyx/snapshots/`. Como la papelera, vive en el vault y no en la raíz de notas, así que sobrevive donde el vault se sincronice; y como es una ruta oculta —todo lo que empieza por punto— el indexador nunca la lee: los snapshots no son notas, no entran en `list`, `search`, `graph` ni `tree`, y los recuentos de `check` no se mueven por ellos.
+
+La estructura del almacén es un directorio por nota, que refleja la ruta relativa de la nota, y dentro de él dos archivos por snapshot: el contenido completo de la nota —frontmatter incluido— tal como estaba, y un manifiesto con la ruta de la nota, la hora y la operación que lo produjo:
+
+```text
+<vault>/.onyx/snapshots/langs/kotlin.md/
+  0001796848149062-set-body.md        ← el contenido completo que la escritura reemplazó
+  0001796848149062-set-body.json      ← {"path":"langs/kotlin.md","timestamp":"2026-...Z","op":"set-body"}
+```
+
+El nombre lleva la hora en milisegundos desde la época, rellenada a cero y adelantada de milisegundo en milisegundo hasta que el nombre esté libre, así que los archivos se ordenan alfabéticamente exactamente en el orden en que se tomaron. Un snapshot nunca se reescribe: se añade, y se podan los enteros, del más viejo al más nuevo.
+
+Toma un snapshot cada escritura que hace el motor, siempre del contenido **anterior** —lo que la operación está a punto de reemplazar—, con la operación que lo produjo en el nombre y en el manifiesto:
+
+| Operación | Qué se guarda |
+| --- | --- |
+| `set-body`, `set-property`, `set-properties` | el contenido antes de la escritura; un lote que no cambia nada —una no-op— no escribe ni snapshot |
+| `new-note` | el estado vacío con el que la nota nace: no había contenido anterior que reemplazar, así que su primer snapshot es su acta de creación |
+| `move` | cada nota que se movió, guardada en la ruta a la que llegó, y cada nota cuyos enlaces se reescribieron, guardada en la suya — antes de reescribir un byte |
+| `rename` | la nota renombrada, en el nombre que tiene ahora, y cada nota reescrita, en la suya |
+| `delete` | la nota antes de que su archivo entre en `.trash` |
+| `trash` | cada nota que la papelera del sistema se lleva —la de una carpeta movida es una por nota—; un `trash` rechazado no guarda nada, porque nada salió |
+| `restore-snapshot` | la propia restauración es una escritura: guarda primero lo que reemplaza, exactamente como un `set-body` |
+
+Cada nota guarda como máximo **50 snapshots** (`MAX_SNAPSHOTS_PER_NOTE`); cada snapshot nuevo poda el más viejo de los que pasen de ese tope. Si una escritura no puede guardar su snapshot —un disco lleno, por ejemplo— la escritura se rechaza y la nota queda tal como estaba: nunca se pierde el contenido anterior por escribir encima.
+
+`snapshots <nota>` lista la historia de una nota, de la más nueva a la más vieja, con el índice (0 es la más nueva), la hora y la operación de cada snapshot; sin snapshots contesta una lista vacía, no un error:
+
+```sh
+./target/debug/onyx -w /tmp/onyx-demo snapshots "Mi proyecto"
+# 0  2026-07-13T10:15:30.123Z  set-body
+# 1  2026-07-13T10:14:02.456Z  new-note
+
+./target/debug/onyx -w /tmp/onyx-demo --json snapshots "Mi proyecto"
+```
+
+```json
+{"path": "Mi proyecto.md", "snapshots": [{"index": 0, "timestamp": "2026-07-13T10:15:30.123Z", "op": "set-body"}], "warnings": []}
+```
+
+`restore-snapshot <nota> <índice>` restaura un snapshot: reescribe el archivo **entero** con los bytes del snapshot, frontmatter incluido. Es la diferencia con `set-body`, que conserva el frontmatter que la nota tiene ahora: un snapshot guarda el contenido completo que la nota tenía, y restaurarlo devuelve exactamente esos bytes, sea cual sea el frontmatter que haya ganado o perdido desde entonces. La restauración pasa por el camino normal de escritura, así que el contenido que reemplaza se guarda antes como un snapshot más (`op: "restore-snapshot"`), y siempre se puede volver atrás. Imprime la ruta de la nota; con `--json` y en el protocolo responde la nota en la misma forma que `show`. Un índice sin snapshot se rechaza y el archivo queda como estaba.
+
+```sh
+./target/debug/onyx -w /tmp/onyx-demo restore-snapshot "Mi proyecto" 0
+# Mi proyecto.md
+```
+
+Borrar o mover el almacén oculto está rechazado por la misma regla que rechaza cualquier entrada oculta: `trash .onyx/snapshots` falla con `A vault path cannot hold a hidden component…`, `move` lo rechaza igual y `delete` no lo encuentra porque el grafo nunca lo indexó. Nada de esto toca el almacén.
+
 ## Servidor local
 
 El comando `set-body` también existe en el protocolo. Escribe el cuerpo y responde con la nota tal como queda, con la misma forma que `show`, de modo que un cliente no necesita una segunda petición después de guardar:
@@ -393,7 +446,7 @@ La raíz de notas se valida al arrancar, antes de leer la primera petición. Si 
 ./target/debug/onyx -w examples/profile-tailors --notes-root notes serve
 ```
 
-Una petición es un objeto con `id`, `cmd` y los parámetros del comando: `query`, para `search`; `note`, para `show`, `graph`, `backlinks`, `rename` y `delete`; `path`, para `new-note`, `new-folder`, `move` y `trash`; `path` y `new_path`, para `move`; `left` y `right`, para `shared`; `title`, `type`, `tags` y `body`, para `create`; `title`, además, para `rename`; y `type`, `predicate` y `direction`, como filtros opcionales. Los nombres repiten los de la CLI. El campo `id` admite cualquier valor JSON y se devuelve sin cambios, para que el cliente pueda emparejar cada respuesta con su petición:
+Una petición es un objeto con `id`, `cmd` y los parámetros del comando: `query`, para `search`; `note`, para `show`, `graph`, `backlinks`, `rename`, `delete`, `snapshots` y `restore-snapshot`; `index`, además, para `restore-snapshot`; `path`, para `new-note`, `new-folder`, `move` y `trash`; `path` y `new_path`, para `move`; `left` y `right`, para `shared`; `title`, `type`, `tags` y `body`, para `create`; `title`, además, para `rename`; y `type`, `predicate` y `direction`, como filtros opcionales. Los nombres repiten los de la CLI. El campo `id` admite cualquier valor JSON y se devuelve sin cambios, para que el cliente pueda emparejar cada respuesta con su petición:
 
 ```json
 {"id": 7, "cmd": "graph", "note": "Kotlin", "direction": "incoming"}

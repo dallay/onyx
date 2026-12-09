@@ -552,6 +552,20 @@ impl Vault {
             }
             changed.push(new_path.clone());
         }
+        // Snapshot the content the rename is about to replace: the note itself at the
+        // path its file has now — after the move, if the file moved, because that is
+        // where a client will look for the note's history — and every note whose
+        // references are about to change, each with the bytes it still holds.
+        let mut affected: BTreeSet<String> = BTreeSet::new();
+        if ours.is_some() || moved {
+            affected.insert(new_path.clone());
+        }
+        for (path, _) in &others {
+            affected.insert(path.clone());
+        }
+        for path in &affected {
+            self.snapshot(path, "rename")?;
+        }
         if let Some(source) = &ours {
             if let Err(error) = write_atomically(&root.join(&new_path), source) {
                 return Err(stop_rename(
@@ -635,7 +649,12 @@ impl Vault {
             let index = graph.resolve(reference)?;
             graph.notes[index].relative_path.clone()
         };
+        // Snapshot the note before its file leaves the notes root: the content is read
+        // while it is still in place, and the snapshot is written once the move answers.
+        // A delete that is refused writes nothing, because nothing left the vault.
+        let content = fs::read_to_string(self.root.join(&path))?;
         let trashed = trash(self.workspace(), self.notes_root(), &path)?;
+        write_snapshot(self.workspace(), &path, &content, "delete")?;
         self.invalidate(&path);
         self.refresh()?;
         Ok(Trashed {
@@ -736,6 +755,10 @@ impl Vault {
         }
         self.invalidate(&relative);
         self.refresh()?;
+        // The new note is snapshotted in the state it was born in: the empty state.
+        // There is no previous content to preserve — nothing was overwritten — so
+        // this first snapshot is the note's own creation record.
+        self.snapshot(&relative, "new-note")?;
         Ok(Created { path: relative })
     }
 
@@ -819,7 +842,7 @@ impl Vault {
 
         // Everything the rewrites need before anything moves: which notes the subtree
         // carries, and the new text of every note whose references point at one of them.
-        let (pending, links_updated) = {
+        let (pending, links_updated, moved_paths) = {
             let graph = self.graph();
             let moved: BTreeSet<usize> = graph
                 .notes
@@ -887,7 +910,11 @@ impl Vault {
                     pending.push((path, rewritten));
                 }
             }
-            (pending, updated.into_inner())
+            let moved_paths: Vec<String> = moved
+                .iter()
+                .map(|&index| hypothetical[index].relative_path.clone())
+                .collect();
+            (pending, updated.into_inner(), moved_paths)
         };
 
         if let Some(parent) = destination.parent() {
@@ -896,6 +923,21 @@ impl Vault {
         // A rename, never a copy: the bytes are not rewritten, and a failed move leaves
         // them where they were instead of half-way through a copy.
         fs::rename(&source, &destination)?;
+
+        // Snapshot, before any rewrite changes a byte: every note the move relocated,
+        // keyed to the path it arrived at, and every note whose references are about to
+        // be rewritten, keyed to its own — each affected note once, even when it is in
+        // both groups, because a rewrite never changes the content it snapshots.
+        let mut affected: BTreeSet<String> = BTreeSet::new();
+        for path in moved_paths
+            .iter()
+            .chain(pending.iter().map(|(path, _)| path))
+        {
+            affected.insert(path.clone());
+        }
+        for path in &affected {
+            self.snapshot(path, "move")?;
+        }
 
         // The subtree is where the move put it. Now the references that pointed at it: a
         // failure from here on names what changed and what did not.
@@ -948,11 +990,159 @@ impl Vault {
             Err(error) => return Err(error.into()),
             Ok(_) => {}
         }
+        self.refresh()?;
+        // Snapshot every note the trash is about to take: the entry itself and, when it
+        // is a folder, every note under it. The content is read while the files are
+        // still in the vault, and the snapshots are written once the OS trash answers,
+        // so a refused trash — no OS trash — snapshots nothing, because nothing left.
+        let contents: Vec<(String, String)> = {
+            let graph = self.graph();
+            let prefix = format!("{relative}/");
+            graph
+                .notes
+                .iter()
+                .filter(|note| {
+                    note.relative_path == relative || note.relative_path.starts_with(&prefix)
+                })
+                .map(|note| {
+                    fs::read_to_string(self.root.join(&note.relative_path))
+                        .map(|content| (note.relative_path.clone(), content))
+                        .map_err(Box::<dyn Error>::from)
+                })
+                .collect::<Result<Vec<_>>>()?
+        };
         let trashed = os_trash(&target)
             .map_err(|cause| format!("Cannot move {path:?} to the OS trash: {cause}"))?;
+        for (note, content) in &contents {
+            write_snapshot(self.workspace(), note, content, "trash")?;
+        }
         self.invalidate_subtree(&relative);
         self.refresh()?;
         Ok(Trashed { path: relative, trashed })
+    }
+
+    /// Append one snapshot of the note at [relative], recording [op] as the origin.
+    ///
+    /// The snapshot holds the content the note has now — the content the operation is
+    /// about to replace — read from the note's own file, so a snapshot can never
+    /// describe anything the vault would not have served a moment before.
+    fn snapshot(&self, relative: &str, op: &str) -> Result<()> {
+        let content = fs::read_to_string(self.root.join(relative))?;
+        write_snapshot(&self.workspace, relative, &content, op)
+    }
+
+    /// Replace the body of the note at [relative], snapshotting the content it
+    /// replaces first, and settle the vault on the file that was written.
+    pub fn write_body(&mut self, relative: &str, body: &str) -> Result<()> {
+        self.snapshot(relative, "set-body")?;
+        set_body(&self.root.join(relative), body)?;
+        self.invalidate(relative);
+        self.refresh()
+    }
+
+    /// Set or remove one frontmatter key of the note at [relative], snapshotting the
+    /// content it replaces first.
+    ///
+    /// A rewrite that changes nothing is neither written nor snapshotted, exactly as
+    /// the property write leaves the file — its modification time included — untouched.
+    pub fn write_property(
+        &mut self,
+        relative: &str,
+        key: &str,
+        value: Option<&Value>,
+    ) -> Result<()> {
+        let path = self.root.join(relative);
+        let original = fs::read_to_string(&path)?;
+        let rewritten = set_property_source(&original, key, value)?;
+        if rewritten != original {
+            self.snapshot(relative, "set-property")?;
+            write_atomically(&path, &rewritten)?;
+            self.invalidate(relative);
+        }
+        self.refresh()
+    }
+
+    /// Apply a batch of frontmatter operations to the note at [relative], snapshotting
+    /// the content it replaces first.
+    ///
+    /// A batch that changes nothing is neither written nor snapshotted.
+    pub fn write_properties(&mut self, relative: &str, ops: &[PropertyOp]) -> Result<()> {
+        let path = self.root.join(relative);
+        let original = fs::read_to_string(&path)?;
+        let rewritten = set_properties_source(&original, ops)?;
+        if rewritten == original {
+            self.refresh()?;
+            return Ok(());
+        }
+        self.snapshot(relative, "set-properties")?;
+        write_atomically(&path, &rewritten)?;
+        self.invalidate(relative);
+        self.refresh()
+    }
+
+    /// The snapshots the store keeps for one note, newest first.
+    ///
+    /// Each entry carries its index — 0 is the newest, the position
+    /// [`Vault::restore_snapshot`] restores — the instant it was taken, and the
+    /// operation that produced it.
+    pub fn snapshots(&mut self, reference: &str) -> Result<SnapshotListing> {
+        self.refresh()?;
+        let relative = {
+            let graph = self.graph();
+            let index = graph.resolve(reference)?;
+            graph.notes[index].relative_path.clone()
+        };
+        let directory = snapshot_dir(&self.workspace, &relative);
+        let mut snapshots = Vec::new();
+        for (index, name) in snapshot_names(&directory)?.iter().rev().enumerate() {
+            let (stamp, op) = snapshot_of_name(name)
+                .unwrap_or_else(|| unreachable!("snapshot_names only lists readable names"));
+            snapshots.push(SnapshotInfo {
+                index,
+                timestamp: snapshot_timestamp(stamp),
+                op,
+            });
+        }
+        Ok(SnapshotListing {
+            path: relative,
+            snapshots,
+        })
+    }
+
+    /// Restore one snapshot of a note by its index in [`Vault::snapshots`], 0 being the
+    /// newest, and answer the path the note has now.
+    ///
+    /// The restore goes through the normal write path: the content it replaces is
+    /// snapshotted first, exactly like a body edit. Unlike set-body, which preserves
+    /// the frontmatter the note has now, the whole file is rewritten with the
+    /// snapshot's bytes — frontmatter included, because a snapshot holds the full
+    /// content the note had when it was taken.
+    pub fn restore_snapshot(&mut self, reference: &str, index: usize) -> Result<Restored> {
+        self.refresh()?;
+        let relative = {
+            let graph = self.graph();
+            let resolved = graph.resolve(reference)?;
+            graph.notes[resolved].relative_path.clone()
+        };
+        let directory = snapshot_dir(&self.workspace, &relative);
+        let names = snapshot_names(&directory)?;
+        let name = names
+            .iter()
+            .rev()
+            .nth(index)
+            .ok_or_else(|| {
+                format!(
+                    "No snapshot {index} for {relative:?}: the note has {} snapshots",
+                    names.len()
+                )
+            })?
+            .clone();
+        let content = fs::read_to_string(directory.join(&name))?;
+        self.snapshot(&relative, "restore-snapshot")?;
+        write_atomically(&self.root.join(&relative), &content)?;
+        self.invalidate(&relative);
+        self.refresh()?;
+        Ok(Restored { path: relative })
     }
 
     /// Drop every cached note under [root], the path itself included, so the next
@@ -1167,6 +1357,16 @@ pub struct TreeListing {
 /// dot-directory.
 pub const TRASH_DIRECTORY: &str = ".trash";
 
+/// The hidden directory inside the vault that holds the file-recovery snapshots:
+/// `<vault>/.onyx/snapshots`, a dot-directory the indexer never reads. Like the trash,
+/// it lives in the vault rather than in the notes root, so it survives wherever the
+/// vault is synced and is never listed, searched or indexed as notes.
+pub const SNAPSHOTS_DIRECTORY: &str = ".onyx/snapshots";
+
+/// The most snapshots kept for one note. Every write beyond this prunes the oldest
+/// snapshot of that note first, so the store grows only to this bound.
+pub const MAX_SNAPSHOTS_PER_NOTE: usize = 50;
+
 /// Send the file or folder at [target] to the operating system's trash, answering where it
 /// landed, or the cause the OS gave for the refusal.
 fn os_trash(target: &Path) -> std::result::Result<String, String> {
@@ -1358,6 +1558,124 @@ fn note_below(root: &Path, relative: &str) -> Result<PathBuf> {
         return Err(format!("{relative:?} is not a path inside the notes root").into());
     }
     Ok(candidate)
+}
+
+/// The directory the snapshots of the note at [relative] live in: one directory per
+/// note, mirroring the note's own relative path under `<vault>/.onyx/snapshots`.
+fn snapshot_dir(workspace: &Path, relative: &str) -> PathBuf {
+    workspace.join(SNAPSHOTS_DIRECTORY).join(relative)
+}
+
+/// One snapshot's sidecar manifest: the note the content belongs to, the instant it
+/// was taken, and the operation that produced it.
+#[derive(Serialize)]
+struct SnapshotManifest<'a> {
+    path: &'a str,
+    timestamp: String,
+    op: &'a str,
+}
+
+/// Append one snapshot of [content], keyed to the note at [relative], recording [op]
+/// as the operation that produced it.
+///
+/// A snapshot is two files in the note's own directory: `<stamp>-<op>.md` holds the
+/// full note content — frontmatter included — exactly as it was, and the same name
+/// with `.json` holds the manifest. The stamp is epoch milliseconds, zero-padded and
+/// moved forward one millisecond at a time until the name is free, so file names sort
+/// in exactly the order the snapshots were taken. Nothing here is ever rewritten: a
+/// snapshot is appended, and pruning removes whole snapshots, oldest first.
+fn write_snapshot(workspace: &Path, relative: &str, content: &str, op: &str) -> Result<()> {
+    let directory = snapshot_dir(workspace, relative);
+    fs::create_dir_all(&directory)?;
+    let stamp = next_snapshot_stamp(&directory, op);
+    let base = format!("{stamp:015}-{op}");
+    fs::write(directory.join(format!("{base}.md")), content)?;
+    let manifest = SnapshotManifest {
+        path: relative,
+        timestamp: snapshot_timestamp(stamp),
+        op,
+    };
+    fs::write(
+        directory.join(format!("{base}.json")),
+        serde_json::to_string(&manifest)?,
+    )?;
+    prune_snapshots(&directory)
+}
+
+/// The next free snapshot stamp in [directory] for [op]: epoch milliseconds, moved
+/// forward one millisecond at a time until the name is free, so two snapshots taken
+/// within the same millisecond never collide.
+fn next_snapshot_stamp(directory: &Path, op: &str) -> u64 {
+    let mut stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|since| since.as_millis() as u64)
+        .unwrap_or(0);
+    while directory.join(format!("{stamp:015}-{op}.md")).exists() {
+        stamp += 1;
+    }
+    stamp
+}
+
+/// The UTC instant [stamp] (epoch milliseconds) names, as `YYYY-MM-DDTHH:MM:SS.mmmZ`.
+fn snapshot_timestamp(stamp: u64) -> String {
+    let seconds = (stamp / 1_000) as i64;
+    let (year, month, day) = civil_date(seconds / 86_400);
+    let remaining = seconds % 86_400;
+    format!(
+        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}.{:03}Z",
+        remaining / 3_600,
+        remaining % 3_600 / 60,
+        remaining % 60,
+        stamp % 1_000
+    )
+}
+
+/// The snapshot content files of [directory], oldest first, or an empty list when the
+/// note has none. Only names this store could have written are listed, so a file a
+/// user dropped into the directory is never read back as a snapshot.
+fn snapshot_names(directory: &Path) -> Result<Vec<String>> {
+    let mut names = Vec::new();
+    match fs::read_dir(directory) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(names),
+        Err(error) => return Err(error.into()),
+        Ok(entries) => {
+            for entry in entries {
+                let entry = entry?;
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if snapshot_of_name(&name).is_some() {
+                    names.push(name);
+                }
+            }
+        }
+    }
+    names.sort();
+    Ok(names)
+}
+
+/// The `(stamp, op)` a snapshot file's name carries, or `None` when the name is not
+/// one of this store's: a zero-padded stamp, a dash and the operation that produced it.
+fn snapshot_of_name(name: &str) -> Option<(u64, String)> {
+    let stem = name.strip_suffix(".md")?;
+    let (stamp, op) = stem.split_once('-')?;
+    let stamp = stamp.parse::<u64>().ok()?;
+    Some((stamp, op.to_owned()))
+}
+
+/// Keep at most [`MAX_SNAPSHOTS_PER_NOTE`] snapshots in [directory], pruning the
+/// oldest ones, each with its manifest.
+fn prune_snapshots(directory: &Path) -> Result<()> {
+    let mut names = snapshot_names(directory)?;
+    while names.len() > MAX_SNAPSHOTS_PER_NOTE {
+        let oldest = names.remove(0);
+        fs::remove_file(directory.join(&oldest))?;
+        let manifest = directory.join(format!("{}.json", &oldest[..oldest.len() - 3]));
+        match fs::remove_file(&manifest) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+            Ok(_) => {}
+        }
+    }
+    Ok(())
 }
 
 /// The components [path] names under the notes root, refused when it holds none, when one
@@ -1744,20 +2062,6 @@ pub fn set_body(note_path: &Path, body: &str) -> Result<()> {
     write_atomically(note_path, &rewritten)
 }
 
-/// Set, or remove, one frontmatter key of an existing note, preserving every other byte of the
-/// file.
-///
-/// A rewrite that changes nothing is not written at all, so removing a key the note does not have
-/// leaves the file — its modification time included — exactly as it was.
-pub fn set_property(note_path: &Path, key: &str, value: Option<&Value>) -> Result<()> {
-    let original = fs::read_to_string(note_path)?;
-    let rewritten = set_property_source(&original, key, value)?;
-    if rewritten == original {
-        return Ok(());
-    }
-    write_atomically(note_path, &rewritten)
-}
-
 /// [original] with the frontmatter key [key] set to [value], or removed when [value] is `None`.
 ///
 /// The block is edited as text over the span of that one entry, never rebuilt from the model: the
@@ -1944,25 +2248,12 @@ pub enum PropertyOp {
 /// Every operation is validated before any text is edited and the whole batch is verified
 /// before the file is written, so a request that cannot be honoured touches nothing. A batch
 /// that changes nothing — every operation a no-op — is answered as a success without writing.
-pub fn set_properties(note_path: &Path, ops: &[PropertyOp]) -> Result<()> {
-    let original = fs::read_to_string(note_path)?;
-    let rewritten = set_properties_source(&original, ops)?;
-    if rewritten == original {
-        return Ok(());
-    }
-    write_atomically(note_path, &rewritten)
-}
-
-/// [original] with the frontmatter operations [ops] applied in order over its block.
+/// Set, remove and rename several frontmatter keys of an existing note in one atomic write,
+/// preserving every other byte of the file.
 ///
-/// The block is edited as text over the span of each affected entry, never rebuilt from the
-/// model: the keys the operations do not name keep their order, their comments, their quoting
-/// and their spelling, the line ending the file was written with stays, and the body follows
-/// untouched. A set replaces the lines its key owns, or appends the key at the end of the
-/// block when it is new; a removal takes the entry and nothing else; a rename replaces the
-/// key on the entry's own line and keeps the value bytes exactly as they were. A note with no
-/// block gains the smallest one that can hold the batch, and a batch of only removals on a
-/// blockless note changes nothing.
+/// Every operation is validated before any text is edited and the whole batch is verified
+/// before the file is written, so a request that cannot be honoured touches nothing. A batch
+/// that changes nothing — every operation a no-op — is answered as a success without writing.
 pub fn set_properties_source(original: &str, ops: &[PropertyOp]) -> Result<String> {
     // Every operation is validated and rendered before any text is touched, so a request
     // with one bad operation is refused whole.
@@ -2674,6 +2965,62 @@ pub fn tree_payload<'a>(listing: &'a TreeListing, warnings: &'a [String]) -> Pay
     })
 }
 
+/// One entry of a `snapshots` answer: its index, the instant it was taken, and the
+/// operation that produced it.
+#[derive(Serialize)]
+pub struct SnapshotJson {
+    index: usize,
+    timestamp: String,
+    op: String,
+}
+
+/// The answer to `snapshots`: one note's recovery history, newest first.
+#[derive(Serialize)]
+pub struct SnapshotsResponse<'a> {
+    /// The path the note answers by, relative to the notes root.
+    path: &'a str,
+    snapshots: Vec<SnapshotJson>,
+    warnings: &'a [String],
+}
+
+/// One snapshot of a [`Vault::snapshots`] listing, as the vault answers it.
+pub struct SnapshotInfo {
+    pub index: usize,
+    pub timestamp: String,
+    pub op: String,
+}
+
+/// What a [`Vault::snapshots`] query answers.
+pub struct SnapshotListing {
+    /// The path the note answers by, relative to the notes root.
+    pub path: String,
+    /// The snapshots, newest first, each with its index, instant and operation.
+    pub snapshots: Vec<SnapshotInfo>,
+}
+
+/// What [`Vault::restore_snapshot`] restored.
+pub struct Restored {
+    /// The path the note has now, relative to the notes root.
+    pub path: String,
+}
+
+/// The payload of a `snapshots` query: the note's recovery history, newest first.
+pub fn snapshots_payload<'a>(listing: &'a SnapshotListing, warnings: &'a [String]) -> Payload<'a> {
+    Payload::Snapshots(SnapshotsResponse {
+        path: &listing.path,
+        snapshots: listing
+            .snapshots
+            .iter()
+            .map(|snapshot| SnapshotJson {
+                index: snapshot.index,
+                timestamp: snapshot.timestamp.clone(),
+                op: snapshot.op.clone(),
+            })
+            .collect(),
+        warnings,
+    })
+}
+
 /// The payload of a `new-note` or a `new-folder`: what was created, relative to the notes root.
 pub fn created_payload<'a>(created: &'a Created, warnings: &'a [String]) -> Payload<'a> {
     Payload::Created(CreatedResponse {
@@ -3070,6 +3417,7 @@ pub enum Payload<'a> {
     Tree(TreeResponse<'a>),
     Created(CreatedResponse<'a>),
     Moved(MoveResponse<'a>),
+    Snapshots(SnapshotsResponse<'a>),
     VaultGraph(VaultGraphResponse<'a>),
     Layout(LayoutResponse),
 }
@@ -3241,6 +3589,8 @@ fn answer(vault: &mut Vault, request: &Value, id: &Value) -> Result<String> {
         Some("new-folder") => return new_folder_line(vault, request, id),
         Some("move") => return move_line(vault, request, id),
         Some("trash") => return trash_line(vault, request, id),
+        Some("snapshots") => return snapshots_line(vault, request, id),
+        Some("restore-snapshot") => return restore_snapshot_line(vault, request, id),
         Some("graph-all") => return vault_graph_line(vault, id),
         Some("layout") => return layout_line(vault, request, id),
         _ => {}
@@ -3267,9 +3617,7 @@ fn write_body(vault: &mut Vault, request: &Value, id: &Value) -> Result<String> 
         let index = graph.resolve(&note)?;
         graph.notes[index].relative_path.clone()
     };
-    set_body(&vault.root().join(&relative), &body)?;
-    vault.invalidate(&relative);
-    vault.refresh()?;
+    vault.write_body(&relative, &body)?;
     let index = vault.graph().resolve(&note)?;
     show_line(vault.graph(), &vault.graph().notes[index], id)
 }
@@ -3288,9 +3636,7 @@ fn write_property(vault: &mut Vault, request: &Value, id: &Value) -> Result<Stri
         let index = graph.resolve(&note)?;
         graph.notes[index].relative_path.clone()
     };
-    set_property(&vault.root().join(&relative), &key, value.as_ref())?;
-    vault.invalidate(&relative);
-    vault.refresh()?;
+    vault.write_property(&relative, &key, value.as_ref())?;
     let index = vault
         .graph()
         .notes
@@ -3315,9 +3661,7 @@ fn write_properties(vault: &mut Vault, request: &Value, id: &Value) -> Result<St
         let index = graph.resolve(&note)?;
         graph.notes[index].relative_path.clone()
     };
-    set_properties(&vault.root().join(&relative), &ops)?;
-    vault.invalidate(&relative);
-    vault.refresh()?;
+    vault.write_properties(&relative, &ops)?;
     let index = vault
         .graph()
         .notes
@@ -3529,6 +3873,26 @@ fn trash_line(vault: &mut Vault, request: &Value, id: &Value) -> Result<String> 
     // The same shape `delete` answers with: what moved and where it landed, with the
     // landing spot absolute, because an OS-trashed file left the vault.
     line_with_payload(id, delete_payload(vault.graph(), &trashed))
+}
+
+/// Answer with one note's recovery snapshots, newest first.
+fn snapshots_line(vault: &mut Vault, request: &Value, id: &Value) -> Result<String> {
+    let note = required(request, "snapshots", "note")?;
+    let listing = vault.snapshots(&note)?;
+    line_with_payload(id, snapshots_payload(&listing, &vault.graph().warnings))
+}
+
+/// Restore one snapshot of a note and answer with the note as it now reads, in the
+/// same shape `show` produces, so a client needs no follow-up request after restoring.
+fn restore_snapshot_line(vault: &mut Vault, request: &Value, id: &Value) -> Result<String> {
+    let note = required(request, "restore-snapshot", "note")?;
+    let index = request
+        .get("index")
+        .and_then(Value::as_u64)
+        .ok_or("a restore-snapshot request needs a non-negative integer \"index\"")?
+        as usize;
+    let restored = vault.restore_snapshot(&note, index)?;
+    note_line_after(vault, &restored.path, id)
 }
 
 /// One successful response line carrying a payload, so no surface has to rephrase it.

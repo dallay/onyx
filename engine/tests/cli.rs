@@ -13,6 +13,28 @@ fn run(workspace: &Path, args: &[&str]) -> Output {
         .unwrap()
 }
 
+/// Run one command with [stdin] as its standard input.
+fn run_with_stdin(workspace: &Path, args: &[&str], stdin: &str) -> Output {
+    use std::io::Write as _;
+    use std::process::Stdio;
+    let mut child = Command::new(env!("CARGO_BIN_EXE_onyx"))
+        .arg("--workspace")
+        .arg(workspace)
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(stdin.as_bytes())
+        .unwrap();
+    child.wait_with_output().unwrap()
+}
+
 fn successful(output: Output) -> String {
     assert!(
         output.status.success(),
@@ -1005,4 +1027,67 @@ fn trash_sends_to_the_os_trash_where_one_exists_and_never_deletes() {
             "without an OS trash the file stays where it was"
         );
     }
+}
+
+#[test]
+fn snapshots_and_restore_snapshot_round_trip_through_the_cli() {
+    let workspace = tempdir().unwrap();
+    let root = workspace.path();
+    let original = "---\ntitle: A\n---\n\nuno\n";
+    fs::write(root.join("a.md"), original).unwrap();
+
+    // A body edit takes one snapshot of the content it replaced.
+    let saved = run_with_stdin(root, &["set-body", "a.md"], "dos\n");
+    successful(saved);
+    let listed: Value =
+        serde_json::from_str(&successful(run(root, &["snapshots", "a.md", "--json"]))).unwrap();
+    assert_eq!(listed["path"], "a.md", "{listed}");
+    let snapshots = listed["snapshots"].as_array().unwrap();
+    assert_eq!(snapshots.len(), 1, "{listed}");
+    assert_eq!(snapshots[0]["op"], "set-body", "{listed}");
+    assert_eq!(snapshots[0]["index"], 0, "{listed}");
+
+    // The text output is one line per snapshot, newest first.
+    let text = successful(run(root, &["snapshots", "a.md"]));
+    assert_eq!(text.lines().count(), 1, "{text}");
+    assert!(text.contains("set-body"), "{text}");
+
+    // Restoring rewrites the whole file with the snapshot's bytes.
+    let restored = successful(run(root, &["restore-snapshot", "a.md", "0"]));
+    assert_eq!(restored.trim(), "a.md");
+    assert_eq!(fs::read_to_string(root.join("a.md")).unwrap(), original);
+
+    // The restore itself took a snapshot of what it replaced.
+    let listed: Value =
+        serde_json::from_str(&successful(run(root, &["snapshots", "a.md", "--json"]))).unwrap();
+    assert_eq!(listed["snapshots"].as_array().unwrap().len(), 2, "{listed}");
+    assert_eq!(listed["snapshots"][0]["op"], "restore-snapshot", "{listed}");
+
+    // An index without a snapshot fails and the file stays as it is.
+    let missing = run(root, &["restore-snapshot", "a.md", "9"]);
+    assert!(!missing.status.success());
+    let stderr = String::from_utf8_lossy(&missing.stderr);
+    assert!(stderr.contains("snapshot"), "{stderr}");
+    assert_eq!(fs::read_to_string(root.join("a.md")).unwrap(), original);
+}
+
+#[test]
+fn the_hidden_snapshots_directory_is_refused_by_the_cli_too() {
+    let workspace = tempdir().unwrap();
+    let root = workspace.path();
+    fs::write(
+        root.join("a.md"),
+        "---\ntitle: A\n---\n\nuno\n",
+    )
+    .unwrap();
+    successful(run_with_stdin(root, &["set-body", "a.md"], "dos\n"));
+
+    let output = run(root, &["trash", ".onyx/snapshots"]);
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("hidden"), "{stderr}");
+    // Nothing was touched: the store still holds the snapshot it had.
+    let store = root.join(".onyx").join("snapshots").join("a.md");
+    assert!(store.is_dir(), "the store survives a refused trash");
+    assert_eq!(fs::read_dir(&store).unwrap().count(), 2, "content + manifest");
 }

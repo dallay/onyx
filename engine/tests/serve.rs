@@ -459,7 +459,7 @@ fn every_command_answers_one_round_trip_with_the_same_payload_as_the_json_cli() 
     let root = dir.path();
     let mut server = Server::open(root);
 
-    let cases: [(Value, &[&str]); 10] = [
+    let cases: [(Value, &[&str]); 11] = [
         (json!({"id": 1, "cmd": "check"}), &["check"]),
         (
             json!({"id": "dos", "cmd": "list", "type": "Technology"}),
@@ -509,6 +509,12 @@ fn every_command_answers_one_round_trip_with_the_same_payload_as_the_json_cli() 
             &["backlinks", "Kotlin"],
         ),
         (json!({"id": 6, "cmd": "tree"}), &["tree"]),
+        (
+            // Sin escritura previa, la nota no tiene snapshots y las dos superficies
+            // contestan la misma lista vacía.
+            json!({"id": "snap", "cmd": "snapshots", "note": "Kotlin"}),
+            &["snapshots", "Kotlin"],
+        ),
         (
             // El servidor escribe primero, así que la CLI repite las mismas operaciones
             // sobre lo ya escrito: poner el valor que ya tiene y borrar una clave que no
@@ -1558,13 +1564,17 @@ fn trash_sends_whole_folders_to_the_os_trash_or_refuses_without_deleting() {
     if cfg!(target_os = "macos") {
         assert_eq!(response["ok"], true, "{response}");
         assert_eq!(response["result"]["path"], "archive");
-        assert_eq!(files_under(root), Vec::<String>::new(), "{response}");
+        assert_eq!(
+            files_outside_hidden(root),
+            Vec::<String>::new(),
+            "{response}"
+        );
         let check = server.request(json!({"id": 2, "cmd": "check"}));
         assert_eq!(check["result"]["notes"], 0, "{check}");
     } else {
         assert_eq!(response["ok"], false, "{response}");
         assert_eq!(
-            files_under(root),
+            files_outside_hidden(root),
             vec![
                 "archive/a.md".to_owned(),
                 "archive/deep/b.md".to_owned(),
@@ -2043,11 +2053,12 @@ fn files_under(root: &Path) -> Vec<String> {
     files
 }
 
-/// The files under [root] that are not inside the trash, relative with `/`.
-fn files_outside_trash(root: &Path) -> Vec<String> {
+/// The files under [root] that are not inside the vault's own hidden folders —
+/// `.trash`, the trash of `delete`, and `.onyx`, the snapshot store — relative with `/`.
+fn files_outside_hidden(root: &Path) -> Vec<String> {
     files_under(root)
         .into_iter()
-        .filter(|file| !file.starts_with(".trash/"))
+        .filter(|file| !file.starts_with(".trash/") && !file.starts_with(".onyx/"))
         .collect()
 }
 
@@ -2095,7 +2106,7 @@ fn delete_moves_the_note_into_the_vault_trash_and_answers_what_moved() {
     // Nothing was deleted: the same bytes are at the trashed path, under the vault.
     assert_eq!(fs::read_to_string(root.join(&trashed)).unwrap(), body);
     assert_eq!(
-        files_outside_trash(root),
+        files_outside_hidden(root),
         vec!["cortex.md".to_owned(), "projects/alpine.md".to_owned()],
         "the note left the notes root and nothing else moved"
     );
@@ -2132,7 +2143,7 @@ fn delete_moves_the_note_into_the_vault_trash_and_answers_what_moved() {
         fs::read_to_string(root.join(&other)).unwrap(),
         "---\ntitle: Alpine copy\n---\n\nOtra nota.\n"
     );
-    assert_eq!(files_outside_trash(root), vec!["cortex.md".to_owned()]);
+    assert_eq!(files_outside_hidden(root), vec!["cortex.md".to_owned()]);
 
     let (status, stderr, stray) = server.close();
     assert!(status.success(), "a delete must not end the session");
@@ -2160,8 +2171,12 @@ fn delete_puts_the_trash_beside_a_narrowed_notes_root_and_not_inside_it() {
         "the trash belongs to the vault, not to the notes root: {trashed}"
     );
     assert!(workspace.path().join(&trashed).is_file());
+    let visible: Vec<String> = files_under(workspace.path())
+        .into_iter()
+        .filter(|file| !file.starts_with(".onyx/"))
+        .collect();
     assert_eq!(
-        files_under(workspace.path()),
+        visible,
         vec![trashed],
         "the notes root keeps no copy of the note"
     );
@@ -2597,6 +2612,443 @@ fn rename_keeps_every_line_around_the_title_untouched() {
         response["result"]["frontmatter"]["description"],
         "First line.\nSecond line.\n"
     );
+
+    let (status, _, _) = server.close();
+    assert!(status.success());
+}
+
+/// The snapshot files the store keeps for one note, sorted oldest first.
+fn snapshot_names_of(workspace: &Path, note: &str) -> Vec<String> {
+    let directory = workspace.join(".onyx").join("snapshots").join(note);
+    let Ok(entries) = fs::read_dir(&directory) else {
+        return Vec::new();
+    };
+    let mut names = Vec::new();
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.ends_with(".md") {
+            names.push(name);
+        }
+    }
+    names.sort();
+    names
+}
+
+/// The content of one snapshot file of one note.
+fn snapshot_content(workspace: &Path, note: &str, name: &str) -> String {
+    fs::read_to_string(
+        workspace
+            .join(".onyx")
+            .join("snapshots")
+            .join(note)
+            .join(name),
+    )
+    .unwrap()
+}
+
+#[test]
+fn every_write_takes_a_snapshot_of_the_content_it_replaces_and_none_is_indexed() {
+    let workspace = tempdir().unwrap();
+    let root = workspace.path();
+    note_file(root, "kotlin.md", KOTLIN);
+    note_file(root, "cortex.md", CORTEX);
+    let mut server = Server::open(root);
+
+    // A body edit snapshots the content it replaces, byte for byte.
+    let saved = server.request(json!({
+        "id": 1, "cmd": "set-body", "note": "Kotlin", "body": "Lenguaje renovado.\n"
+    }));
+    assert_eq!(saved["ok"], true, "{saved}");
+    let names = snapshot_names_of(root, "kotlin.md");
+    assert_eq!(names.len(), 1, "one write, one snapshot: {names:?}");
+    assert!(names[0].ends_with("-set-body.md"), "{names:?}");
+    assert_eq!(snapshot_content(root, "kotlin.md", &names[0]), KOTLIN);
+
+    // A properties edit snapshots the content it replaces, frontmatter included.
+    let saved = server.request(json!({
+        "id": 2, "cmd": "set-properties", "note": "Kotlin",
+        "ops": [{"set": "status", "value": "done"}],
+    }));
+    assert_eq!(saved["ok"], true, "{saved}");
+    let names = snapshot_names_of(root, "kotlin.md");
+    assert_eq!(names.len(), 2, "{names:?}");
+    assert!(names[1].ends_with("-set-properties.md"), "{names:?}");
+    assert_eq!(
+        snapshot_content(root, "kotlin.md", &names[1]),
+        "---\nid: kotlin\ntitle: Kotlin\ntype: Technology\ntags: [language]\n---\n\nLenguaje renovado.\n"
+    );
+
+    // A single-property write snapshots too, and a no-op write — one that does not
+    // touch the file at all — takes none.
+    let saved = server.request(json!({
+        "id": 3, "cmd": "set-property", "note": "Kotlin", "key": "absent", "remove": true
+    }));
+    assert_eq!(saved["ok"], true, "{saved}");
+    assert_eq!(
+        snapshot_names_of(root, "kotlin.md").len(),
+        2,
+        "a write that changes nothing takes no snapshot"
+    );
+    let saved = server.request(json!({
+        "id": 4, "cmd": "set-property", "note": "Kotlin", "key": "status", "value": "draft"
+    }));
+    assert_eq!(saved["ok"], true, "{saved}");
+    let names = snapshot_names_of(root, "kotlin.md");
+    assert_eq!(names.len(), 3, "{names:?}");
+    assert!(names[2].ends_with("-set-property.md"), "{names:?}");
+
+    // A new note is snapshotted in the state it was born in: empty.
+    let created = server.request(json!({"id": 5, "cmd": "new-note", "path": "ideas/hoy.md"}));
+    assert_eq!(created["ok"], true, "{created}");
+    let new_note_names = snapshot_names_of(root, "ideas/hoy.md");
+    assert_eq!(
+        new_note_names.len(),
+        1,
+        "the empty state is the note's first snapshot: {new_note_names:?}"
+    );
+    assert!(new_note_names[0].ends_with("-new-note.md"), "{new_note_names:?}");
+    assert_eq!(
+        snapshot_content(root, "ideas/hoy.md", &new_note_names[0]),
+        ""
+    );
+
+    // Every snapshot is also a manifest the store keeps beside its content file.
+    let manifest = fs::read_to_string(
+        root.join(".onyx")
+            .join("snapshots")
+            .join("kotlin.md")
+            .join(names[2].replace(".md", ".json")),
+    )
+    .unwrap();
+    let manifest: Value = serde_json::from_str(&manifest).unwrap();
+    assert_eq!(manifest["path"], "kotlin.md", "{manifest}");
+    assert_eq!(manifest["op"], "set-property", "{manifest}");
+    assert!(
+        manifest["timestamp"].as_str().unwrap().contains("T"),
+        "{manifest}"
+    );
+
+    // And none of it is indexed: the vault still answers with exactly its notes, the
+    // tree never shows the hidden store, and the counts do not move.
+    let check = server.request(json!({"id": 6, "cmd": "check"}));
+    assert_eq!(check["result"]["notes"], 3, "{check}");
+    let tree = server.request(json!({"id": 7, "cmd": "tree"}));
+    let paths: Vec<&str> = tree["result"]["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|entry| entry["path"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        paths,
+        vec!["cortex.md", "ideas", "ideas/hoy.md", "kotlin.md"],
+        "{tree}"
+    );
+
+    let (status, stderr, stray) = server.close();
+    assert!(status.success());
+    assert_eq!(stderr, "");
+    assert_eq!(stray, "");
+}
+
+#[test]
+fn move_and_rename_snapshot_the_moved_note_and_every_note_they_rewrite() {
+    let workspace = tempdir().unwrap();
+    let root = workspace.path();
+    let kotlin = "---\nid: kotlin\ntitle: Kotlin\n---\n\nLenguaje.\n";
+    note_file(root, "langs/kotlin.md", kotlin);
+    let reader = "---\ntitle: Lector\n---\n\nLee [[langs/kotlin]].\n";
+    note_file(root, "reader.md", reader);
+    let mut server = Server::open(root);
+
+    let moved = server.request(json!({
+        "id": 1, "cmd": "move", "path": "langs/kotlin.md", "new_path": "languages/kotlin.md"
+    }));
+    assert_eq!(moved["ok"], true, "{moved}");
+
+    // The moved note is snapshotted at the path it arrived at, with the bytes it had.
+    let names = snapshot_names_of(root, "languages/kotlin.md");
+    assert_eq!(names.len(), 1, "{names:?}");
+    assert!(names[0].ends_with("-move.md"), "{names:?}");
+    assert_eq!(snapshot_content(root, "languages/kotlin.md", &names[0]), kotlin);
+
+    // And so is every note whose references were rewritten, before the rewrite.
+    let names = snapshot_names_of(root, "reader.md");
+    assert_eq!(names.len(), 1, "{names:?}");
+    assert_eq!(snapshot_content(root, "reader.md", &names[0]), reader);
+
+    let renamed = server.request(json!({
+        "id": 2, "cmd": "rename", "note": "languages/kotlin", "title": "Kotlin JVM"
+    }));
+    assert_eq!(renamed["ok"], true, "{renamed}");
+
+    // The renamed note is snapshotted under the name it has now, and the notes that
+    // followed it under theirs — each with the content the rename replaced.
+    let names = snapshot_names_of(root, "languages/Kotlin JVM.md");
+    assert_eq!(names.len(), 1, "{names:?}");
+    assert!(names[0].ends_with("-rename.md"), "{names:?}");
+    assert_eq!(snapshot_content(root, "languages/Kotlin JVM.md", &names[0]), kotlin);
+    let names = snapshot_names_of(root, "reader.md");
+    assert_eq!(names.len(), 2, "{names:?}");
+    assert!(names[1].ends_with("-rename.md"), "{names:?}");
+    assert_eq!(
+        snapshot_content(root, "reader.md", &names[1]),
+        "---\ntitle: Lector\n---\n\nLee [[languages/kotlin]].\n"
+    );
+
+    // Snapshots follow the note's path, so the history is where the note is now.
+    let listed = server.request(json!({"id": 3, "cmd": "snapshots", "note": "Kotlin JVM"}));
+    assert_eq!(listed["ok"], true, "{listed}");
+    assert_eq!(listed["result"]["path"], "languages/Kotlin JVM.md", "{listed}");
+    assert_eq!(listed["result"]["snapshots"].as_array().unwrap().len(), 1, "{listed}");
+
+    let (status, stderr, stray) = server.close();
+    assert!(status.success());
+    assert_eq!(stderr, "");
+    assert_eq!(stray, "");
+}
+
+#[test]
+fn trash_and_delete_snapshot_the_content_before_it_leaves_the_vault() {
+    let workspace = tempdir().unwrap();
+    let root = workspace.path();
+    let alpine = "---\nid: alpine\ntitle: Alpine\n---\n\nCuerpo con bytes.\n";
+    note_file(root, "alpine.md", alpine);
+    note_file(root, "beta.md", "---\ntitle: Beta\n---\n\nCuerpo beta.\n");
+    let mut server = Server::open(root);
+
+    // An in-vault delete snapshots the note before its file moves to .trash.
+    let deleted = server.request(json!({"id": 1, "cmd": "delete", "note": "Alpine"}));
+    assert_eq!(deleted["ok"], true, "{deleted}");
+    let names = snapshot_names_of(root, "alpine.md");
+    assert_eq!(names.len(), 1, "{names:?}");
+    assert!(names[0].ends_with("-delete.md"), "{names:?}");
+    assert_eq!(snapshot_content(root, "alpine.md", &names[0]), alpine);
+    let check = server.request(json!({"id": 2, "cmd": "check"}));
+    assert_eq!(check["result"]["notes"], 1, "{check}");
+
+    // A note the OS trash takes is snapshotted before it leaves; a trash that is
+    // refused — no OS trash — snapshots nothing, because nothing left.
+    let trashed = server.request(json!({"id": 3, "cmd": "trash", "path": "beta.md"}));
+    if cfg!(target_os = "macos") {
+        assert_eq!(trashed["ok"], true, "{trashed}");
+        let names = snapshot_names_of(root, "beta.md");
+        assert_eq!(names.len(), 1, "{names:?}");
+        assert!(names[0].ends_with("-trash.md"), "{names:?}");
+        assert_eq!(
+            snapshot_content(root, "beta.md", &names[0]),
+            "---\ntitle: Beta\n---\n\nCuerpo beta.\n"
+        );
+    } else {
+        assert_eq!(trashed["ok"], false, "{trashed}");
+        assert!(
+            snapshot_names_of(root, "beta.md").is_empty(),
+            "a refused trash leaves the note and takes no snapshot"
+        );
+    }
+
+    let (status, stderr, stray) = server.close();
+    assert!(status.success());
+    assert_eq!(stderr, "");
+    assert_eq!(stray, "");
+}
+
+#[test]
+fn a_folder_the_trash_takes_snapshots_every_note_under_it() {
+    let workspace = tempdir().unwrap();
+    let root = workspace.path();
+    note_file(root, "archive/a.md", "---\ntitle: A\n---\n\nCuerpo A.\n");
+    note_file(root, "archive/deep/b.md", "---\ntitle: B\n---\n\nCuerpo B.\n");
+    let mut server = Server::open(root);
+
+    let response = server.request(json!({"id": 1, "cmd": "trash", "path": "archive"}));
+    if cfg!(target_os = "macos") {
+        assert_eq!(response["ok"], true, "{response}");
+        for (note, body) in [
+            ("archive/a.md", "---\ntitle: A\n---\n\nCuerpo A.\n"),
+            ("archive/deep/b.md", "---\ntitle: B\n---\n\nCuerpo B.\n"),
+        ] {
+            let names = snapshot_names_of(root, note);
+            assert_eq!(names.len(), 1, "{note}: {names:?}");
+            assert!(names[0].ends_with("-trash.md"), "{names:?}");
+            assert_eq!(snapshot_content(root, note, &names[0]), body);
+        }
+        let check = server.request(json!({"id": 2, "cmd": "check"}));
+        assert_eq!(check["result"]["notes"], 0, "{check}");
+    } else {
+        assert_eq!(response["ok"], false, "{response}");
+        assert!(snapshot_names_of(root, "archive/a.md").is_empty());
+        assert!(snapshot_names_of(root, "archive/deep/b.md").is_empty());
+    }
+
+    let (status, _, _) = server.close();
+    assert!(status.success());
+}
+
+#[test]
+fn snapshots_are_bounded_at_fifty_per_note_and_the_oldest_is_pruned() {
+    let workspace = tempdir().unwrap();
+    let root = workspace.path();
+    note_file(root, "kotlin.md", KOTLIN);
+    let mut server = Server::open(root);
+
+    for turn in 1..=55 {
+        let saved = server.request(json!({
+            "id": turn, "cmd": "set-body", "note": "Kotlin", "body": format!("Turn {turn}.\n")
+        }));
+        assert_eq!(saved["ok"], true, "turn {turn}: {saved}");
+    }
+
+    // Fifty snapshots stay; the fifty-five writes left the first five behind.
+    let names = snapshot_names_of(root, "kotlin.md");
+    assert_eq!(names.len(), 50, "{:?}\n", names.first());
+    let listed = server.request(json!({"id": 56, "cmd": "snapshots", "note": "Kotlin"}));
+    assert_eq!(listed["ok"], true, "{listed}");
+    assert_eq!(listed["result"]["snapshots"].as_array().unwrap().len(), 50);
+
+    // The newest snapshot holds the content the last write replaced, and the oldest
+    // one that survived is the sixth write's — the content of the fifth turn: the
+    // fifty-five writes pruned their own first five snapshots, oldest first.
+    let names = snapshot_names_of(root, "kotlin.md");
+    assert_eq!(names.len(), 50, "{names:?}");
+    assert_eq!(
+        snapshot_content(root, "kotlin.md", &names[0]),
+        "---\nid: kotlin\ntitle: Kotlin\ntype: Technology\ntags: [language]\n---\n\nTurn 5.\n"
+    );
+    assert_eq!(
+        snapshot_content(root, "kotlin.md", &names[49]),
+        "---\nid: kotlin\ntitle: Kotlin\ntype: Technology\ntags: [language]\n---\n\nTurn 54.\n"
+    );
+
+    // Restoring the newest snapshot brings back the last write's previous content.
+    let restored = server.request(json!({"id": 57, "cmd": "restore-snapshot", "note": "Kotlin", "index": 0}));
+    assert_eq!(restored["ok"], true, "{restored}");
+    assert!(
+        restored["result"]["source"].as_str().unwrap().ends_with("Turn 54.\n"),
+        "{restored}"
+    );
+
+    let (status, _, _) = server.close();
+    assert!(status.success());
+}
+
+#[test]
+fn snapshots_list_in_reverse_chronological_order_with_index_timestamp_and_op() {
+    let workspace = tempdir().unwrap();
+    let root = workspace.path();
+    note_file(root, "kotlin.md", KOTLIN);
+    note_file(root, "cortex.md", CORTEX);
+    let mut server = Server::open(root);
+
+    server.request(json!({"id": 1, "cmd": "set-body", "note": "Kotlin", "body": "Uno.\n"}));
+    server.request(json!({
+        "id": 2, "cmd": "set-properties", "note": "Kotlin",
+        "ops": [{"set": "status", "value": "done"}],
+    }));
+    server.request(json!({"id": 3, "cmd": "set-property", "note": "Kotlin", "key": "weight", "value": 7}));
+
+    let listed = server.request(json!({"id": 4, "cmd": "snapshots", "note": "Kotlin"}));
+    assert_eq!(listed["ok"], true, "{listed}");
+    assert_eq!(listed["result"]["path"], "kotlin.md", "{listed}");
+    let snapshots = listed["result"]["snapshots"].as_array().unwrap();
+    assert_eq!(snapshots.len(), 3, "{listed}");
+    let ops: Vec<&str> = snapshots.iter().map(|s| s["op"].as_str().unwrap()).collect();
+    assert_eq!(ops, vec!["set-property", "set-properties", "set-body"], "{listed}");
+    let stamps: Vec<&str> = snapshots
+        .iter()
+        .map(|s| s["timestamp"].as_str().unwrap())
+        .collect();
+    let mut sorted = stamps.clone();
+    sorted.sort();
+    sorted.reverse();
+    assert_eq!(stamps, sorted, "newest first: {listed}");
+    for (index, snapshot) in snapshots.iter().enumerate() {
+        assert_eq!(snapshot["index"], index, "{snapshot}");
+    }
+
+    // A note without snapshots answers an empty list, not an error.
+    let empty = server.request(json!({"id": 5, "cmd": "snapshots", "note": "Cortex"}));
+    assert_eq!(empty["ok"], true, "{empty}");
+    assert_eq!(empty["result"]["snapshots"], json!([]), "{empty}");
+
+    let (status, _, _) = server.close();
+    assert!(status.success());
+}
+
+#[test]
+fn restore_snapshot_writes_the_snapshot_bytes_exactly_and_takes_its_own_snapshot() {
+    let workspace = tempdir().unwrap();
+    let root = workspace.path();
+    let original = "---\ntitle: A\n---\n\nuno\n";
+    note_file(root, "a.md", original);
+    let mut server = Server::open(root);
+
+    // Two writes: a property that set-body would preserve, and a body it would replace.
+    server.request(json!({
+        "id": 1, "cmd": "set-properties", "note": "a.md", "ops": [{"set": "status", "value": "active"}]
+    }));
+    server.request(json!({"id": 2, "cmd": "set-body", "note": "a.md", "body": "dos\n"}));
+    let with_status = "---\ntitle: A\nstatus: active\n---\n\ndos\n";
+    assert_eq!(fs::read_to_string(root.join("a.md")).unwrap(), with_status);
+
+    // Restoring the first snapshot rewrites the WHOLE file with the snapshot bytes:
+    // unlike set-body, the frontmatter the note has now is not preserved.
+    let restored = server.request(json!({"id": 3, "cmd": "restore-snapshot", "note": "a.md", "index": 1}));
+    assert_eq!(restored["ok"], true, "{restored}");
+    assert_eq!(fs::read_to_string(root.join("a.md")).unwrap(), original);
+
+    // The restore is itself a write through the normal path: what it replaced is
+    // snapshotted first, exactly like a body edit.
+    let listed = server.request(json!({"id": 4, "cmd": "snapshots", "note": "a.md"}));
+    let snapshots = listed["result"]["snapshots"].as_array().unwrap();
+    assert_eq!(snapshots.len(), 3, "{listed}");
+    assert_eq!(snapshots[0]["op"], "restore-snapshot", "{listed}");
+    assert_eq!(snapshots[1]["op"], "set-body", "{listed}");
+    assert_eq!(snapshots[2]["op"], "set-properties", "{listed}");
+
+    // Restoring that newest snapshot brings the file back to what the restore replaced.
+    let restored = server.request(json!({"id": 5, "cmd": "restore-snapshot", "note": "a.md", "index": 0}));
+    assert_eq!(restored["ok"], true, "{restored}");
+    assert_eq!(fs::read_to_string(root.join("a.md")).unwrap(), with_status);
+
+    // An index without a snapshot is refused, and the file stays as it is.
+    let missing = server.request(json!({"id": 6, "cmd": "restore-snapshot", "note": "a.md", "index": 9}));
+    assert_eq!(missing["ok"], false, "{missing}");
+    assert_eq!(fs::read_to_string(root.join("a.md")).unwrap(), with_status);
+
+    let (status, stderr, stray) = server.close();
+    assert!(status.success());
+    assert_eq!(stderr, "");
+    assert_eq!(stray, "");
+}
+
+#[test]
+fn the_hidden_snapshots_directory_is_refused_like_any_hidden_entry() {
+    let workspace = tempdir().unwrap();
+    let root = workspace.path();
+    note_file(root, "kotlin.md", KOTLIN);
+    let mut server = Server::open(root);
+    server.request(json!({"id": 1, "cmd": "set-body", "note": "Kotlin", "body": "Uno.\n"}));
+    assert!(!snapshot_names_of(root, "kotlin.md").is_empty());
+
+    // A trash of the store is refused by the same rule that refuses every hidden path.
+    let trashed = server.request(json!({"id": 2, "cmd": "trash", "path": ".onyx/snapshots"}));
+    assert_eq!(trashed["ok"], false, "{trashed}");
+    assert!(
+        trashed["error"].as_str().unwrap().contains("hidden"),
+        "{trashed}"
+    );
+    // So is a delete: the store is not a note the graph ever indexed.
+    let deleted = server.request(json!({"id": 3, "cmd": "delete", "note": ".onyx/snapshots"}));
+    assert_eq!(deleted["ok"], false, "{deleted}");
+    // And a move would hide it from the indexer, so it is refused too.
+    let moved = server.request(json!({
+        "id": 4, "cmd": "move", "path": ".onyx/snapshots", "new_path": "snapshots"
+    }));
+    assert_eq!(moved["ok"], false, "{moved}");
+
+    // Nothing was touched: the store still holds the snapshot it had.
+    assert_eq!(snapshot_names_of(root, "kotlin.md").len(), 1);
 
     let (status, _, _) = server.close();
     assert!(status.success());

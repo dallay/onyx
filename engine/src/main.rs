@@ -4,7 +4,7 @@ use onyx_cli::{
     Direction as FilterDirection, Edge, Frontmatter, Graph, LayoutOptions, Note, PropertyOp,
     Query, Relation, Result, Selection, Session, TreeKind, Vault, broken_links_note,
     create_note_at, created_payload, delete_payload, layout_payload, move_payload, notes_path,
-    payload, rename_payload, select, set_body, set_properties, tree_payload, vault_graph_payload,
+    payload, rename_payload, select, snapshots_payload, tree_payload, vault_graph_payload,
 };
 use serde::Serialize;
 use std::io::{BufRead, Read, Write};
@@ -86,6 +86,12 @@ enum Action {
     Move { path: String, new_path: String },
     /// Send a note or folder to the OS trash; on platforms without one it is refused.
     Trash { path: String },
+    /// List a note's recovery snapshots: the content every vault write replaced,
+    /// newest first.
+    Snapshots { note: String },
+    /// Restore a snapshot of a note by its index in `snapshots` (0 is the newest),
+    /// keeping a snapshot of the content it replaces.
+    RestoreSnapshot { note: String, index: usize },
     /// List notes, optionally filtering by type.
     List {
         #[arg(long = "type")]
@@ -213,6 +219,10 @@ fn run(cli: Cli) -> Result<()> {
             return move_at(&workspace, &notes_root, path, new_path, json);
         }
         Action::Trash { path } => return trash_at(&workspace, &notes_root, path, json),
+        Action::Snapshots { note } => return snapshots_at(&workspace, &notes_root, note, json),
+        Action::RestoreSnapshot { note, index } => {
+            return restore_snapshot_at(&workspace, &notes_root, note, *index, json);
+        }
         Action::SetProperties {
             note,
             set,
@@ -241,11 +251,13 @@ fn run(cli: Cli) -> Result<()> {
 
     match command {
         Action::SetBody { note } => {
-            let index = graph.resolve(&note)?;
-            let relative = graph.notes[index].relative_path.clone();
+            let mut vault = Vault::at(&workspace, &notes_root);
+            vault.refresh()?;
+            let index = vault.graph().resolve(note.as_str())?;
+            let relative = vault.graph().notes[index].relative_path.clone();
             let mut body = String::new();
             std::io::stdin().read_to_string(&mut body)?;
-            set_body(&notes_path(&workspace, &notes_root).join(&relative), &body)?;
+            vault.write_body(&relative, &body)?;
             println!("{relative}");
             return Ok(());
         }
@@ -258,6 +270,8 @@ fn run(cli: Cli) -> Result<()> {
         | Action::NewFolder { .. }
         | Action::Move { .. }
         | Action::Trash { .. }
+        | Action::Snapshots { .. }
+        | Action::RestoreSnapshot { .. }
         | Action::SetProperties { .. } => {
             unreachable!()
         }
@@ -487,6 +501,50 @@ fn trash_at(workspace: &Path, notes_root: &Path, path: &str, json: bool) -> Resu
     Ok(())
 }
 
+/// List a note's recovery snapshots, newest first, one line per snapshot.
+fn snapshots_at(workspace: &Path, notes_root: &Path, note: &str, json: bool) -> Result<()> {
+    let mut vault = Vault::at(workspace, notes_root);
+    let listing = vault.snapshots(note)?;
+    if json {
+        return emit(&snapshots_payload(&listing, vault.graph().warnings.as_slice()));
+    }
+    if listing.snapshots.is_empty() {
+        println!("No snapshots.");
+        return Ok(());
+    }
+    for snapshot in &listing.snapshots {
+        println!("{}  {}  {}", snapshot.index, snapshot.timestamp, snapshot.op);
+    }
+    Ok(())
+}
+
+/// Restore one snapshot of a note and print the path the note has now; with `--json`
+/// the payload is the note in the same shape `show` produces.
+fn restore_snapshot_at(
+    workspace: &Path,
+    notes_root: &Path,
+    note: &str,
+    index: usize,
+    json: bool,
+) -> Result<()> {
+    let mut vault = Vault::at(workspace, notes_root);
+    let restored = vault.restore_snapshot(note, index)?;
+    if json {
+        let position = vault
+            .graph()
+            .notes
+            .iter()
+            .position(|note| note.relative_path == restored.path)
+            .ok_or_else(|| format!("the note {} is missing from the vault", restored.path))?;
+        return emit(&payload(
+            vault.graph(),
+            Selection::Show(&vault.graph().notes[position]),
+        ));
+    }
+    println!("{}", restored.path);
+    Ok(())
+}
+
 /// Set, remove and rename several frontmatter keys of a note in one atomic write, and print
 /// the path the note has now.
 ///
@@ -509,9 +567,7 @@ fn set_properties_at(
         let index = graph.resolve(note)?;
         graph.notes[index].relative_path.clone()
     };
-    set_properties(&vault.root().join(&relative), &ops)?;
-    vault.invalidate(&relative);
-    vault.refresh()?;
+    vault.write_properties(&relative, &ops)?;
     let index = vault
         .graph()
         .notes
