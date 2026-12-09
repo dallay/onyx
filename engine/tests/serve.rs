@@ -684,13 +684,14 @@ fn tree_lists_folders_and_notes_of_a_nested_vault_in_a_deterministic_order() {
         json!([
             {"kind": "note", "path": "cortex.md"},
             {"kind": "note", "path": "kotlin.md"},
+            {"kind": "file", "path": "notas.txt"},
             {"kind": "folder", "path": "projects"},
             {"kind": "folder", "path": "projects/2024"},
             {"kind": "note", "path": "projects/2024/plan.md"},
             {"kind": "note", "path": "projects/README.md"},
             {"kind": "folder", "path": "projects/empty"},
         ]),
-        "folders, notes, nested folders and empty folders, sorted by path: {response}"
+        "folders, notes and attachments, nested folders and empty folders, sorted by path: {response}"
     );
     assert_eq!(response["result"]["warnings"], json!([]));
 
@@ -700,6 +701,132 @@ fn tree_lists_folders_and_notes_of_a_nested_vault_in_a_deterministic_order() {
     // A second tree over the same vault answers identically: the order is not the walk's.
     let again = server.request(json!({"id": 2, "cmd": "tree"}));
     assert_eq!(again["result"]["entries"], response["result"]["entries"]);
+
+    let (status, stderr, stray) = server.close();
+    assert!(status.success());
+    assert_eq!(stderr, "");
+    assert_eq!(stray, "");
+}
+
+/// Un archivo sin extensión y uno con ella, un `.MD` en mayúsculas, entradas ocultas, la
+/// papelera y un enlace: exactamente las formas en que un adjunto se distingue de una nota.
+fn attachments_vault() -> tempfile::TempDir {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    note_file(root, "kotlin.md", KOTLIN);
+    fs::write(root.join("img.png"), "PNG").unwrap();
+    note_file(root, "deep/nested/audio.mp3.txt.md", "# Doble extensión\n");
+    fs::write(root.join("deep/nested/audio.mp3"), "MP3").unwrap();
+    fs::write(root.join("LICENCIA"), "Sin extensión.\n").unwrap();
+    // El indexador lee Markdown sin distinguir mayúsculas: un `.MD` es una nota, nunca un adjunto.
+    note_file(root, "upper.MD", "# Mayúsculas\n");
+    fs::create_dir_all(root.join(".oculto")).unwrap();
+    fs::write(root.join(".oculto/adjunto.png"), "PNG").unwrap();
+    fs::write(root.join(".secreto.txt"), "Oculta.\n").unwrap();
+    fs::create_dir_all(root.join(".trash")).unwrap();
+    fs::write(root.join(".trash/viejo.png"), "PNG").unwrap();
+    // Un enlace no se lista ni se recorre, igual que el indexador lo ve.
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(root.join("kotlin.md"), root.join("enlace.md")).unwrap();
+    dir
+}
+
+#[test]
+fn tree_lists_attachments_as_files_with_the_indexer_policy() {
+    let dir = attachments_vault();
+    let root = dir.path();
+    let mut server = Server::open(root);
+
+    let response = server.request(json!({"id": 1, "cmd": "tree"}));
+    assert_eq!(response["ok"], true, "{response}");
+    assert_eq!(
+        response["result"]["entries"],
+        json!([
+            {"kind": "file", "path": "LICENCIA"},
+            {"kind": "folder", "path": "deep"},
+            {"kind": "folder", "path": "deep/nested"},
+            {"kind": "file", "path": "deep/nested/audio.mp3"},
+            {"kind": "note", "path": "deep/nested/audio.mp3.txt.md"},
+            {"kind": "file", "path": "img.png"},
+            {"kind": "note", "path": "kotlin.md"},
+            {"kind": "note", "path": "upper.MD"},
+        ]),
+        "attachments as files, any extension, and an extensionless file too: {response}"
+    );
+    assert_eq!(response["result"]["warnings"], json!([]));
+
+    // The same payload the protocol publishes is what `--json` prints.
+    assert_eq!(response["result"], cli_json(root, &["tree"]));
+
+    // A second tree over the same vault answers identically.
+    let again = server.request(json!({"id": 2, "cmd": "tree"}));
+    assert_eq!(again["result"]["entries"], response["result"]["entries"]);
+
+    let (status, stderr, stray) = server.close();
+    assert!(status.success());
+    assert_eq!(stderr, "");
+    assert_eq!(stray, "");
+}
+
+#[test]
+fn tree_picks_up_attachments_created_and_deleted_outside_the_vault() {
+    let dir = nested_vault();
+    let root = dir.path();
+    let notes = [
+        ("kotlin.md", KOTLIN),
+        ("cortex.md", CORTEX),
+        ("projects/README.md", "# Proyectos\n"),
+    ];
+    let mut server = Server::open(root);
+
+    // An attachment an external editor drops into the vault is on the next tree.
+    fs::write(root.join("projects/logotipo.png"), "PNG").unwrap();
+    let created = server.request(json!({"id": 1, "cmd": "tree"}));
+    assert_eq!(created["ok"], true, "{created}");
+    let kinds = created["result"]["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|entry| {
+            (
+                entry["path"].as_str().unwrap(),
+                entry["kind"].as_str().unwrap(),
+            )
+        })
+        .collect::<Vec<_>>();
+    assert!(
+        kinds.contains(&("projects/logotipo.png", "file")),
+        "the external attachment is a file entry: {kinds:?}"
+    );
+    assert!(
+        kinds.contains(&("notas.txt", "file")),
+        "the attachments the vault already had stay: {kinds:?}"
+    );
+
+    // And one an external editor takes away is off the next tree.
+    fs::remove_file(root.join("projects/logotipo.png")).unwrap();
+    let deleted = server.request(json!({"id": 2, "cmd": "tree"}));
+    assert_eq!(deleted["ok"], true, "{deleted}");
+    assert_eq!(
+        deleted["result"]["entries"],
+        json!(created["result"]["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|entry| entry["path"] != "projects/logotipo.png")
+            .cloned()
+            .collect::<Vec<_>>()),
+        "the attachment that left the vault is gone from the tree: {deleted}"
+    );
+
+    // Reading the tree never writes: the notes are byte for byte what they were.
+    for (path, body) in notes {
+        assert_eq!(
+            fs::read_to_string(root.join(path)).unwrap(),
+            body,
+            "{path} must be untouched"
+        );
+    }
 
     let (status, stderr, stray) = server.close();
     assert!(status.success());
@@ -1181,7 +1308,7 @@ fn the_full_mutation_sequence_answers_over_one_connection_and_keeps_the_rest_int
     let mut server = Server::open(root);
 
     let tree = server.request(json!({"id": 1, "cmd": "tree"}));
-    assert_eq!(tree["result"]["entries"].as_array().unwrap().len(), 7);
+    assert_eq!(tree["result"]["entries"].as_array().unwrap().len(), 8);
 
     let created = server.request(json!({
         "id": 2, "cmd": "new-note", "path": "projects/journal/hoy.md"
@@ -1208,6 +1335,7 @@ fn the_full_mutation_sequence_answers_over_one_connection_and_keeps_the_rest_int
             "archive/hoy.md".to_owned(),
             "cortex.md".to_owned(),
             "kotlin.md".to_owned(),
+            "notas.txt".to_owned(),
             "projects".to_owned(),
             "projects/2024".to_owned(),
             "projects/2024/plan.md".to_owned(),

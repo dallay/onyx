@@ -710,6 +710,7 @@ fn tree_prints_the_vault_structure_and_matches_the_json_payload() {
          \nfolder  projects/2024\
          \nnote  projects/2024/plan.md\
          \nfolder  projects/empty\
+         \nfile  projects/notas.txt\
          \n"
     );
 
@@ -723,6 +724,7 @@ fn tree_prints_the_vault_structure_and_matches_the_json_payload() {
             {"kind": "folder", "path": "projects/2024"},
             {"kind": "note", "path": "projects/2024/plan.md"},
             {"kind": "folder", "path": "projects/empty"},
+            {"kind": "file", "path": "projects/notas.txt"},
         ])
     );
 }

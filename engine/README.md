@@ -70,7 +70,7 @@ Una nota se serializa como `{id, title, kind, path, tags}`: `id` vale `null` si 
 | `backlinks` | `{backlinks, warnings}`, y cada entrada es `{source, predicate}`: la nota que apunta y la relación con la que lo hace |
 | `rename` | la nota en la forma de `show` más `previous_path` (la ruta que tenía), `rewritten` y `rewritten_paths` (las notas reescritas) y `broken_links` |
 | `delete` | `{path, trashed, warnings}`, con la ruta que tenía la nota y la de la papelera relativa al vault |
-| `tree` | `{entries, warnings}`, y cada entrada es `{kind, path}`: `folder` o `note`, con la ruta relativa a la raíz de notas, ordenada por ruta |
+| `tree` | `{entries, warnings}`, y cada entrada es `{kind, path}`: `folder`, `note` o `file` (un adjunto —un archivo que no es Markdown, con la extensión que sea o sin ella—), con la ruta relativa a la raíz de notas, ordenada por ruta |
 | `new-note` | la nota en la forma de `show`, porque el archivo acaba de escribirse y no lleva frontmatter |
 | `new-folder` | `{path, warnings}`, con la ruta relativa a la raíz de notas |
 | `move` | `{path, previous_path, links_updated, updated_paths, warnings}`, con la ruta que la entrada tiene ahora, la que tenía, cuántas referencias `[[...]]` se reescribieron y en qué notas |
@@ -204,19 +204,20 @@ Se rechazan las rutas que se salen de la raíz de notas y una raíz de notas que
 
 Estos cinco comandos gestionan la jerarquía del vault por ruta, igual que el explorador de archivos de Obsidian, y existen en la CLI y en el protocolo. Las rutas que piden y contestan son relativas a la raíz de notas, con `/` como separador, y siguen las mismas reglas que el resto del motor: una ruta que se sale de la raíz de notas, que trepa con `.` o `..`, que lleva un componente oculto —todo lo que empieza por punto es invisible para el indexador— o que lleva un carácter de control se rechaza antes de tocar nada.
 
-`tree` devuelve la estructura completa: carpetas y notas Markdown, recursivamente, como una lista plana ordenada por ruta. Una carpeta vacía forma parte de la estructura —es una carpeta donde se puede crear una nota—; las entradas ocultas, los archivos que no son `.md` y la papelera `.trash` no lo son, exactamente igual que el indexador ve el vault:
+`tree` devuelve la estructura completa: carpetas, notas Markdown y adjuntos, recursivamente, como una lista plana ordenada por ruta. Los adjuntos son los archivos que no son Markdown —cualquier extensión, y también un archivo sin extensión— y viajan como `kind: "file"`; el Markdown es siempre `note`, sin distinguir mayúsculas en la extensión, y los adjuntos no son notas: no entran en el grafo ni en las listas de notas. Una carpeta vacía forma parte de la estructura —es una carpeta donde se puede crear una nota—; las entradas ocultas, la papelera `.trash` y los enlaces simbólicos —que ni se listan ni se recorren— no lo son, exactamente igual que el indexador ve el vault:
 
 ```sh
 ./target/debug/onyx -w /tmp/onyx-demo tree
 # note  kotlin.md
 # folder  projects
 # note  projects/plan.md
+# file  projects/img.png
 
 ./target/debug/onyx -w /tmp/onyx-demo --json tree
 ```
 
 ```json
-{"entries": [{"kind": "folder", "path": "projects"}, {"kind": "note", "path": "kotlin.md"}], "warnings": []}
+{"entries": [{"kind": "folder", "path": "projects"}, {"kind": "note", "path": "kotlin.md"}, {"kind": "file", "path": "projects/img.png"}], "warnings": []}
 ```
 
 `new-note <ruta>` crea una nota Markdown vacía en la ruta pedida y crea las carpetas que falten por el camino. Nada se inventa para ella: es un archivo vacío, sin título y sin frontmatter, así que su título es el nombre del archivo. Una ruta que un archivo ya ocupa se rechaza, y nada se sobrescribe nunca. La ruta tiene que acabar en `.md`.
@@ -305,7 +306,7 @@ Los cinco comandos de estructura del vault están en el protocolo, con el mismo 
 
 ```json
 {"id": 21, "ok": true, "result": {"entries": [{"kind": "folder", "path": "projects"},
-  {"kind": "note", "path": "projects/plan.md"}], "warnings": []}}
+  {"kind": "note", "path": "projects/plan.md"}, {"kind": "file", "path": "projects/img.png"}], "warnings": []}}
 ```
 
 `new-note` crea la nota vacía —creando sus carpetas— y responde con ella en la misma forma que `show`, así que el cliente no necesita una segunda petición después de crearla; `new-folder` responde `{path, warnings}`:

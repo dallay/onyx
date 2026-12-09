@@ -644,15 +644,17 @@ impl Vault {
         })
     }
 
-    /// Read the vault structure: every folder and Markdown note under the notes root,
-    /// recursively, as a flat list of vault-relative paths sorted by path.
+    /// Read the vault structure: every folder, Markdown note and attachment under the
+    /// notes root, recursively, as a flat list of vault-relative paths sorted by path.
     ///
     /// Folders come ahead of their contents only because `/` sorts before any character
     /// a name after it can start with; the order is the sort itself, never the walk, so
     /// two trees over the same vault always answer the same list. Hidden entries —
-    /// everything that begins with a dot, the `.trash` included — and files that are not
-    /// Markdown are not part of the structure, exactly as the indexer sees the vault. An
-    /// empty folder is part of it: it is a folder a client can put a note into.
+    /// everything that begins with a dot, the `.trash` included — are not part of the
+    /// structure, exactly as the indexer sees the vault. Every Markdown file is a note;
+    /// every other file is an attachment, whatever its extension — or when it has none —
+    /// and a symlink is neither listed nor followed. An empty folder is part of the
+    /// structure: it is a folder a client can put a note into.
     pub fn tree(&mut self) -> Result<TreeListing> {
         self.refresh()?;
         let root = self.root.clone();
@@ -678,14 +680,13 @@ impl Vault {
                         path: relative,
                     });
                     pending.push(path);
-                } else if file_type.is_file()
-                    && path
+                } else if file_type.is_file() {
+                    let markdown = path
                         .extension()
                         .and_then(|extension| extension.to_str())
-                        .is_some_and(|extension| extension.eq_ignore_ascii_case("md"))
-                {
+                        .is_some_and(|extension| extension.eq_ignore_ascii_case("md"));
                     entries.push(TreeEntry {
-                        kind: TreeKind::Note,
+                        kind: if markdown { TreeKind::Note } else { TreeKind::File },
                         path: relative,
                     });
                 }
@@ -1143,11 +1144,12 @@ pub struct Moved {
     pub updated_paths: Vec<String>,
 }
 
-/// Whether one tree entry is a folder or a Markdown note.
+/// Whether one tree entry is a folder, a Markdown note or an attachment.
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub enum TreeKind {
     Folder,
     Note,
+    File,
 }
 
 /// One entry of the vault structure: what it is and its vault-relative path.
@@ -2338,7 +2340,8 @@ pub fn delete_payload<'a>(graph: &'a Graph, trashed: &'a Trashed) -> Payload<'a>
     })
 }
 
-/// The payload of a `tree`: the vault structure flat, folders and Markdown notes sorted by path.
+/// The payload of a `tree`: the vault structure flat, folders, Markdown notes and
+/// attachments sorted by path.
 pub fn tree_payload<'a>(listing: &'a TreeListing, warnings: &'a [String]) -> Payload<'a> {
     Payload::Tree(TreeResponse {
         entries: listing
@@ -2348,6 +2351,7 @@ pub fn tree_payload<'a>(listing: &'a TreeListing, warnings: &'a [String]) -> Pay
                 kind: match entry.kind {
                     TreeKind::Folder => "folder",
                     TreeKind::Note => "note",
+                    TreeKind::File => "file",
                 },
                 path: &entry.path,
             })

@@ -61,7 +61,8 @@ enum Action {
     Rename { note: String, title: String },
     /// Move a note to <vault>/.trash, keeping the file's bytes; never deletes it permanently.
     Delete { note: String },
-    /// Print the vault structure: every folder and Markdown note, recursively, sorted by path.
+    /// Print the vault structure: every folder, Markdown note and attachment,
+    /// recursively, sorted by path.
     Tree,
     /// Create an empty Markdown note at a vault-relative path, creating its folders on the way.
     NewNote { path: String },
@@ -379,6 +380,7 @@ fn tree_at(workspace: &Path, notes_root: &Path, json: bool) -> Result<()> {
         let kind = match entry.kind {
             TreeKind::Folder => "folder",
             TreeKind::Note => "note",
+            TreeKind::File => "file",
         };
         println!("{kind}  {}", entry.path);
     }
