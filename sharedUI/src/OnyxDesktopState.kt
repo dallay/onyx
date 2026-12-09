@@ -559,6 +559,16 @@ class OnyxDesktopState(
      */
     var draft by mutableStateOf("")
 
+    /**
+     * The caret or selection the editor's text field reports for [draft], as `first..last`
+     * inclusive over the characters, where `first == last` is the caret.
+     *
+     * It lives beside the draft because a format command — from the keyboard or the toolbar — has
+     * to know where the user was standing, and the field reports it here so a command can answer
+     * the new text and the new caret together. [startEdit] seeds it and [clearEdit] clears it.
+     */
+    var draftSelection by mutableStateOf(0..0)
+
     /** What [startEdit] put in [draft], so an untouched editor is not reported as unsaved. */
     private var seededDraft = ""
 
@@ -1654,6 +1664,7 @@ class OnyxDesktopState(
         draft = noteBody(shown.source)
         seededDraft = draft
         editedPath = shown.path
+        draftSelection = 0..0
         editing = true
     }
 
@@ -2681,6 +2692,23 @@ class OnyxDesktopState(
         editedPath = null
         draft = ""
         seededDraft = ""
+        draftSelection = 0..0
+    }
+
+    /**
+     * Applies one editor [format] command to the draft — one text mutation and the caret or
+     * selection it leaves behind.
+     *
+     * The command is one of the pure toggles (`com.dallay.onyx`'s editor format layer), so the
+     * state itself decides nothing about Markdown: it only carries the draft and the selection in,
+     * and out. A command while the editor is closed does nothing, because there is no draft to
+     * stand in.
+     */
+    fun applyEditorFormat(format: EditorFormat) {
+        if (!editing) return
+        val edit = format(draft, draftSelection)
+        draft = edit.text
+        draftSelection = edit.selection
     }
 
     private fun begin(): Int {

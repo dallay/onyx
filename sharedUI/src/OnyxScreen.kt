@@ -77,8 +77,10 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
@@ -1087,10 +1089,13 @@ private fun NoteTabView(tab: NoteRef, active: Boolean, onClick: () -> Unit, onCl
 }
 
 /**
- * The raw body of the note, in a multiline field bound to [OnyxDesktopState.draft].
+ * The raw body of the note, in a multiline field bound to [OnyxDesktopState.draft] and the
+ * selection it reports, with one row of format commands above it.
  *
  * The draft never contains the frontmatter, so this pane cannot show, edit or duplicate it: the
- * engine keeps that block byte for byte and only replaces what follows it.
+ * engine keeps that block byte for byte and only replaces what follows it. The selection travels
+ * with the text because the format commands need where the user is standing; the field reports it
+ * on every change and the state answers the new text and caret together.
  */
 @Composable
 private fun NoteEditor(shown: ShowResult, state: OnyxDesktopState, modifier: Modifier) {
@@ -1103,16 +1108,100 @@ private fun NoteEditor(shown: ShowResult, state: OnyxDesktopState, modifier: Mod
             style = MaterialTheme.typography.labelLarge,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
-        Spacer(Modifier.height(16.dp))
+        Spacer(Modifier.height(12.dp))
+        FormatToolbar(state)
+        Spacer(Modifier.height(8.dp))
+        val focusRequester = remember { FocusRequester() }
         OutlinedTextField(
-            value = state.draft,
-            onValueChange = { state.draft = it },
-            modifier = Modifier.fillMaxWidth().weight(1f),
+            value = TextFieldValue(
+                text = state.draft,
+                selection = if (state.draftSelection.first == state.draftSelection.last) {
+                    // A caret: a collapsed range, which may sit after the last character.
+                    TextRange(state.draftSelection.first)
+                } else {
+                    TextRange(state.draftSelection.first, state.draftSelection.last + 1)
+                },
+            ),
+            onValueChange = { value ->
+                state.draft = value.text
+                state.draftSelection = composeSelectionToEdit(value.text, value.selection)
+            },
+            modifier = Modifier.fillMaxWidth().weight(1f).focusRequester(focusRequester),
             label = { Text("Body") },
             placeholder = { Text("Write the note body as Markdown.") },
             textStyle = MaterialTheme.typography.bodyMedium.copy(fontFamily = FontFamily.Monospace),
         )
     }
+}
+
+/**
+ * One row of format commands above the editor, for the commands the keyboard hides.
+ *
+ * The buttons call the same pure toggles the chords call, so the two ways in cannot disagree. A
+ * click takes the focus from the field, so every button hands it back: the caret is already in
+ * the state, and the next keystroke belongs to the text, not to the toolbar.
+ */
+@Composable
+private fun FormatToolbar(state: OnyxDesktopState) {
+    val focusRequester = remember { FocusRequester() }
+    Row(
+        modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(Onyx.space.xs),
+    ) {
+        FormatButton("Toggle bold", "B", focusRequester, state, ::toggleBold)
+        FormatButton("Toggle italic", "I", focusRequester, state, ::toggleItalic)
+        FormatButton("Toggle strikethrough", "S", focusRequester, state, ::toggleStrikethrough)
+        FormatButton("Toggle highlight", "==", focusRequester, state, ::toggleHighlight)
+        FormatButton("Toggle inline code", "<>", focusRequester, state, ::toggleInlineCode)
+        FormatButton("Heading 1", "H1", focusRequester, state, ::heading1)
+        FormatButton("Heading 2", "H2", focusRequester, state, ::heading2)
+        FormatButton("Heading 3", "H3", focusRequester, state, ::heading3)
+        FormatButton("Remove heading", "Hx", focusRequester, state, ::removeHeading)
+        FormatButton("Toggle blockquote", ">", focusRequester, state, ::toggleBlockquote)
+        FormatButton("Toggle bullet list", "•", focusRequester, state, ::toggleBulletList)
+        FormatButton("Toggle numbered list", "1.", focusRequester, state, ::toggleNumberedList)
+        FormatButton("Toggle task checkbox", "☑", focusRequester, state, ::toggleTaskCheckbox)
+        FormatButton("Toggle wikilink", "[[ ]]", focusRequester, state, ::toggleWikiLink)
+        FormatButton("Insert markdown link", "Link", focusRequester, state, ::toggleMarkdownLink)
+    }
+}
+
+/** One format command as a small labelled button that returns the focus to the text field. */
+@Composable
+private fun FormatButton(
+    description: String,
+    label: String,
+    focusRequester: FocusRequester,
+    state: OnyxDesktopState,
+    format: EditorFormat,
+) {
+    TextButton(
+        onClick = {
+            state.applyEditorFormat(format)
+            focusRequester.requestFocus()
+        },
+        modifier = Modifier.semantics { contentDescription = description },
+    ) {
+        Text(label, style = MaterialTheme.typography.labelMedium)
+    }
+}
+
+/**
+ * The text field's selection as the editor's `first..last` character range, caret included.
+ *
+ * A Compose selection is a half-open `TextRange`, possibly reversed; the editor's convention is
+ * the characters `first..last` inclusive, with `first == last` for the caret between characters —
+ * which may sit after the last character, so a collapsed range never gains a character. Every
+ * offset is clamped into the text it belongs to, so a value arriving with the text it was measured
+ * against already replaced cannot put the caret outside it.
+ */
+private fun composeSelectionToEdit(text: String, selection: TextRange): IntRange {
+    val lower = minOf(selection.start, selection.end)
+    val upper = maxOf(selection.start, selection.end)
+    if (lower == upper) return lower.coerceIn(0, text.length).let { it..it }
+    val last = (upper - 1).coerceIn(0, text.length)
+    return lower.coerceIn(0, last)..last
 }
 
 @Composable

@@ -3,6 +3,7 @@ package com.dallay.onyx
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.input.key.KeyEvent
 import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.isAltPressed
 import androidx.compose.ui.input.key.isCtrlPressed
 import androidx.compose.ui.input.key.isMetaPressed
 import androidx.compose.ui.input.key.isShiftPressed
@@ -24,6 +25,25 @@ import androidx.compose.ui.input.key.type
  * | new note | `Cmd+N` | `Ctrl+N` |
  * | move the note to the trash | `Cmd+Backspace` | `Ctrl+Backspace` |
  * | rename the note | `F2` | `F2` |
+ *
+ * **Editor format chords, while a draft is open.** Bold, italic and insert link are Obsidian's
+ * own defaults; the rest of Obsidian ships no default for its editor commands, so those keys are
+ * documented defaults this app pins (listed in `odd/tasks/obsidian-parity.md`):
+ *
+ * | Command | macOS | Windows, Linux and Android | Source |
+ * | --- | --- | --- | --- |
+ * | toggle bold | `Cmd+B` | `Ctrl+B` | Obsidian default |
+ * | toggle italic | `Cmd+I` | `Ctrl+I` | Obsidian default |
+ * | insert markdown link | `Cmd+K` | `Ctrl+K` | Obsidian default |
+ * | toggle strikethrough | `Cmd+Shift+X` | `Ctrl+Shift+X` | pinned here |
+ * | toggle highlight | `Cmd+Shift+H` | `Ctrl+Shift+H` | pinned here |
+ * | toggle inline code | `Cmd+Shift+C` | `Ctrl+Shift+C` | pinned here |
+ * | toggle blockquote | `Cmd+Shift+Q` | `Ctrl+Shift+Q` | pinned here |
+ * | toggle bullet list | `Cmd+Shift+8` | `Ctrl+Shift+8` | pinned here |
+ * | toggle numbered list | `Cmd+Shift+7` | `Ctrl+Shift+7` | pinned here |
+ * | toggle task checkbox | `Cmd+Shift+9` | `Ctrl+Shift+9` | pinned here |
+ * | heading 1–6 | `Cmd+Alt+1..6` | `Ctrl+Alt+1..6` | pinned here |
+ * | remove heading | `Cmd+Alt+0` | `Ctrl+Alt+0` | pinned here |
  *
  * `Cmd` is never accepted on Windows or Linux and `Ctrl` is never the modifier on macOS, so a
  * window cannot answer two different chords for one action. The state decides what a shortcut
@@ -51,6 +71,21 @@ fun OnyxDesktopState.handleAppShortcut(
         if (!canEditNotesFromKeyboard()) return false
         beginRename()
         return true
+    }
+    // While the body editor holds a draft, the format chords belong to it: the toggles run on the
+    // draft and the event is consumed, exactly as Obsidian's editor eats its own chords.
+    if (editing) {
+        editorFormatShortcut(
+            key = event.key,
+            meta = event.isMetaPressed,
+            ctrl = event.isCtrlPressed,
+            alt = event.isAltPressed,
+            shift = event.isShiftPressed,
+            shortcutsUseCommand = shortcutsUseCommand,
+        )?.let { format ->
+            applyEditorFormat(format)
+            return true
+        }
     }
     return if (shortcutsUseCommand) {
         macShortcut(event)
@@ -132,6 +167,55 @@ private fun OnyxDesktopState.desktopShortcut(event: KeyEvent): Boolean {
         }
 
         else -> false
+    }
+}
+
+/**
+ * The editor format command one chord maps to, or `null` when the chord belongs to nobody.
+ *
+ * This is the map itself, decidable without a key event: the wiring in [handleAppShortcut] reads
+ * the event's key and modifiers and asks here, so a JVM test can pin every chord — and every
+ * near-miss that must stay free — without composing a window.
+ *
+ * `Mod` is the platform's shortcut modifier ([shortcutsUseCommand] decides which), and the two
+ * spellings are exclusive: a window never answers both, exactly as its other shortcuts do. The
+ * map names no `Mod+U` on purpose: Obsidian has no underline and ships no such command.
+ */
+internal fun editorFormatShortcut(
+    key: Key,
+    meta: Boolean = false,
+    ctrl: Boolean = false,
+    alt: Boolean = false,
+    shift: Boolean = false,
+    shortcutsUseCommand: Boolean,
+): EditorFormat? {
+    val platformModifier = if (shortcutsUseCommand) meta && !ctrl else ctrl && !meta
+    if (!platformModifier) return null
+    return when {
+        !alt -> when {
+            key == Key.B && !shift -> ::toggleBold
+            key == Key.I && !shift -> ::toggleItalic
+            key == Key.K && !shift -> ::toggleMarkdownLink
+            key == Key.X && shift -> ::toggleStrikethrough
+            key == Key.H && shift -> ::toggleHighlight
+            key == Key.C && shift -> ::toggleInlineCode
+            key == Key.Q && shift -> ::toggleBlockquote
+            key == Key.Seven && shift -> ::toggleNumberedList
+            key == Key.Eight && shift -> ::toggleBulletList
+            key == Key.Nine && shift -> ::toggleTaskCheckbox
+            else -> null
+        }
+        !shift -> when (key) {
+            Key.Zero -> ::removeHeading
+            Key.One -> ::heading1
+            Key.Two -> ::heading2
+            Key.Three -> ::heading3
+            Key.Four -> ::heading4
+            Key.Five -> ::heading5
+            Key.Six -> ::heading6
+            else -> null
+        }
+        else -> null
     }
 }
 
