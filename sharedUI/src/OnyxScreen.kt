@@ -1,5 +1,6 @@
 package com.dallay.onyx
 
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -20,6 +21,7 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -50,6 +52,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
@@ -85,8 +88,11 @@ import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.window.Popup
+import androidx.compose.ui.window.PopupProperties
 import com.dallay.onyx.engine.Backlink
 import com.dallay.onyx.engine.NoteProperty
 import com.dallay.onyx.engine.NotePropertyValue
@@ -94,8 +100,10 @@ import com.dallay.onyx.engine.NoteRef
 import com.dallay.onyx.engine.ShowResult
 import com.dallay.onyx.engine.editableText
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlin.math.roundToInt
 
 /** How wide the window must be before it draws the three panes side by side. */
 internal val THREE_PANE_MIN_WIDTH: Dp = 720.dp
@@ -227,6 +235,28 @@ private fun VaultScreen(state: OnyxDesktopState) {
         if (!paletteOpen && paletteWasOpen) focusSignal += 1
         paletteWasOpen = paletteOpen
     }
+    // The page preview is the window's, not the note pane's: Escape and a click anywhere dismiss
+    // it wherever the keyboard focus sits, and the popover is drawn inside the body's own text
+    // blocks where the hover happened. Its timing is the pure machine the tests pin.
+    val preview = remember {
+        LinkPreview(PagePreviewMachine()) { targetName, position ->
+            PagePreviewPopover(state, targetName, position)
+        }
+    }
+    // The machine's clock is the wall clock, so its transitions are driven from here: a loop that
+    // sleeps until the next transition is due, applies it and lets the composition read the state.
+    LaunchedEffect(Unit) {
+        while (true) {
+            val due = preview.machine.nextDueAt()
+            if (due == null) {
+                delay(200)
+            } else {
+                val wait = due - System.currentTimeMillis()
+                if (wait > 0) delay(wait)
+                preview.machine.advance()
+            }
+        }
+    }
 
     // The same top inset as the launcher: the vault bar is drawn under the window's title bar too,
     // so without it the traffic lights would sit on top of the vault's name.
@@ -250,14 +280,43 @@ private fun VaultScreen(state: OnyxDesktopState) {
         // What the window has room for decides the arrangement, once, from its own width: a phone
         // draws one pane at a time and a window draws all three.
         BoxWithConstraints(Modifier.fillMaxSize()) {
-            when (vaultLayoutFor(maxWidth)) {
-                VaultLayout.Panes -> PaneRow(state, focusSignal)
-                VaultLayout.Single -> SinglePane(state, focusSignal)
+            val paneWidth = maxWidth
+            Column(
+                Modifier
+                    .fillMaxSize()
+                    .onPreviewKeyEvent { event ->
+                        if (event.type == KeyEventType.KeyDown && event.key == Key.Escape &&
+                            preview.machine.previewTarget != null
+                        ) {
+                            preview.machine.dismissNow()
+                            true
+                        } else {
+                            false
+                        }
+                    }
+                    .pointerInput(Unit) {
+                        awaitPointerEventScope {
+                            while (true) {
+                                val event = awaitPointerEvent()
+                                if (event.type == PointerEventType.Press) {
+                                    // A click anywhere dismisses the preview at once, with no
+                                    // grace; presses inside the popover never reach here, because
+                                    // the popover is a window of its own.
+                                    preview.machine.dismissNow()
+                                }
+                            }
+                        }
+                    },
+            ) {
+                when (vaultLayoutFor(paneWidth)) {
+                    VaultLayout.Panes -> PaneRow(state, preview, focusSignal)
+                    VaultLayout.Single -> SinglePane(state, preview, focusSignal)
+                }
+                // The palettes float over the panes rather than replacing one: what is behind
+                // them is still the vault the user was reading.
+                if (state.quickSwitcherOpen) QuickSwitcher(state)
+                if (state.commandPaletteOpen) CommandPalette(state)
             }
-            // The palettes float over the panes rather than replacing one: what is behind them is
-            // still the vault the user was reading.
-            if (state.quickSwitcherOpen) QuickSwitcher(state)
-            if (state.commandPaletteOpen) CommandPalette(state)
         }
     }
     if (state.creating) CreateNoteDialog(state)
@@ -270,11 +329,11 @@ private fun VaultScreen(state: OnyxDesktopState) {
 
 /** The window's arrangement: the list, the note and the backlinks, side by side. */
 @Composable
-private fun PaneRow(state: OnyxDesktopState, focusSignal: Int) {
+private fun PaneRow(state: OnyxDesktopState, preview: LinkPreview, focusSignal: Int) {
     Row(Modifier.fillMaxSize()) {
         NotesPane(state, Modifier.width(NOTES_PANE_WIDTH).fillMaxHeight(), focusSignal)
         VerticalDivider()
-        NotePane(state, Modifier.weight(1f).fillMaxHeight())
+        NotePane(state, preview, Modifier.weight(1f).fillMaxHeight())
         VerticalDivider()
         BacklinksPane(state, Modifier.width(BACKLINKS_PANE_WIDTH).fillMaxHeight())
     }
@@ -291,7 +350,7 @@ private enum class CompactPane { Notes, Note, Backlinks }
  * row in the tree does what tapping a row does on a desktop: it shows the note.
  */
 @Composable
-private fun SinglePane(state: OnyxDesktopState, focusSignal: Int) {
+private fun SinglePane(state: OnyxDesktopState, preview: LinkPreview, focusSignal: Int) {
     var pane by remember { mutableStateOf(CompactPane.Notes) }
     // A selection made anywhere — the tree, a tab, a wikilink, a node in the graph — is a request to
     // read that note, so the pane follows it. Going back to the tree keeps the note open in its tab.
@@ -308,13 +367,13 @@ private fun SinglePane(state: OnyxDesktopState, focusSignal: Int) {
             descriptions = listOf(
                 "Show the notes of this vault",
                 "Show the open note",
-                "Show the notes that link to this one",
+                "Show the links of this note and the notes that link to it",
             ),
         )
         HorizontalDivider()
         when (pane) {
             CompactPane.Notes -> NotesPane(state, Modifier.fillMaxSize(), focusSignal)
-            CompactPane.Note -> NotePane(state, Modifier.fillMaxSize())
+            CompactPane.Note -> NotePane(state, preview, Modifier.fillMaxSize())
             CompactPane.Backlinks -> BacklinksPane(state, Modifier.fillMaxSize())
         }
     }
@@ -389,7 +448,138 @@ private fun NotesPane(state: OnyxDesktopState, modifier: Modifier, focusSignal: 
         when {
             !state.isOpen -> PaneMessage("Open a vault to list its notes.")
             state.notes.isEmpty() && state.vaultEntries.isEmpty() -> PaneMessage("This vault has no notes.")
-            else -> NoteTree(state, focusSignal)
+            else -> {
+                state.selectedTag?.let { tag -> TagFilterStrip(tag, state) }
+                // The tree takes the room the pane has above the Tags section, which folds away
+                // under it: the explorer is the pane's reason to exist, and the tags ride along.
+                NoteTree(state, Modifier.weight(1f), focusSignal)
+                TagsSection(state)
+            }
+        }
+    }
+}
+
+/**
+ * The strip the tag filter leaves above the tree: what is filtered, and the way out.
+ *
+ * A filter that could only be undone by finding its row again would be a trap; the strip is the
+ * one place that both names the view and dismisses it.
+ */
+@Composable
+private fun TagFilterStrip(tag: String, state: OnyxDesktopState) {
+    val colors = Onyx.colors
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .background(colors.surfaceMuted)
+            .padding(horizontal = 20.dp, vertical = Onyx.space.xs),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(Onyx.space.sm),
+    ) {
+        Text(
+            text = "Notes tagged #$tag",
+            modifier = Modifier
+                .weight(1f)
+                .semantics { contentDescription = "Filtering notes by tag $tag" },
+            style = Onyx.type.caption,
+            color = colors.textSecondary,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
+        TextButton(
+            onClick = state::clearTagFilter,
+            modifier = Modifier.semantics { contentDescription = "Show all notes" },
+        ) {
+            Text("Show all", style = Onyx.type.button, color = colors.textSecondary)
+        }
+    }
+}
+
+/**
+ * The vault's tags with their note counts, folded away under the explorer.
+ *
+ * The rows aggregate the listing the pane already holds — one row per distinct tag, the tag's own
+ * spelling first — and clicking a row filters the tree to the notes that carry it, in the same
+ * order the list was read in. Clicking the active row again is the way the filter comes off.
+ */
+@Composable
+private fun TagsSection(state: OnyxDesktopState) {
+    val colors = Onyx.colors
+    val expanded = state.tagsExpanded
+    Column(Modifier.fillMaxWidth()) {
+        HorizontalDivider()
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clickable(
+                    interactionSource = remember { MutableInteractionSource() },
+                    indication = null,
+                    role = Role.Button,
+                    onClick = state::toggleTagsPane,
+                )
+                .semantics {
+                    contentDescription = if (expanded) "Collapse tags" else "Expand tags"
+                }
+                .padding(horizontal = 20.dp, vertical = Onyx.space.sm),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(Onyx.space.sm),
+        ) {
+            DisclosureGlyph(size = 10.dp, expanded = expanded, color = colors.textSecondary)
+            Text(
+                text = "Tags",
+                modifier = Modifier.weight(1f),
+                style = Onyx.type.title,
+                color = colors.textSecondary,
+            )
+            Text(
+                text = aggregateTags(state.notes).size.toString(),
+                style = Onyx.type.badge,
+                color = colors.textTertiary,
+            )
+        }
+        if (expanded) {
+            val summaries = remember(state.notes) { aggregateTags(state.notes) }
+            if (summaries.isEmpty()) {
+                Hint("No tags in this vault.")
+            } else {
+                Column(Modifier.fillMaxWidth().padding(bottom = Onyx.space.sm)) {
+                    summaries.forEach { summary ->
+                        val active = state.selectedTag.equals(summary.tag, ignoreCase = true)
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .background(if (active) colors.selected else Color.Transparent)
+                                .clickable(
+                                    interactionSource = remember(summary.tag) { MutableInteractionSource() },
+                                    indication = null,
+                                    role = Role.Button,
+                                    onClick = { state.toggleTagFilter(summary.tag) },
+                                )
+                                .semantics {
+                                    contentDescription =
+                                        "Tag ${summary.tag}, ${summary.count} notes"
+                                }
+                                .padding(horizontal = 20.dp, vertical = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(Onyx.space.sm),
+                        ) {
+                            Text(
+                                text = "#${summary.tag}",
+                                modifier = Modifier.weight(1f),
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = if (active) colors.textPrimary else colors.textSecondary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            Text(
+                                text = summary.count.toString(),
+                                style = Onyx.type.badge,
+                                color = colors.textTertiary,
+                            )
+                        }
+                    }
+                }
+            }
         }
     }
 }
@@ -414,14 +604,21 @@ private fun NotesPane(state: OnyxDesktopState, modifier: Modifier, focusSignal: 
  */
 @OptIn(ExperimentalComposeUiApi::class)
 @Composable
-private fun NoteTree(state: OnyxDesktopState, focusSignal: Int) {
+private fun NoteTree(state: OnyxDesktopState, modifier: Modifier, focusSignal: Int) {
     val scope = rememberCoroutineScope()
     val listState = rememberLazyListState()
     var expanded by remember(state.openedVault) {
         mutableStateOf(folderAncestorsOf(state.selected?.path))
     }
-    val rows = remember(state.vaultEntries, state.notes, expanded) {
-        vaultTreeRows(state.vaultEntries, state.notes, expanded)
+    // A tag filter is a view of the listing, not of the structure: the filtered tree is built from
+    // the notes that carry the tag alone, so folders and attachments that the tag does not reach
+    // leave the tree with them.
+    val rows = remember(state.vaultEntries, state.visibleNotes, state.selectedTag, expanded) {
+        if (state.selectedTag == null) {
+            vaultTreeRows(state.vaultEntries, state.notes, expanded)
+        } else {
+            noteTreeRows(state.visibleNotes, expanded)
+        }
     }
     // A note chosen outside the tree — a wikilink, a backlink — opens the folders that hold it, so
     // the selection is never hidden. Keyed on the path, a plain re-selection changes nothing.
@@ -508,7 +705,10 @@ private fun NoteTree(state: OnyxDesktopState, focusSignal: Int) {
     // fill is a click on the vault itself, and that is where the first folder and the first note
     // of an empty one come from.
     var rootMenuOpen by remember { mutableStateOf(false) }
-    Box(Modifier.fillMaxSize().pointerInput(state.openedVault) {
+    // The modifier the pane hands in — the weight that leaves the Tags section its room — belongs
+    // to the tree's own Box, the direct child of the pane's column; a weight deeper inside would
+    // be silently ignored by the Box above it.
+    Box(modifier.fillMaxSize().pointerInput(state.openedVault) {
         awaitPointerEventScope {
             while (true) {
                 val event = awaitPointerEvent()
@@ -922,7 +1122,7 @@ private fun DisclosureControl(expanded: Boolean, label: String, onClick: () -> U
 }
 
 @Composable
-private fun NotePane(state: OnyxDesktopState, modifier: Modifier) {
+private fun NotePane(state: OnyxDesktopState, preview: LinkPreview, modifier: Modifier) {
     val shown = state.note
     val target = state.selected
     val mode = state.notePaneMode
@@ -1008,7 +1208,7 @@ private fun NotePane(state: OnyxDesktopState, modifier: Modifier) {
 
             // Remounting per note resets the scroll offset, so a new note always starts at the top.
             else -> key(shown.path) {
-                NoteContent(shown, state, Modifier.weight(1f))
+                NoteContent(shown, state, Modifier.weight(1f), preview = preview)
             }
         }
     }
@@ -1208,7 +1408,12 @@ private fun composeSelectionToEdit(text: String, selection: TextRange): IntRange
 }
 
 @Composable
-private fun NoteContent(shown: ShowResult, state: OnyxDesktopState, modifier: Modifier) {
+private fun NoteContent(
+    shown: ShowResult,
+    state: OnyxDesktopState,
+    modifier: Modifier,
+    preview: LinkPreview? = null,
+) {
     val services = host
     Column(
         modifier = modifier
@@ -1274,27 +1479,13 @@ private fun NoteContent(shown: ShowResult, state: OnyxDesktopState, modifier: Mo
                         onWikilink = { target -> state.resolve(target)?.let { state.select(it) } },
                         // This page is the root of every embed chain it draws, so the chain starts
                         // with the note itself: a note embedding itself stops at once.
-                        embeds = EmbedViews(
-                            resolve = { target -> state.resolveEmbed(target) },
-                            noteBody = { path -> state.embedNoteBody(path) },
-                            loadImage = { path, targetWidthPx ->
-                                val root = state.openedVault ?: return@EmbedViews null
-                                withContext(Dispatchers.IO) {
-                                    runCatching { services.decodeImage(root.resolve(path), targetWidthPx) }
-                                        .getOrNull()
-                                }
-                            },
-                            open = { path ->
-                                val root = state.openedVault
-                                    ?: return@EmbedViews "The vault is not open, so there is no file to open."
-                                services.openExternally(root.resolve(path))
-                            },
-                        ),
+                        embeds = noteEmbedViews(services, state),
                         chain = listOf(shown.path),
                         // The note the user has open is the one body a checkbox may write into:
                         // the click goes through the state's toggle, which refuses while a draft
                         // holds the note. A transcluded body renders without this path.
                         onTaskToggle = { line -> state.toggleTaskCheckbox(line) },
+                        preview = preview,
                         modifier = Modifier.fillMaxWidth(),
                     )
                 }
@@ -1302,13 +1493,9 @@ private fun NoteContent(shown: ShowResult, state: OnyxDesktopState, modifier: Mo
         }
         Spacer(Modifier.height(28.dp))
         HorizontalDivider()
-        Spacer(Modifier.height(12.dp))
-        SectionLabel("Links")
-        if (shown.links.isEmpty()) {
-            Hint("This note links nowhere.")
-        } else {
-            shown.links.forEach { link -> LinkRow(link = link, state = state) }
-        }
+        // The note's own Links section left the body when the outgoing links became a pane of
+        // their own: the third pane lists them, under the backlinks, and the body does not repeat
+        // what the pane beside it already says.
         Spacer(Modifier.height(24.dp))
     }
 }
@@ -1790,23 +1977,14 @@ private fun WebAddress(address: String) {
     )
 }
 
-@Composable
-private fun LinkRow(link: String, state: OnyxDesktopState) {
-    val target = state.resolve(link)
-    if (target == null) {
-        Text(
-            text = "→ $link (no such note)",
-            modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
-            style = MaterialTheme.typography.bodyMedium,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-        )
-        return
-    }
-    TextButton(onClick = { state.select(target) }) {
-        Text(link)
-    }
-}
-
+/**
+ * The third pane: the notes that link to the open one, and — under them — the notes it links to.
+ *
+ * The outgoing links ride in this pane as their own section rather than inside the note body, so
+ * the two directions of the note's linking sit in one glance the way Obsidian's outgoing-links
+ * view arranges them. Each section keeps a weight of its own, so a long list in one never pushes
+ * the other off the pane.
+ */
 @Composable
 private fun BacklinksPane(state: OnyxDesktopState, modifier: Modifier) {
     val selected = state.selected
@@ -1823,18 +2001,97 @@ private fun BacklinksPane(state: OnyxDesktopState, modifier: Modifier) {
             )
         }
         val failure = state.backlinksError
+        Column(Modifier.weight(0.4f).fillMaxWidth()) {
+            when {
+                selected == null -> PaneMessage("Select a note to see what links to it.")
+                failure != null -> PaneMessage("Backlinks are unavailable: $failure")
+                state.busy -> PaneMessage("Looking for notes that link here…")
+                state.backlinks.isEmpty() -> PaneMessage("No notes link to this one.")
+                else -> LazyColumn(Modifier.fillMaxSize()) {
+                    items(state.backlinks) { backlink ->
+                        BacklinkRow(backlink = backlink, onClick = { state.select(backlink.source) })
+                    }
+                }
+            }
+        }
+        HorizontalDivider()
+        OutgoingLinksSection(state, Modifier.weight(0.6f).fillMaxWidth())
+    }
+}
+
+/**
+ * The notes the open note links to, one row per distinct destination in the note's own order.
+ *
+ * A row for a destination the vault can name navigates to it, exactly as a wikilink in the body
+ * does; a destination nothing answers to stays on the pane, in the same dulled shape the note body
+ * gives a dangling wikilink, so the two lists speak about broken links the same way.
+ */
+@Composable
+private fun OutgoingLinksSection(state: OnyxDesktopState, modifier: Modifier) {
+    val colors = Onyx.colors
+    Column(modifier) {
+        Row(
+            modifier = Modifier.fillMaxWidth().padding(start = 20.dp, end = 12.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(
+                text = "Outgoing links",
+                modifier = Modifier.weight(1f).padding(vertical = 10.dp),
+                style = MaterialTheme.typography.titleSmall,
+            )
+            Text(
+                text = state.note?.links?.size?.toString() ?: "0",
+                style = Onyx.type.badge,
+                color = colors.textTertiary,
+            )
+        }
+        val shown = state.note
         when {
-            selected == null -> PaneMessage("Select a note to see what links to it.")
-            failure != null -> PaneMessage("Backlinks are unavailable: $failure")
-            state.busy -> PaneMessage("Looking for notes that link here…")
-            state.backlinks.isEmpty() -> PaneMessage("No notes link to this one.")
+            shown == null -> Unit
+            shown.links.isEmpty() -> Hint("This note links nowhere.")
             else -> LazyColumn(Modifier.fillMaxSize()) {
-                items(state.backlinks) { backlink ->
-                    BacklinkRow(backlink = backlink, onClick = { state.select(backlink.source) })
+                items(distinctLinks(shown.links), key = { it }) { link ->
+                    OutgoingLinkRow(link = link, state = state)
                 }
             }
         }
     }
+}
+
+/** One destination of the open note: a way in when the vault names it, dulled when it does not. */
+@Composable
+private fun OutgoingLinkRow(link: String, state: OnyxDesktopState) {
+    val colors = Onyx.colors
+    val target = state.resolve(link)
+    if (target == null) {
+        // The same two tokens the note body gives a wikilink that resolves to nothing: the ink
+        // dulled and the inline-code surface behind it, so a broken link reads as one everywhere.
+        Text(
+            text = link,
+            modifier = Modifier
+                .fillMaxWidth()
+                .background(MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.6f))
+                .padding(horizontal = 20.dp, vertical = 6.dp)
+                .semantics { contentDescription = "Unresolved link: $link" },
+            style = MaterialTheme.typography.bodyMedium,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
+        return
+    }
+    Text(
+        text = link,
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable(onClick = { state.select(target) })
+            .padding(horizontal = 20.dp, vertical = 6.dp)
+            .semantics { contentDescription = "Outgoing link: $link" },
+        style = MaterialTheme.typography.bodyMedium,
+        color = colors.accent,
+        maxLines = 1,
+        overflow = TextOverflow.Ellipsis,
+    )
 }
 
 @Composable
@@ -1859,6 +2116,133 @@ private fun BacklinkRow(backlink: Backlink, onClick: () -> Unit) {
             overflow = TextOverflow.Ellipsis,
         )
     }
+}
+
+/**
+ * The embed context every rendering of a note body in this window shares: the open note pane, a
+ * transclusion inside it, and the page preview popover.
+ *
+ * One construction rather than three: a host that cannot decode images, or cannot open files,
+ * answers the same everywhere, and the vault resolution rules are stated once.
+ */
+internal fun noteEmbedViews(services: HostServices, state: OnyxDesktopState): EmbedViews = EmbedViews(
+    resolve = { target -> state.resolveEmbed(target) },
+    noteBody = { path -> state.embedNoteBody(path) },
+    loadImage = { path, targetWidthPx ->
+        val root = state.openedVault ?: return@EmbedViews null
+        withContext(Dispatchers.IO) {
+            runCatching { services.decodeImage(root.resolve(path), targetWidthPx) }
+                .getOrNull()
+        }
+    },
+    open = { path ->
+        val root = state.openedVault
+            ?: return@EmbedViews "The vault is not open, so there is no file to open."
+        services.openExternally(root.resolve(path))
+    },
+)
+
+/**
+ * The page preview's popover: the target note's own rendered body, in a small card where the
+ * pointer entered the link.
+ *
+ * It renders exactly what the note pane renders — the same Markdown renderer, the same embeds —
+ * but read-only: no checkbox writes through it (a transcluded body never carries that path), and
+ * it never hosts a preview of its own, so hovering a link inside a preview does not stack another
+ * popover. Its wikilinks still navigate, which is how a reader follows a chain without opening
+ * every note of it.
+ */
+@Composable
+private fun PagePreviewPopover(state: OnyxDesktopState, target: String, position: Offset) {
+    val resolved = state.resolve(target) ?: return
+    val colors = Onyx.colors
+    Popup(
+        alignment = Alignment.TopStart,
+        // The card opens at the pointer itself, a line below it, inside the text block that
+        // reported the hover; Compose keeps the popup window inside the screen's bounds.
+        offset = IntOffset(position.x.roundToInt() + 12, position.y.roundToInt() + 24),
+        properties = PopupProperties(focusable = false),
+    ) {
+        Surface(
+            shape = RoundedCornerShape(Onyx.radius.control),
+            color = colors.window,
+            border = BorderStroke(1.dp, colors.borderStrong),
+            shadowElevation = 8.dp,
+        ) {
+            Column(
+                Modifier
+                    .width(PREVIEW_WIDTH)
+                    .heightIn(max = PREVIEW_MAX_HEIGHT)
+                    .semantics { contentDescription = "Preview of ${resolved.title}" },
+            ) {
+                Column(Modifier.padding(horizontal = 16.dp, vertical = 10.dp)) {
+                    Text(
+                        text = resolved.title,
+                        style = MaterialTheme.typography.titleMedium,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    Text(
+                        text = resolved.path,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+                HorizontalDivider()
+                PagePreviewBody(state, resolved)
+            }
+        }
+    }
+}
+
+/** How wide a preview popover is, and how tall it may grow before it stops at. */
+private val PREVIEW_WIDTH = 340.dp
+private val PREVIEW_MAX_HEIGHT = 420.dp
+
+/** The rendered body of a preview popover, read off the frame and parsed off the frame like the pane's. */
+@Composable
+private fun PagePreviewBody(state: OnyxDesktopState, note: NoteRef) {
+    val services = host
+    val scope = rememberCoroutineScope()
+    val loader = remember(note.path) { NoteBodyLoader(scope) }
+    val body by produceState<String?>(initialValue = null, key1 = note.path) {
+        value = state.embedNoteBody(note.path)
+    }
+    LaunchedEffect(body) { body?.let { loader.load(it) } }
+    val document = loader.document
+    when {
+        body == null -> PreviewNotice("Loading ${note.title}…")
+        document == null -> PreviewNotice("Formatting ${note.title}…")
+        bodyBlocks(document).isEmpty() -> PreviewNotice("This note has no body.")
+        else -> Column(
+            Modifier
+                .verticalScroll(rememberScrollState())
+                .padding(horizontal = 16.dp, vertical = 12.dp),
+        ) {
+            MarkdownBody(
+                document = document,
+                exists = { target -> state.resolve(target) != null },
+                onWikilink = { target -> state.resolve(target)?.let { state.select(it) } },
+                embeds = noteEmbedViews(services, state),
+                // The preview is the root of its own embed chain: a note that embeds itself
+                // through a preview stops at once, exactly as it does on the page.
+                chain = listOf(note.path),
+            )
+        }
+    }
+}
+
+/** One quiet sentence inside a preview popover while it loads or has nothing to show. */
+@Composable
+private fun PreviewNotice(message: String) {
+    Text(
+        text = message,
+        modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp),
+        style = MaterialTheme.typography.bodyMedium,
+        color = MaterialTheme.colorScheme.onSurfaceVariant,
+    )
 }
 
 /**
@@ -1918,15 +2302,6 @@ private fun QuietPlaceholder(message: String) {
         style = MaterialTheme.typography.bodyMedium,
         lineHeight = 26.sp,
         color = MaterialTheme.colorScheme.onSurfaceVariant,
-    )
-}
-
-@Composable
-private fun SectionLabel(title: String) {
-    Text(
-        text = title,
-        modifier = Modifier.padding(bottom = 4.dp),
-        style = MaterialTheme.typography.titleSmall,
     )
 }
 

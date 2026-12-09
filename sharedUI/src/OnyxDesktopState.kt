@@ -607,6 +607,24 @@ class OnyxDesktopState(
     private var propertiesExpansion by mutableStateOf<Map<String, Boolean>>(emptyMap())
 
     /**
+     * The tag the notes list is filtered to, or `null` while it shows every note of the vault.
+     *
+     * Chosen from the Tags section of the notes pane ([toggleTagFilter]); choosing the tag that is
+     * already active is how the filter comes off, and [clearTagFilter] is the explicit way out.
+     * Closing the vault clears it with everything else the vault screen holds.
+     */
+    var selectedTag by mutableStateOf<String?>(null)
+        private set
+
+    /** Whether the Tags section of the notes pane is expanded; the user's choice for the session. */
+    var tagsExpanded by mutableStateOf(true)
+        private set
+
+    /** The notes the notes pane lists: every note of the vault, or only those [selectedTag] tags. */
+    val visibleNotes: List<NoteRef>
+        get() = selectedTag?.let { notesTagged(notes, it) } ?: notes
+
+    /**
      * The Properties row the inline editor is open on, or `null` when no row is being edited.
      *
      * It is one editor for the whole panel: editing a row, adding a key, renaming one and removing
@@ -854,6 +872,7 @@ class OnyxDesktopState(
         backlinksError = null
         error = null
         notePaneMode = NotePaneMode.Document
+        selectedTag = null
         clearGraph()
         clearWholeVault()
         closeQuickSwitcher()
@@ -984,6 +1003,7 @@ class OnyxDesktopState(
                 backlinksError = null
                 error = null
                 notePaneMode = NotePaneMode.Document
+                selectedTag = null
                 clearGraph()
                 clearWholeVault()
                 clearPropertyEdit()
@@ -1468,6 +1488,29 @@ class OnyxDesktopState(
     /** Folds the Properties section of the note at [path] out, or away when it is already out. */
     fun toggleProperties(path: String, propertyCount: Int) {
         propertiesExpansion = propertiesExpansion + (path to !propertiesExpanded(path, propertyCount))
+    }
+
+    /** Folds the Tags section of the notes pane out, or away when it is already out. */
+    fun toggleTagsPane() {
+        tagsExpanded = !tagsExpanded
+    }
+
+    /**
+     * Filters the notes list to [tag], or clears the filter when [tag] is the one already active.
+     *
+     * The filter is a view of the listing, never a new query: the state already holds every note
+     * with its tags, and the pane order is the one the list was read in.
+     */
+    fun toggleTagFilter(tag: String) {
+        if (client == null) return
+        val candidate = tag.trim()
+        if (candidate.isEmpty()) return
+        selectedTag = if (selectedTag.equals(candidate, ignoreCase = true)) null else candidate
+    }
+
+    /** Clears the tag filter, showing every note of the vault again. */
+    fun clearTagFilter() {
+        selectedTag = null
     }
 
     /**

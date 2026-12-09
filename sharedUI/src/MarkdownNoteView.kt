@@ -4,6 +4,8 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -18,6 +20,8 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
@@ -34,11 +38,17 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.PathEffect
 import androidx.compose.ui.graphics.drawscope.Stroke as DrawStroke
+import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.PointerEventType
+import androidx.compose.ui.input.pointer.changedToUp
+import androidx.compose.ui.input.pointer.isSecondaryPressed
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.Role
@@ -49,6 +59,7 @@ import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.LinkAnnotation
 import androidx.compose.ui.text.LinkInteractionListener
 import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.TextLayoutResult
 import androidx.compose.ui.text.TextLinkStyles
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.buildAnnotatedString
@@ -61,11 +72,13 @@ import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.withLink
 import androidx.compose.ui.text.withStyle
+import androidx.compose.ui.unit.DpOffset
 import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 
 private val BLOCK_SPACING = 12.dp
 private val ITEM_SPACING = 4.dp
@@ -104,6 +117,7 @@ internal fun MarkdownBody(
     embeds: EmbedViews? = null,
     chain: List<String> = emptyList(),
     onTaskToggle: ((line: Int) -> Unit)? = null,
+    preview: LinkPreview? = null,
 ) {
     val colors = MaterialTheme.colorScheme
     var highlightedFootnote by remember { mutableStateOf<String?>(null) }
@@ -119,6 +133,7 @@ internal fun MarkdownBody(
         footnoteNames = definedFootnoteNames(document),
         onFootnoteRef = { name -> highlightedFootnote = name },
         highlightedFootnote = highlightedFootnote,
+        preview = preview,
     )
 
     Column(modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(BLOCK_SPACING)) {
@@ -169,6 +184,11 @@ private class InlineStyle(
     val onFootnoteRef: (String) -> Unit,
     /** The footnote definition the reader last jumped to, highlighted until another is. */
     val highlightedFootnote: String?,
+    /**
+     * The page-preview hosting, or `null` when this body is not the note pane's own document —
+     * a transclusion and a preview popover never host a nested preview of their own.
+     */
+    val preview: LinkPreview?,
 )
 
 @Composable
@@ -491,20 +511,22 @@ private fun BlockTextView(
 ) {
     val runs = if (style.embeds == null) listOf(SpanRun.Text(spans)) else spanRuns(spans)
     if (runs.singleOrNull() is SpanRun.Text) {
-        Text(
+        WikiLinkAwareText(
             text = annotated((runs.single() as SpanRun.Text).spans, style),
-            modifier = modifier,
-            style = textStyle,
+            style = style,
+            textStyle = textStyle,
             lineHeight = lineHeight,
+            modifier = modifier,
         )
         return
     }
     Column(modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(ITEM_SPACING)) {
         runs.forEach { run ->
             when (run) {
-                is SpanRun.Text -> Text(
+                is SpanRun.Text -> WikiLinkAwareText(
                     text = annotated(run.spans, style),
-                    style = textStyle,
+                    style = style,
+                    textStyle = textStyle,
                     lineHeight = lineHeight,
                 )
 
@@ -520,6 +542,174 @@ private fun BlockTextView(
                     heading = null,
                     width = null,
                     style = style,
+                )
+            }
+        }
+    }
+}
+
+/** The annotation a resolved wikilink carries, so a pointer position can name the link under it. */
+private const val WIKI_LINK_TARGET = "onyx-wikilink-target"
+
+/** How long a press has to be held before it opens the link's own context menu. */
+private const val LINK_LONG_PRESS_MS = 500L
+
+/**
+ * One block of text, with the wikilink-aware pointer handling the page preview needs.
+ *
+ * Without a preview host this is exactly the `Text` the block always drew. With one, the pointer's
+ * position is mapped onto the text layout: an offset inside a resolved wikilink's span reports that
+ * link as entered, an offset in plain text or code reports the link left, and a long press — or a
+ * secondary click, where the pointer has one — at a link opens the link's own context menu, whose
+ * Preview item shows the same popover a hover would. Nothing is consumed, so selection, the
+ * click-through and every other handler keep working as they always did.
+ */
+@Composable
+private fun WikiLinkAwareText(
+    text: AnnotatedString,
+    style: InlineStyle,
+    textStyle: TextStyle,
+    modifier: Modifier = Modifier,
+    lineHeight: TextUnit = TextUnit.Unspecified,
+) {
+    val preview = style.preview
+    if (preview == null) {
+        Text(text = text, modifier = modifier, style = textStyle, lineHeight = lineHeight)
+        return
+    }
+    // Keyed on the text: a note switch may reuse this composable's slot, and a layout measured for
+    // the previous note's body would map every pointer position onto the wrong characters.
+    var layout by remember(text) { mutableStateOf<TextLayoutResult?>(null) }
+    // The block's identity as a preview host: the machine records who is showing, so a second span
+    // of the same target in another block moves the popover there instead of duplicating it.
+    val hostId = remember { Any() }
+    var hoverPosition by remember { mutableStateOf(Offset.Zero) }
+    var menuTarget by remember { mutableStateOf<String?>(null) }
+    var menuPosition by remember { mutableStateOf(Offset.Zero) }
+
+    fun targetAt(position: Offset): String? {
+        val current = layout ?: return null
+        val offset = current.getOffsetForPosition(position)
+        return text.getStringAnnotations(WIKI_LINK_TARGET, offset, offset)
+            .firstOrNull()
+            ?.item
+            ?.takeIf { style.exists(it) }
+    }
+
+    Box(modifier) {
+        Text(
+            text = text,
+            onTextLayout = { layout = it },
+            modifier = Modifier
+                .pointerInput(text) {
+                    awaitPointerEventScope {
+                        while (true) {
+                            val event = awaitPointerEvent()
+                            when (event.type) {
+                                PointerEventType.Move -> {
+                                    val target = targetAt(event.changes.first().position)
+                                    hoverPosition = event.changes.first().position
+                                    if (target != null) {
+                                        preview.machine.hoverStarted(target, host = hostId)
+                                    } else {
+                                        preview.machine.hoverEnded()
+                                    }
+                                }
+
+                                PointerEventType.Exit -> {
+                                    preview.machine.hoverEnded()
+                                }
+                            }
+                        }
+                    }
+                }
+                .pointerInput(text) {
+                    awaitPointerEventScope {
+                        while (true) {
+                            val event = awaitPointerEvent()
+                            if (event.type == PointerEventType.Press && event.buttons.isSecondaryPressed) {
+                                targetAt(event.changes.first().position)?.let { target ->
+                                    menuTarget = target
+                                    menuPosition = event.changes.first().position
+                                }
+                            }
+                        }
+                    }
+                }
+                .pointerInput(text) {
+                    // A hold that outlasts the platform's long-press timeout is a touch's context
+                    // menu, the same one a secondary click opens where the pointer has buttons.
+                    // Watched by hand rather than through awaitLongPressOrCancellation, whose
+                    // answer a gesture the link's own click consumes — the menu must survive it.
+                    awaitEachGesture {
+                        val down = awaitFirstDown(requireUnconsumed = false)
+                        val start = System.currentTimeMillis()
+                        var timedOut = true
+                        while (true) {
+                            val remaining = LINK_LONG_PRESS_MS - (System.currentTimeMillis() - start)
+                            if (remaining <= 0) break
+                            val event = withTimeoutOrNull(remaining) {
+                                awaitPointerEvent(PointerEventPass.Initial)
+                            }
+                            if (event == null) {
+                                timedOut = true
+                                break
+                            }
+                            if (event.changes.any { it.changedToUp() }) {
+                                timedOut = false
+                                break
+                            }
+                            if (event.changes.none { it.pressed }) {
+                                timedOut = false
+                                break
+                            }
+                        }
+                        // The menu opens when the hold ends, not while the finger is still down:
+                        // a popup that opens under a pressed pointer is dismissed by that pointer's
+                        // own release, so the menu would never survive it.
+                        if (timedOut) {
+                            // A hold is not a click: consume the release at the initial pass so the
+                            // link's own tap gesture sees a consumed up and does not navigate, and
+                            // only then open the menu.
+                            while (true) {
+                                val event = awaitPointerEvent(PointerEventPass.Initial)
+                                if (event.changes.any { it.changedToUp() }) {
+                                    event.changes.forEach { if (it.changedToUp()) it.consume() }
+                                }
+                                if (event.changes.none { it.pressed }) break
+                            }
+                            targetAt(down.position)?.let { target ->
+                                menuTarget = target
+                                menuPosition = down.position
+                            }
+                        }
+                    }
+                },
+            style = textStyle,
+            lineHeight = lineHeight,
+        )
+        // The popover rides inside the block that hosts it, so its offset is the pointer's own
+        // position within this text and the preview opens where the hover happened.
+        // The machine's host is the block the pointer entered last, so one preview is on the page
+        // and it is drawn by the block that owns it; a second span of the same target in another
+        // block takes the popover over when the pointer moves to it.
+        preview.machine.previewTarget
+            ?.takeIf { preview.machine.host === hostId }
+            ?.let { target ->
+                preview.content(target, hoverPosition)
+            }
+        menuTarget?.let { target ->
+            DropdownMenu(
+                expanded = true,
+                onDismissRequest = { menuTarget = null },
+                offset = DpOffset(menuPosition.x.dp, menuPosition.y.dp),
+            ) {
+                DropdownMenuItem(
+                    text = { Text("Preview") },
+                    onClick = {
+                        menuTarget = null
+                        preview.machine.showNow(target, host = hostId)
+                    },
                 )
             }
         }
@@ -956,6 +1146,10 @@ private fun AnnotatedString.Builder.appendWikiLink(span: MarkdownSpan.WikiLink, 
         }
         return
     }
+    // The annotation rides beside the link so the pointer's position can name it: this is what the
+    // page preview's hover and its context menu read, and it carries the target the link was
+    // written with, exactly what the click-through navigates by.
+    pushStringAnnotation(WIKI_LINK_TARGET, span.target)
     withLink(
         LinkAnnotation.Clickable(
             tag = span.target,
@@ -969,4 +1163,5 @@ private fun AnnotatedString.Builder.appendWikiLink(span: MarkdownSpan.WikiLink, 
             },
         ),
     ) { append(span.label) }
+    pop()
 }
