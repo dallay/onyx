@@ -90,7 +90,9 @@ import com.dallay.onyx.engine.NotePropertyValue
 import com.dallay.onyx.engine.NoteRef
 import com.dallay.onyx.engine.ShowResult
 import com.dallay.onyx.engine.editableText
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 /** How wide the window must be before it draws the three panes side by side. */
 internal val THREE_PANE_MIN_WIDTH: Dp = 720.dp
@@ -474,6 +476,9 @@ private fun NoteTree(state: OnyxDesktopState, focusSignal: Int) {
         when (row) {
             is NoteTreeRow.Folder -> toggle(row)
             is NoteTreeRow.Note -> state.select(row.note)
+            // A file is not a note: activating it loads nothing into the pane. Its actions are the
+            // context menu's — opening it with the system handler, moving it, trashing it.
+            is NoteTreeRow.File -> Unit
         }
     }
 
@@ -605,6 +610,7 @@ private fun ExplorerRowMenu(
     onDismiss: () -> Unit,
     state: OnyxDesktopState,
 ) {
+    val services = host
     DropdownMenu(expanded = expanded, onDismissRequest = onDismiss) {
         when (row) {
             is NoteTreeRow.Folder -> {
@@ -627,6 +633,17 @@ private fun ExplorerRowMenu(
             }
 
             is NoteTreeRow.Note -> Unit
+
+            is NoteTreeRow.File -> {
+                DropdownMenuItem(
+                    text = { Text("Open externally") },
+                    onClick = {
+                        onDismiss()
+                        openExternally(services, state, row.path)
+                    },
+                    enabled = !state.editing,
+                )
+            }
         }
         DropdownMenuItem(
             text = { Text("Rename…") },
@@ -635,6 +652,7 @@ private fun ExplorerRowMenu(
                 when (row) {
                     is NoteTreeRow.Folder -> state.beginTreeRename(row.path)
                     is NoteTreeRow.Note -> state.beginTreeRename(row.note.path)
+                    is NoteTreeRow.File -> state.beginTreeRename(row.path)
                 }
             },
             enabled = !state.editing,
@@ -646,6 +664,7 @@ private fun ExplorerRowMenu(
                 when (row) {
                     is NoteTreeRow.Folder -> state.beginTreeMove(row.path)
                     is NoteTreeRow.Note -> state.beginTreeMove(row.note.path)
+                    is NoteTreeRow.File -> state.beginTreeMove(row.path)
                 }
             },
             enabled = !state.editing,
@@ -657,11 +676,23 @@ private fun ExplorerRowMenu(
                 when (row) {
                     is NoteTreeRow.Folder -> state.beginTrash(row.path)
                     is NoteTreeRow.Note -> state.beginTrash(row.note.path)
+                    is NoteTreeRow.File -> state.beginTrash(row.path)
                 }
             },
             enabled = !state.editing,
         )
     }
+}
+
+/**
+ * Opens the vault file [path] names with the system handler, through [services].
+ *
+ * A host that cannot open files answers with the sentence the user reads, and the vault screen's
+ * banner is where that sentence goes — the one surface the window already has for it.
+ */
+private fun openExternally(services: HostServices, state: OnyxDesktopState, path: String) {
+    val root = state.openedVault ?: return
+    state.report(services.openExternally(root.resolve(path)) ?: return)
 }
 
 /** The vault root's context menu: the two creations, on the vault itself. */
@@ -837,6 +868,26 @@ private fun NoteTreeRowView(
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
+            }
+
+            is NoteTreeRow.File -> Row(Modifier.weight(1f)) {
+                DocumentGlyph(size = 15.dp, color = colors.textSecondary)
+                Spacer(Modifier.width(Onyx.space.sm))
+                Column {
+                    Text(
+                        text = row.name,
+                        style = MaterialTheme.typography.bodyLarge,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    Text(
+                        text = row.path,
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
             }
         }
     }
@@ -1066,6 +1117,7 @@ private fun NoteEditor(shown: ShowResult, state: OnyxDesktopState, modifier: Mod
 
 @Composable
 private fun NoteContent(shown: ShowResult, state: OnyxDesktopState, modifier: Modifier) {
+    val services = host
     Column(
         modifier = modifier
             .verticalScroll(rememberScrollState())
@@ -1123,6 +1175,25 @@ private fun NoteContent(shown: ShowResult, state: OnyxDesktopState, modifier: Mo
                         document = document,
                         exists = { target -> state.resolve(target) != null },
                         onWikilink = { target -> state.resolve(target)?.let { state.select(it) } },
+                        // This page is the root of every embed chain it draws, so the chain starts
+                        // with the note itself: a note embedding itself stops at once.
+                        embeds = EmbedViews(
+                            resolve = { target -> state.resolveEmbed(target) },
+                            noteBody = { path -> state.embedNoteBody(path) },
+                            loadImage = { path, targetWidthPx ->
+                                val root = state.openedVault ?: return@EmbedViews null
+                                withContext(Dispatchers.IO) {
+                                    runCatching { services.decodeImage(root.resolve(path), targetWidthPx) }
+                                        .getOrNull()
+                                }
+                            },
+                            open = { path ->
+                                val root = state.openedVault
+                                    ?: return@EmbedViews "The vault is not open, so there is no file to open."
+                                services.openExternally(root.resolve(path))
+                            },
+                        ),
+                        chain = listOf(shown.path),
                         modifier = Modifier.fillMaxWidth(),
                     )
                 }

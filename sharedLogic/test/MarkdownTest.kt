@@ -324,6 +324,207 @@ class MarkdownTest {
     }
 
     @Test
+    fun `an embed is a span of its own, distinct from a wikilink`() {
+        val document = parseMarkdown("See ![[img.png]] here.\n")
+
+        assertEquals(
+            listOf(
+                MarkdownBlock.Paragraph(
+                    listOf(
+                        MarkdownSpan.Text("See "),
+                        MarkdownSpan.Embed(target = "img.png"),
+                        MarkdownSpan.Text(" here."),
+                    ),
+                ),
+            ),
+            document.blocks,
+        )
+    }
+
+    @Test
+    fun `an embed keeps the heading it slices its target to`() {
+        val document = parseMarkdown("![[Deep Work#Focus]]\n")
+
+        assertEquals(
+            listOf(
+                MarkdownBlock.Paragraph(
+                    listOf(MarkdownSpan.Embed(target = "Deep Work", heading = "Focus")),
+                ),
+            ),
+            document.blocks,
+        )
+    }
+
+    @Test
+    fun `a numeric embed suffix is a width and a text suffix is an alias`() {
+        val wide = parseMarkdown("![[img.png|300]]\n")
+        val aliased = parseMarkdown("![[img.png|figure]]\n")
+
+        assertEquals(
+            listOf(
+                MarkdownBlock.Paragraph(
+                    listOf(MarkdownSpan.Embed(target = "img.png", width = 300)),
+                ),
+            ),
+            wide.blocks,
+        )
+        assertEquals(
+            listOf(
+                MarkdownBlock.Paragraph(
+                    listOf(MarkdownSpan.Embed(target = "img.png", label = "figure")),
+                ),
+            ),
+            aliased.blocks,
+        )
+    }
+
+    @Test
+    fun `an embed can carry a heading and a width together`() {
+        val document = parseMarkdown("![[Deep Work#Focus|300]]\n")
+
+        assertEquals(
+            listOf(
+                MarkdownBlock.Paragraph(
+                    listOf(
+                        MarkdownSpan.Embed(target = "Deep Work", heading = "Focus", width = 300),
+                    ),
+                ),
+            ),
+            document.blocks,
+        )
+    }
+
+    @Test
+    fun `a block-reference embed stays in the target for now`() {
+        val document = parseMarkdown("![[Deep Work^blockid]]\n")
+
+        assertEquals(
+            listOf(
+                MarkdownBlock.Paragraph(
+                    listOf(MarkdownSpan.Embed(target = "Deep Work^blockid")),
+                ),
+            ),
+            document.blocks,
+        )
+    }
+
+    @Test
+    fun `a markdown image is a span of its own with its alt text`() {
+        val document = parseMarkdown("Intro ![the mountain](media/pic.png) end.\n")
+
+        assertEquals(
+            listOf(
+                MarkdownBlock.Paragraph(
+                    listOf(
+                        MarkdownSpan.Text("Intro "),
+                        MarkdownSpan.Image(alt = "the mountain", target = "media/pic.png"),
+                        MarkdownSpan.Text(" end."),
+                    ),
+                ),
+            ),
+            document.blocks,
+        )
+    }
+
+    @Test
+    fun `a markdown image may have no alt text`() {
+        val document = parseMarkdown("![](media/pic.png)\n")
+
+        assertEquals(
+            listOf(
+                MarkdownBlock.Paragraph(
+                    listOf(MarkdownSpan.Image(alt = "", target = "media/pic.png")),
+                ),
+            ),
+            document.blocks,
+        )
+    }
+
+    @Test
+    fun `a remote image is an image span and the renderer decides what to do with it`() {
+        val document = parseMarkdown("![logo](https://example.com/logo.png)\n")
+
+        assertEquals(
+            listOf(
+                MarkdownBlock.Paragraph(
+                    listOf(MarkdownSpan.Image(alt = "logo", target = "https://example.com/logo.png")),
+                ),
+            ),
+            document.blocks,
+        )
+    }
+
+    @Test
+    fun `embeds inside a fenced block and inside inline code stay code`() {
+        val fenced = parseMarkdown("```\n![[img.png]]\n```\n")
+        val inline = parseMarkdown("See `![[img.png]]`.\n")
+
+        assertEquals(
+            listOf(MarkdownBlock.CodeBlock(info = "", code = "![[img.png]]")),
+            fenced.blocks,
+        )
+        assertEquals(
+            listOf(
+                MarkdownBlock.Paragraph(
+                    listOf(MarkdownSpan.Text("See "), MarkdownSpan.Code("![[img.png]]"), MarkdownSpan.Text(".")),
+                ),
+            ),
+            inline.blocks,
+        )
+    }
+
+    @Test
+    fun `an embed that never closes stays literal text`() {
+        val document = parseMarkdown("A ![[unclosed\n")
+
+        assertEquals(
+            listOf(MarkdownBlock.Paragraph(listOf(MarkdownSpan.Text("A ![[unclosed")))),
+            document.blocks,
+        )
+    }
+
+    @Test
+    fun `a slice to a heading keeps the heading and everything under it`() {
+        val document = parseMarkdown(
+            "# Top\n\nIntro.\n\n## Alpha\n\nAlpha text.\n\n### Deep\n\nDeep text.\n\n## Beta\n\nBeta text.\n",
+        )
+
+        assertEquals(
+            MarkdownDocument(
+                listOf(
+                    MarkdownBlock.Heading(2, listOf(MarkdownSpan.Text("Alpha"))),
+                    MarkdownBlock.Paragraph(listOf(MarkdownSpan.Text("Alpha text."))),
+                    MarkdownBlock.Heading(3, listOf(MarkdownSpan.Text("Deep"))),
+                    MarkdownBlock.Paragraph(listOf(MarkdownSpan.Text("Deep text."))),
+                ),
+            ),
+            sliceToSection(document, "alpha"),
+        )
+    }
+
+    @Test
+    fun `a slice matches the heading without case and trims the name`() {
+        val document = parseMarkdown("## Deep Work\n\nThe text.\n")
+
+        assertEquals(
+            MarkdownDocument(
+                listOf(
+                    MarkdownBlock.Heading(2, listOf(MarkdownSpan.Text("Deep Work"))),
+                    MarkdownBlock.Paragraph(listOf(MarkdownSpan.Text("The text."))),
+                ),
+            ),
+            sliceToSection(document, "  deep work  "),
+        )
+    }
+
+    @Test
+    fun `a heading the note does not have slices to nothing`() {
+        val document = parseMarkdown("# Top\n\nBody.\n")
+
+        assertEquals(MarkdownDocument(emptyList()), sliceToSection(document, "Missing"))
+    }
+
+    @Test
     fun `a pipe table keeps its header and its rows`() {
         val document = parseMarkdown("| Name | Value |\n| --- | --- |\n| Alpha | **1** |\n")
 

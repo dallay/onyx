@@ -2525,6 +2525,42 @@ class OnyxDesktopState(
         notes.firstOrNull { it.title.equals(link, ignoreCase = true) }
 
     /**
+     * What an embed `![[target]]` written in this vault names, by the engine's own stem rules, or
+     * `null` when nothing in the vault answers to it — the state the embed draws as missing.
+     *
+     * It reads the same two answers the explorer draws with, the structure and the listing, so an
+     * embed never resolves to something the tree does not show and the other way round.
+     */
+    fun resolveEmbed(target: String): EmbedTarget? = resolveEmbedTarget(vaultEntries, notes, target)
+
+    /**
+     * The body of the note at [path], without its frontmatter, read for a transclusion to render.
+     *
+     * Read off the UI thread like every engine query. A closed vault, a note the engine cannot read,
+     * or a refused request is an answer of `null`, which the embed draws as missing rather than an
+     * error: a note that cannot be read is a note the page cannot show, not a broken window.
+     */
+    suspend fun embedNoteBody(path: String): String? {
+        val active = client ?: return null
+        return try {
+            withContext(Dispatchers.IO) { active.show(path) }.let { noteBody(it.source) }
+        } catch (failure: CancellationException) {
+            throw failure
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    /**
+     * Reports [message] in the vault screen's banner, for an action the screen's own controls ran
+     * that did not go through one of the state's queries — opening a file with the system handler
+     * and being told the host cannot, for instance.
+     */
+    internal fun report(message: String) {
+        if (message.isNotBlank()) error = message
+    }
+
+    /**
      * Closes the engine process and makes the window unusable for further queries.
      *
      * Called from the window close handler, so it is the only engine operation that blocks the UI

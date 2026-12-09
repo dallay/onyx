@@ -229,11 +229,17 @@ class OnyxClient(private val transport: EngineTransport) : AutoCloseable {
     }
 
     /**
-     * The structure of the whole vault: every folder — empty ones included — and every `.md` file,
-     * as the file explorer draws it.
+     * The structure of the whole vault: every folder — empty ones included — and every file, as the
+     * file explorer draws it.
      *
-     * Hidden entries, non-Markdown files and the in-vault `.trash` never appear, exactly as the
-     * indexer sees the vault.
+     * A Markdown file is a `note` entry, a folder a `folder` entry, and any other file an attachment
+     * published as a `file` entry, all of them relative to the notes root and sorted by path. The
+     * hidden entries, the in-vault `.trash` and the symbolic links never appear, exactly as the
+     * indexer sees the vault; an attachment is not a note, so it never enters the graph or the
+     * listing.
+     *
+     * The kind stays a string on the payload type, so an engine that grows another kind still
+     * decodes: a kind a build does not know is simply not drawn.
      */
     @Throws(EngineException::class)
     fun tree(): TreeResult = call("tree", buildJsonObject {}) { result ->

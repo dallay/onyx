@@ -42,6 +42,24 @@ sealed interface NoteTreeRow {
     data class Note(val note: NoteRef, override val depth: Int) : NoteTreeRow {
         override val key: String get() = "note:${note.path}"
     }
+
+    /**
+     * A file that is not a note: an attachment the vault keeps beside its notes, drawn as a leaf
+     * with a generic file icon.
+     *
+     * It is never a selection of the note pane: a note row carries the listing's [NoteRef], a file
+     * row carries only its path, and the pane's actions act on the path — opening it with the
+     * system handler, moving or trashing it.
+     */
+    data class File(
+        /** The vault-relative file path, with `/` as the separator. */
+        val path: String,
+        /** The last segment of [path]: what the row shows. */
+        val name: String,
+        override val depth: Int,
+    ) : NoteTreeRow {
+        override val key: String get() = "file:$path"
+    }
 }
 
 /**
@@ -84,6 +102,7 @@ fun vaultTreeRows(
         when (entry.kind) {
             KIND_NOTE -> root.insert(entry.path, listed[entry.path] ?: noteRefFor(entry.path))
             KIND_FOLDER -> root.insert(entry.path, null)
+            KIND_FILE -> root.insertFile(entry.path)
             // A kind this build does not know is not drawn, not drawn as something it is not.
             else -> Unit
         }
@@ -122,9 +141,10 @@ fun folderAncestorsOf(path: String?): Set<String> {
         .mapTo(linkedSetOf()) { segments.take(it).joinToString("/") }
 }
 
-/** The `kind` of a note entry on the `tree` wire; a folder entry says `folder`. */
+/** The kinds of a `tree` entry on the wire: a folder, a Markdown note, or a non-Markdown file. */
 private const val KIND_NOTE = "note"
 private const val KIND_FOLDER = "folder"
+private const val KIND_FILE = "file"
 
 /**
  * The one order the explorer sorts names in: naturally, without case first and with case as the
@@ -194,7 +214,10 @@ private class Node(val name: String, val path: String) {
     val folders = LinkedHashMap<String, Node>()
     val notes = mutableListOf<NoteRef>()
 
-    /** Every note this folder holds, its own and those of the folders below it. */
+    /** The attachments this folder holds, as the paths the `tree` answer named them. */
+    val files = mutableListOf<String>()
+
+    /** Every note this folder holds, its own and those of the folders below it. Attachments are not notes, so they are not counted. */
     fun noteCount(): Int = notes.size + folders.values.sumOf { it.noteCount() }
 
     /**
@@ -218,6 +241,20 @@ private class Node(val name: String, val path: String) {
         } else {
             current.notes += note
         }
+    }
+
+    /**
+     * Puts the attachment [path] under this node, creating every folder its segments name on the
+     * way, and leaves it as a leaf of its own rather than as a note.
+     */
+    fun insertFile(path: String) {
+        val segments = path.split('/').filter { it.isNotEmpty() }
+        if (segments.isEmpty()) return
+        var current = this
+        for (index in 0 until segments.lastIndex) {
+            current = current.child(segments[index])
+        }
+        current.files += segments.last()
     }
 
     /** The folder [name] under this node, created when it is not there yet. */
@@ -249,11 +286,16 @@ private class Node(val name: String, val path: String) {
         notes
             .sortedWith(compareBy(naturalNameOrder) { it.path.substringAfterLast('/') })
             .forEach { note -> out += NoteTreeRow.Note(note, depth) }
+        // An attachment sorts after every note of its folder: a reader looks for notes first and
+        // reaches for the files beside them second, which is the order a file manager names first.
+        files
+            .sortedWith(naturalNameOrder)
+            .forEach { name -> out += NoteTreeRow.File(path = if (path.isEmpty()) name else "$path/$name", name = name, depth = depth) }
     }
 }
 
 /** The row a note without a listing entry draws: the file name is its title and it is a `Note`. */
-private fun noteRefFor(path: String): NoteRef = NoteRef(
+internal fun noteRefFor(path: String): NoteRef = NoteRef(
     id = null,
     title = path.substringAfterLast('/').removeSuffix(".md"),
     kind = "Note",

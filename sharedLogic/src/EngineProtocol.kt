@@ -150,9 +150,9 @@ data class TreeResult(
 /**
  * One entry of the vault structure the `tree` command answers with: `{kind, path}`.
  *
- * [kind] is the engine's own wire word, `folder` or `note`; a folder can be empty, and a note entry
- * is a `.md` file relative to the notes root. The kind stays a string so a payload from an engine
- * that grows another kind still decodes.
+ * [kind] is the engine's own wire word — `folder`, `note` or `file` (a non-Markdown attachment) —
+ * a folder can be empty, and every path is relative to the notes root. The kind stays a string so
+ * a payload from an engine that grows another kind still decodes.
  */
 @Serializable
 data class TreeEntry(

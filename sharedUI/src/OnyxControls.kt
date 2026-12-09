@@ -28,7 +28,9 @@ import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.semantics.Role
@@ -432,6 +434,43 @@ internal fun MoreGlyph(size: Dp, color: Color, modifier: Modifier = Modifier) {
         listOf(0.24f, 0.5f, 0.76f).forEach { fraction ->
             drawCircle(color, radius, Offset(this.size.width * fraction, centerY))
         }
+    }
+}
+
+/**
+ * A page with a folded corner: the generic file, for attachment rows in the tree and for the embed
+ * card a file that is not an image draws.
+ *
+ * Drawn from the same shapes as the other glyphs rather than loaded, so it reads at 15 dp and needs
+ * no asset at any density.
+ */
+@Composable
+internal fun DocumentGlyph(size: Dp, color: Color, modifier: Modifier = Modifier) {
+    Canvas(modifier.size(size)) {
+        val stroke = this.size.width * 0.085f
+        val width = this.size.width
+        val height = this.size.height
+        val page = Path().apply {
+            moveTo(width * 0.20f, height * 0.06f)
+            lineTo(width * 0.62f, height * 0.06f)
+            lineTo(width * 0.80f, height * 0.24f)
+            lineTo(width * 0.80f, height * 0.94f)
+            lineTo(width * 0.20f, height * 0.94f)
+            close()
+        }
+        drawPath(page, color, style = Stroke(width = stroke, join = StrokeJoin.Round))
+        drawLine(
+            color,
+            Offset(width * 0.62f, height * 0.06f),
+            Offset(width * 0.62f, height * 0.24f),
+            strokeWidth = stroke,
+        )
+        drawLine(
+            color,
+            Offset(width * 0.62f, height * 0.24f),
+            Offset(width * 0.80f, height * 0.24f),
+            strokeWidth = stroke,
+        )
     }
 }
 

@@ -298,6 +298,91 @@ class OnyxNoteTreeJvmTest {
     }
 
     @Test
+    fun `attachment files are leaf rows of their own, after the notes of their folder`() {
+        val plan = note("Plan", "projects/plan.md")
+
+        val rows = vaultTreeRows(
+            entries = entries(
+                folder("projects"),
+                noteEntry("projects/plan.md"),
+                fileEntry("projects/img.png"),
+                fileEntry("projects/song.mp3"),
+                fileEntry("root-attachment.txt"),
+            ),
+            notes = listOf(plan),
+            expandedFolders = setOf("projects"),
+        )
+
+        assertEquals(
+            listOf(
+                folderRow("projects", depth = 0, noteCount = 1, expanded = true),
+                NoteTreeRow.Note(plan, depth = 1),
+                NoteTreeRow.File(path = "projects/img.png", name = "img.png", depth = 1),
+                NoteTreeRow.File(path = "projects/song.mp3", name = "song.mp3", depth = 1),
+                NoteTreeRow.File(path = "root-attachment.txt", name = "root-attachment.txt", depth = 0),
+            ),
+            rows,
+        )
+    }
+
+    @Test
+    fun `files sort naturally among themselves and never before a note`() {
+        val rows = vaultTreeRows(
+            entries = entries(
+                folder("a"),
+                noteEntry("a/zzz.md"),
+                fileEntry("a/img 10.png"),
+                fileEntry("a/img 2.png"),
+                fileEntry("a/A first.txt"),
+            ),
+            notes = emptyList(),
+            expandedFolders = setOf("a"),
+        )
+
+        assertEquals(
+            listOf(
+                "folder:a",
+                "note:a/zzz.md",
+                "file:a/A first.txt",
+                "file:a/img 2.png",
+                "file:a/img 10.png",
+            ),
+            rows.map { it.key },
+            "the folder first, then its notes, then its files in natural order: `2` before `10`, without case first",
+        )
+    }
+
+    @Test
+    fun `a file entry is never a note row and is not selectable as a note`() {
+        val rows = vaultTreeRows(
+            entries = entries(fileEntry("media/logo.png")),
+            notes = emptyList(),
+            expandedFolders = setOf("media"),
+        )
+
+        val file = rows.filterIsInstance<NoteTreeRow.File>().single()
+        assertEquals("file:media/logo.png", file.key)
+        assertEquals("logo.png", file.name)
+        assertTrue(rows.filterIsInstance<NoteTreeRow.Note>().isEmpty(), "no note row carries an attachment")
+    }
+
+    @Test
+    fun `a folder's count counts only its notes, not its attachments`() {
+        val rows = vaultTreeRows(
+            entries = entries(
+                folder("media"),
+                noteEntry("media/plan.md"),
+                fileEntry("media/a.png"),
+                fileEntry("media/b.mp3"),
+            ),
+            notes = emptyList(),
+            expandedFolders = setOf("media"),
+        )
+
+        assertEquals(1, rows.filterIsInstance<NoteTreeRow.Folder>().single().noteCount)
+    }
+
+    @Test
     fun `a deeply nested path contributes every one of its folders`() {
         val rows = vaultTreeRows(
             entries = entries(
@@ -348,6 +433,8 @@ class OnyxNoteTreeJvmTest {
     private fun folder(path: String): TreeEntry = TreeEntry(kind = "folder", path = path)
 
     private fun noteEntry(path: String): TreeEntry = TreeEntry(kind = "note", path = path)
+
+    private fun fileEntry(path: String): TreeEntry = TreeEntry(kind = "file", path = path)
 
     private fun entries(vararg entry: TreeEntry): List<TreeEntry> = entry.toList()
 

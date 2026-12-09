@@ -65,6 +65,28 @@ sealed interface MarkdownSpan {
 
     /** `[label](target)`. */
     data class Link(val label: String, val target: String) : MarkdownSpan
+
+    /**
+     * `![[target]]`, `![[target#heading]]`, `![[target|width]]` and `![[target|label]]`.
+     *
+     * What the target names — an image, another note, an audio file — is the vault's answer, not the
+     * parser's, so [target] carries it exactly as it was written: a `#heading` suffix is split out
+     * into [heading] because that names a section of the target, and a `^block` suffix stays inside
+     * it, as in a `[[wikilink]]`, until block references are modelled. A `|` suffix becomes
+     * [width] when it is a positive number, in dp, and [label] otherwise.
+     */
+    data class Embed(
+        val target: String,
+        /** The section of the target the embed slices to, or `null` when it names it whole. */
+        val heading: String? = null,
+        /** The alias after `|`, when it is not a width. */
+        val label: String? = null,
+        /** The width after `|`, in dp, when it is a positive number. */
+        val width: Int? = null,
+    ) : MarkdownSpan
+
+    /** `![alt](target)` — an image, written the Markdown way, by a path or an address. */
+    data class Image(val alt: String, val target: String) : MarkdownSpan
 }
 
 /**
@@ -296,6 +318,43 @@ private fun startsBlock(lines: List<String>, index: Int): Boolean {
 }
 
 /**
+ * The part of [document] under the section one heading names: the heading itself and every block
+ * before the next heading of its own level or above, which is where its section ends.
+ *
+ * The name is matched the way a `#heading` suffix is written: without case, trimmed, and read from
+ * the heading's plain text. A heading the document does not have slices to an empty document, so a
+ * transclusion that names a missing section draws nothing instead of the whole note.
+ */
+fun sliceToSection(document: MarkdownDocument, heading: String): MarkdownDocument {
+    val blocks = document.blocks
+    val wanted = heading.trim()
+    val start = blocks.indexOfFirst { block ->
+        block is MarkdownBlock.Heading && spansText(block.spans).equals(wanted, ignoreCase = true)
+    }
+    if (start < 0) return MarkdownDocument(emptyList())
+    val level = (blocks[start] as MarkdownBlock.Heading).level
+    val end = blocks.drop(start + 1).indexOfFirst { block ->
+        block is MarkdownBlock.Heading && block.level <= level
+    }
+    val section = if (end < 0) blocks.drop(start) else blocks.drop(start).take(end + 1)
+    return MarkdownDocument(section)
+}
+
+/** The text a run of spans reads as, which is what a heading is matched by. */
+private fun spansText(spans: List<MarkdownSpan>): String = spans.joinToString("") { span ->
+    when (span) {
+        is MarkdownSpan.Text -> span.text
+        is MarkdownSpan.Strong -> spansText(span.spans)
+        is MarkdownSpan.Emphasis -> spansText(span.spans)
+        is MarkdownSpan.Code -> span.text
+        is MarkdownSpan.WikiLink -> span.label
+        is MarkdownSpan.Link -> span.label
+        is MarkdownSpan.Embed -> span.target
+        is MarkdownSpan.Image -> span.alt
+    }
+}
+
+/**
  * Parses the inline markup of one block line into [MarkdownSpan]s.
  *
  * A marker that does not close — an unmatched `**`, a backtick with no partner, a `[[` with no
@@ -322,7 +381,9 @@ private fun parseInline(text: String): List<MarkdownSpan> {
             text.startsWith("__", index) -> emphasis(text, index, '_', 2)
             text[index] == '*' -> emphasis(text, index, '*', 1)
             text[index] == '_' -> emphasis(text, index, '_', 1)
+            text.startsWith("![[", index) -> embed(text, index)
             text.startsWith("[[", index) -> wikiLink(text, index)
+            text.startsWith("![", index) -> markdownImage(text, index)
             text[index] == '[' -> plainLink(text, index)
             else -> null
         }
@@ -411,4 +472,49 @@ private fun plainLink(text: String, start: Int): Pair<MarkdownSpan, Int>? {
     val target = text.substring(labelEnd + 2, targetEnd).trim()
     if (label.isBlank() || target.isEmpty()) return null
     return MarkdownSpan.Link(label = label, target = target) to (targetEnd + 1)
+}
+
+/**
+ * The `![[…]]` embed that starts at [start], which is the `!` of `![[`.
+ *
+ * The rules are the wikilink's: an unclosed embed, one that holds a bracket, or one whose target is
+ * blank stays literal text, and nothing the author typed disappears. A `#heading` suffix names a
+ * section of the target and is split out; a `|` suffix is a width when it spells a positive number
+ * and an alias otherwise.
+ */
+private fun embed(text: String, start: Int): Pair<MarkdownSpan, Int>? {
+    val open = start + 3
+    val close = text.indexOf("]]", open)
+    if (close < 0) return null
+    val inner = text.substring(open, close)
+    if (inner.isEmpty() || inner.contains('[') || inner.contains(']')) return null
+    val bar = inner.indexOf('|')
+    val reference = (if (bar < 0) inner else inner.substring(0, bar)).trim()
+    if (reference.isEmpty()) return null
+    val suffix = if (bar < 0) "" else inner.substring(bar + 1).trim()
+    val width = suffix.toIntOrNull()?.takeIf { it > 0 }
+    val label = suffix.ifEmpty { null }.takeIf { width == null }
+    val hash = reference.indexOf('#')
+    val target = (if (hash < 0) reference else reference.substring(0, hash)).trim()
+    if (target.isEmpty()) return null
+    val heading = if (hash < 0) null else reference.substring(hash + 1).trim().ifEmpty { null }
+    return MarkdownSpan.Embed(target = target, heading = heading, label = label, width = width) to (close + 2)
+}
+
+/**
+ * The `![alt](target)` image that starts at [start], which is the `!` of `![`.
+ *
+ * The alt text may be empty, which is Markdown's own empty form; a target the image cannot name —
+ * no closing bracket or parenthesis — leaves the characters as they were written.
+ */
+private fun markdownImage(text: String, start: Int): Pair<MarkdownSpan, Int>? {
+    val labelEnd = text.indexOf(']', start + 2)
+    if (labelEnd < 0) return null
+    if (labelEnd + 1 >= text.length || text[labelEnd + 1] != '(') return null
+    val targetEnd = text.indexOf(')', labelEnd + 2)
+    if (targetEnd < 0) return null
+    val alt = text.substring(start + 2, labelEnd)
+    val target = text.substring(labelEnd + 2, targetEnd).trim()
+    if (target.isEmpty()) return null
+    return MarkdownSpan.Image(alt = alt, target = target) to (targetEnd + 1)
 }

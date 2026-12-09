@@ -1,11 +1,13 @@
 package com.dallay.onyx
 
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
@@ -15,11 +17,27 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.PathEffect
+import androidx.compose.ui.graphics.drawscope.Stroke as DrawStroke
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.LinkAnnotation
 import androidx.compose.ui.text.LinkInteractionListener
@@ -32,10 +50,14 @@ import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextDecoration
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.withLink
 import androidx.compose.ui.text.withStyle
+import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 
 private val BLOCK_SPACING = 12.dp
 private val ITEM_SPACING = 4.dp
@@ -51,6 +73,13 @@ private val BODY_LINE_HEIGHT = 26.sp
  * behind a vertical bar, and a rule for a thematic break. Inline spans become styled text, and a
  * `[[wikilink]]` becomes a click-through only when [exists] says the vault has the note: a missing
  * target stays on the page, visibly duller, and goes nowhere.
+ *
+ * The embeds — `![[…]]` and `![alt](path)` — are drawn through [embeds]: an image inline, an audio
+ * or a PDF as a card with an open-externally action, a note as a transclusion rendered right here,
+ * and a target the vault cannot name as a dashed placeholder. Without [embeds] an embed stays on
+ * the page as the target it names, the way any other unmodelled markup does. [chain] is the chain
+ * of notes already being rendered above this body, the page's own note included, which is what a
+ * transclusion checks before it renders another note inside this one.
  */
 @Composable
 internal fun MarkdownBody(
@@ -58,6 +87,8 @@ internal fun MarkdownBody(
     exists: (String) -> Boolean,
     onWikilink: (String) -> Unit,
     modifier: Modifier = Modifier,
+    embeds: EmbedViews? = null,
+    chain: List<String> = emptyList(),
 ) {
     val colors = MaterialTheme.colorScheme
     val style = InlineStyle(
@@ -66,6 +97,8 @@ internal fun MarkdownBody(
         codeBackground = colors.surfaceVariant.copy(alpha = 0.6f),
         exists = exists,
         onWikilink = onWikilink,
+        embeds = embeds,
+        chain = chain,
     )
 
     Column(modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(BLOCK_SPACING)) {
@@ -73,27 +106,49 @@ internal fun MarkdownBody(
     }
 }
 
-/** The colors and callbacks one parsed body needs, resolved once per recomposition. */
+/**
+ * What the renderer needs to draw the embeds of one document, supplied by the note pane.
+ *
+ * [resolve] answers what a `![[target]]` names in the open vault, or `null` when nothing does.
+ * [noteBody] reads a note's body without frontmatter, for a transclusion to render. [loadImage]
+ * decodes an attachment image no wider than the pixels it will be drawn at, off the frame.
+ * [open] hands a file to the system handler and answers the sentence to show when it could not.
+ *
+ * The vault paths in every answer are vault-relative, exactly as the `tree` answer writes them.
+ */
+internal class EmbedViews(
+    val resolve: (target: String) -> EmbedTarget?,
+    val noteBody: suspend (path: String) -> String?,
+    val loadImage: suspend (path: String, targetWidthPx: Int) -> ImageBitmap?,
+    val open: (path: String) -> String?,
+)
+
+/** The colors, callbacks and embed context one parsed body needs, resolved once per recomposition. */
 private class InlineStyle(
     val link: Color,
     val missing: Color,
     val codeBackground: Color,
     val exists: (String) -> Boolean,
     val onWikilink: (String) -> Unit,
+    val embeds: EmbedViews?,
+    /** The notes already being rendered above this body, outermost first. */
+    val chain: List<String>,
 )
 
 @Composable
 private fun MarkdownBlockView(block: MarkdownBlock, style: InlineStyle) {
     when (block) {
-        is MarkdownBlock.Heading -> Text(
-            text = annotated(block.spans, style),
+        is MarkdownBlock.Heading -> BlockTextView(
+            spans = block.spans,
+            style = style,
+            textStyle = headingStyle(block.level),
             modifier = Modifier.padding(top = if (block.level <= 2) 10.dp else 2.dp),
-            style = headingStyle(block.level),
         )
 
-        is MarkdownBlock.Paragraph -> Text(
-            text = annotated(block.spans, style),
-            style = MaterialTheme.typography.bodyLarge,
+        is MarkdownBlock.Paragraph -> BlockTextView(
+            spans = block.spans,
+            style = style,
+            textStyle = MaterialTheme.typography.bodyLarge,
             lineHeight = BODY_LINE_HEIGHT,
         )
 
@@ -133,12 +188,368 @@ private fun ListItemView(marker: String, item: MarkdownListItem, style: InlineSt
             color = MaterialTheme.colorScheme.onSurfaceVariant,
             textAlign = TextAlign.End,
         )
-        Text(
-            text = annotated(item.spans, style),
-            modifier = Modifier.weight(1f),
-            style = MaterialTheme.typography.bodyLarge,
+        BlockTextView(
+            spans = item.spans,
+            style = style,
+            textStyle = MaterialTheme.typography.bodyLarge,
             lineHeight = BODY_LINE_HEIGHT,
+            modifier = Modifier.weight(1f),
         )
+    }
+}
+
+/**
+ * One stretch of a block's spans: a run of styled text, or an embed on its own.
+ *
+ * An embed cannot live inside a `Text` — it draws a picture, a card or another note — so the spans
+ * of a block are split into runs, the text runs drawn as they always were and each embed drawn as
+ * the block it needs to be.
+ */
+private sealed interface SpanRun {
+    data class Text(val spans: List<MarkdownSpan>) : SpanRun
+
+    data class Embed(val span: MarkdownSpan.Embed) : SpanRun
+
+    data class Image(val span: MarkdownSpan.Image) : SpanRun
+}
+
+private fun spanRuns(spans: List<MarkdownSpan>): List<SpanRun> {
+    val runs = mutableListOf<SpanRun>()
+    val text = mutableListOf<MarkdownSpan>()
+
+    fun flush() {
+        if (text.isNotEmpty()) {
+            runs += SpanRun.Text(text.toList())
+            text.clear()
+        }
+    }
+
+    for (span in spans) {
+        when (span) {
+            is MarkdownSpan.Embed -> {
+                flush()
+                runs += SpanRun.Embed(span)
+            }
+
+            is MarkdownSpan.Image -> {
+                flush()
+                runs += SpanRun.Image(span)
+            }
+
+            else -> text += span
+        }
+    }
+    flush()
+    return runs
+}
+
+/**
+ * A heading, a paragraph or a list item: the text it is made of, with every embed drawn after it.
+ *
+ * The one run is the common case — a block with no embed is exactly the `Text` it always was — and
+ * the shared shape keeps a block's own style and spacing in one place.
+ */
+@Composable
+private fun BlockTextView(
+    spans: List<MarkdownSpan>,
+    style: InlineStyle,
+    textStyle: TextStyle,
+    modifier: Modifier = Modifier,
+    lineHeight: TextUnit = TextUnit.Unspecified,
+) {
+    val runs = if (style.embeds == null) listOf(SpanRun.Text(spans)) else spanRuns(spans)
+    if (runs.singleOrNull() is SpanRun.Text) {
+        Text(
+            text = annotated((runs.single() as SpanRun.Text).spans, style),
+            modifier = modifier,
+            style = textStyle,
+            lineHeight = lineHeight,
+        )
+        return
+    }
+    Column(modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(ITEM_SPACING)) {
+        runs.forEach { run ->
+            when (run) {
+                is SpanRun.Text -> Text(
+                    text = annotated(run.spans, style),
+                    style = textStyle,
+                    lineHeight = lineHeight,
+                )
+
+                is SpanRun.Embed -> EmbedSpanView(
+                    target = run.span.target,
+                    heading = run.span.heading,
+                    width = run.span.width,
+                    style = style,
+                )
+
+                is SpanRun.Image -> EmbedSpanView(
+                    target = run.span.target,
+                    heading = null,
+                    width = null,
+                    style = style,
+                )
+            }
+        }
+    }
+}
+
+/**
+ * Draws one embed: the target, already resolved against the vault the note was written in.
+ *
+ * A remote address is a link, because fetching from the network is not something a note pane does.
+ * A target the vault cannot name is a dashed placeholder that still says what was written. A note
+ * is a transclusion rendered right here, inside the chain of notes already on the page. A file is
+ * an image inline or a card with an open-externally action, by the extension it was written with.
+ */
+@Composable
+private fun EmbedSpanView(
+    target: String,
+    heading: String?,
+    width: Int?,
+    style: InlineStyle,
+) {
+    val embeds = style.embeds ?: return
+    when {
+        isRemoteEmbedTarget(target) -> RemoteEmbedLink(target, style)
+
+        else -> when (val resolved = embeds.resolve(target)) {
+            null -> MissingEmbedView(target)
+
+            is EmbedTarget.Note -> TransclusionView(resolved, heading, style)
+
+            is EmbedTarget.File -> when (embedFileClass(resolved.path)) {
+                EmbedFileClass.InlineImage -> EmbedImageView(resolved.path, width, embeds)
+                EmbedFileClass.Card -> EmbedCardView(resolved.path, embeds)
+            }
+        }
+    }
+}
+
+/**
+ * A remote image as the plain link it stays as: inline fetching from the network is deliberately
+ * out of scope, so the address is all the pane shows.
+ */
+@Composable
+private fun RemoteEmbedLink(target: String, style: InlineStyle) {
+    Text(
+        text = buildAnnotatedString {
+            withLink(
+                LinkAnnotation.Url(
+                    url = target,
+                    styles = TextLinkStyles(
+                        SpanStyle(color = style.link, textDecoration = TextDecoration.Underline),
+                    ),
+                ),
+            ) { append(target) }
+        },
+        style = MaterialTheme.typography.bodyLarge,
+    )
+}
+
+/**
+ * The dashed placeholder an unresolvable target draws: what was written, and the fact it is not in
+ * the vault — Obsidian's own missing-embed shape, drawn here by hand so the pane stays honest.
+ */
+@Composable
+private fun MissingEmbedView(target: String) {
+    val colors = Onyx.colors
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .drawBehind {
+                val dash = PathEffect.dashPathEffect(floatArrayOf(6.dp.toPx(), 4.dp.toPx()))
+                drawRoundRect(
+                    color = colors.borderStrong,
+                    cornerRadius = CornerRadius(Onyx.radius.control.toPx()),
+                    style = DrawStroke(width = 1.dp.toPx(), pathEffect = dash),
+                )
+            }
+            .padding(horizontal = 12.dp, vertical = 10.dp)
+            .semantics { contentDescription = "Missing embed: $target" },
+        verticalArrangement = Arrangement.spacedBy(2.dp),
+    ) {
+        Text(
+            text = target,
+            style = Onyx.type.body,
+            color = colors.textPrimary,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
+        Text(text = "Missing embed", style = Onyx.type.badge, color = colors.textTertiary)
+    }
+}
+
+/** A quiet one-line sentence about an embed: what it is doing, or why it drew nothing. */
+@Composable
+private fun EmbedNotice(message: String) {
+    Text(
+        text = message,
+        style = MaterialTheme.typography.bodyMedium,
+        color = MaterialTheme.colorScheme.onSurfaceVariant,
+    )
+}
+
+/** How wide an embed without a width of its own decodes at, in pixels, so a huge picture never arrives whole. */
+private val EMBED_IMAGE_DEFAULT_WIDTH_PX = 1200
+
+/**
+ * The attachment image [path] names, decoded off the frame and drawn at the width the embed asked
+ * for, or at the pane's own width when it did not.
+ *
+ * The decode runs on [Dispatchers.IO] with the target width already resolved from the density, so
+ * a huge picture never becomes a bitmap at its full resolution on its way in. While it is on its
+ * way the embed holds the line it will need, and a file that will not decode names itself in an
+ * error rather than leaving a hole.
+ */
+@Composable
+private fun EmbedImageView(path: String, width: Int?, embeds: EmbedViews) {
+    val density = LocalDensity.current
+    val targetWidthPx = width?.let { with(density) { it.dp.toPx() }.toInt() } ?: EMBED_IMAGE_DEFAULT_WIDTH_PX
+    var bitmap by remember(path, targetWidthPx) { mutableStateOf<ImageBitmap?>(null) }
+    var failed by remember(path) { mutableStateOf(false) }
+
+    LaunchedEffect(path, targetWidthPx) {
+        failed = false
+        bitmap = null
+        val loaded = withContext(Dispatchers.IO) {
+            runCatching { embeds.loadImage(path, targetWidthPx) }.getOrNull()
+        }
+        if (loaded == null) failed = true else bitmap = loaded
+    }
+
+    val image = bitmap
+    when {
+        image != null -> {
+            val aspect = image.width.toFloat() / image.height.toFloat()
+            Image(
+                bitmap = image,
+                contentDescription = "Embedded image ${path.substringAfterLast('/')}",
+                modifier = Modifier
+                    .then(if (width != null) Modifier.width(width.dp) else Modifier.fillMaxWidth())
+                    .aspectRatio(aspect, matchHeightConstraintsFirst = false),
+                contentScale = ContentScale.FillWidth,
+            )
+        }
+
+        failed -> MissingEmbedView(path)
+
+        else -> EmbedNotice("Loading ${path.substringAfterLast('/')}…")
+    }
+}
+
+/**
+ * The card a file that is not an image draws: its name, its extension chip, and the way to open it
+ * with whatever the system opens such files with.
+ *
+ * A host that cannot open files says so in the card, where the button that offered the action sits,
+ * instead of the click doing nothing and nothing saying why.
+ */
+@Composable
+private fun EmbedCardView(path: String, embeds: EmbedViews) {
+    val colors = Onyx.colors
+    val name = path.substringAfterLast('/')
+    val extension = name.substringAfterLast('.', "")
+    var openMessage by remember(path) { mutableStateOf<String?>(null) }
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .background(colors.surfaceMuted, RoundedCornerShape(Onyx.radius.control))
+            .padding(horizontal = Onyx.space.lg, vertical = Onyx.space.md),
+        verticalArrangement = Arrangement.spacedBy(Onyx.space.xs),
+    ) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(Onyx.space.md),
+        ) {
+            DocumentGlyph(size = 15.dp, color = colors.textSecondary)
+            Text(
+                text = name,
+                modifier = Modifier.weight(1f),
+                style = Onyx.type.body,
+                color = colors.textPrimary,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            if (extension.isNotEmpty() && extension != name) {
+                OnyxBadge(text = extension)
+            }
+            TextButton(onClick = { openMessage = embeds.open(path) }) {
+                Text("Open externally", style = Onyx.type.button, color = colors.textSecondary)
+            }
+        }
+        openMessage?.let { message ->
+            Text(text = message, style = Onyx.type.caption, color = colors.dangerText)
+        }
+    }
+}
+
+/**
+ * The transclusion `![[note]]` or `![[note#heading]]` draws: the target's own rendered body, right
+ * here, sliced to the section the embed named when it named one.
+ *
+ * The verdict is checked before anything is read — a note the page already holds, or a chain at the
+ * depth cap, draws a sentence instead of another page — and the body is read and parsed off the
+ * frame, the way the note pane's own body is.
+ */
+@Composable
+private fun TransclusionView(target: EmbedTarget.Note, heading: String?, style: InlineStyle) {
+    val embeds = style.embeds ?: return
+    val path = target.note.path
+    when (transclusionVerdict(style.chain, path)) {
+        TransclusionVerdict.Cycle -> EmbedNotice(
+            "This embed would show ${target.note.title} again, already on the page.",
+        )
+
+        TransclusionVerdict.TooDeep -> EmbedNotice(
+            "This embed is nested too deep to show.",
+        )
+
+        TransclusionVerdict.Render -> {
+            var body by remember(path) { mutableStateOf<String?>(null) }
+            var failed by remember(path) { mutableStateOf(false) }
+
+            LaunchedEffect(path) {
+                failed = false
+                val loaded = embeds.noteBody(path)
+                if (loaded == null) failed = true else body = loaded
+            }
+
+            val bodyText = body
+            when {
+                failed -> MissingEmbedView(target = target.note.path)
+                bodyText == null -> EmbedNotice("Embedding ${target.note.title}…")
+                else -> {
+                    val scope = rememberCoroutineScope()
+                    val loader = remember(path, heading) {
+                        NoteBodyLoader(
+                            scope = scope,
+                            // The slice is part of the parse: the document the pane draws is the
+                            // section the embed named, or the whole note when it named none.
+                            parse = { source ->
+                                val parsed = parseMarkdown(source)
+                                if (heading == null) parsed else sliceToSection(parsed, heading)
+                            },
+                        )
+                    }
+                    LaunchedEffect(bodyText, heading) { loader.load(bodyText) }
+                    val document = loader.document
+                    if (document == null) {
+                        EmbedNotice("Formatting ${target.note.title}…")
+                    } else {
+                        MarkdownBody(
+                            document = document,
+                            exists = style.exists,
+                            onWikilink = style.onWikilink,
+                            modifier = Modifier.fillMaxWidth(),
+                            embeds = embeds,
+                            chain = style.chain + path,
+                        )
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -247,7 +658,22 @@ private fun AnnotatedString.Builder.appendSpans(spans: List<MarkdownSpan>, style
                     ),
                 ),
             ) { append(span.label) }
+
+            is MarkdownSpan.Embed -> embedAsText(span.target, style)
+
+            is MarkdownSpan.Image -> embedAsText(span.alt.ifBlank { span.target }, style)
         }
+    }
+}
+
+/**
+ * An embed inside a `Text`, which is where a table cell ends up: the target it names, dulled, the
+ * way unmodelled markup always stays on the page. A block context draws the embed itself instead
+ * (see [BlockTextView]); a cell has no block of its own to give it.
+ */
+private fun AnnotatedString.Builder.embedAsText(text: String, style: InlineStyle) {
+    withStyle(SpanStyle(color = style.missing, background = style.codeBackground)) {
+        append(text)
     }
 }
 
