@@ -263,6 +263,8 @@ private class ScreenTransport : EngineTransport {
             ?: error("no id in $requestLine")
         val result = when (command) {
             "list" -> """{"notes":[$NOTE,$CORTEX,$KOTLIN],"warnings":[]}"""
+            "tree" ->
+                """{"entries":[{"kind":"note","path":"welcome.md"},{"kind":"note","path":"cortex.md"},{"kind":"note","path":"kotlin.md"}],"warnings":[]}"""
             "show" -> """{"id":"welcome","title":"Bienvenido","kind":"Note","path":"welcome.md",""" +
                 """"tags":["welcome"],""" +
                 """"source":"---\nid: welcome\ntitle: Bienvenido\ntype: Note\n---\n\n# Onyx\n\nA local-first vault. Start with [[Cortex]] and follow the graph from there.\n",""" +

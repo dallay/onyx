@@ -79,7 +79,7 @@ class OnyxDesktopStateJvmTest {
         assertEquals(vault, state.openedVault)
         assertNull(state.selected)
         assertNull(state.error)
-        assertEquals(listOf("list"), transport.commands)
+        assertEquals(listOf("list", "tree"), transport.commands)
     }
 
     @Test
@@ -95,7 +95,7 @@ class OnyxDesktopStateJvmTest {
         state.select(ALPINE)
         awaitIdle(state)
 
-        assertEquals(listOf("list", "show", "backlinks"), transport.commands)
+        assertEquals(listOf("list", "tree", "show", "backlinks"), transport.commands)
         assertEquals(ALPINE, state.selected)
         assertEquals(FRONTMATTER + "\nBody text.\n", state.note?.source)
         assertEquals("Body text.\n", noteBody(state.note?.source.orEmpty()))
@@ -182,14 +182,14 @@ class OnyxDesktopStateJvmTest {
         awaitIdle(state)
         state.select(ALPINE)
         awaitIdle(state)
-        assertEquals(listOf("list", "show", "backlinks"), transport.commands)
+        assertEquals(listOf("list", "tree", "show", "backlinks"), transport.commands)
 
         // The file changed on disk, so the same query has a different answer.
         transport.results["show"] = shownPayload(source = FRONTMATTER + "\nA new body, written outside the app.\n")
         state.select(ALPINE)
         awaitIdle(state)
 
-        assertEquals(listOf("list", "show", "backlinks", "show", "backlinks"), transport.commands)
+        assertEquals(listOf("list", "tree", "show", "backlinks", "show", "backlinks"), transport.commands)
         assertEquals("A new body, written outside the app.\n", noteBody(state.note?.source.orEmpty()))
         assertEquals(ALPINE, state.selected)
     }
@@ -213,7 +213,10 @@ class OnyxDesktopStateJvmTest {
         state.refresh()
         awaitIdle(state)
 
-        assertEquals(listOf("list", "show", "backlinks", "list", "show", "backlinks"), transport.commands)
+        assertEquals(
+            listOf("list", "tree", "show", "backlinks", "list", "tree", "show", "backlinks"),
+            transport.commands,
+        )
         assertEquals(listOf(ALPINE, BOREAL), state.notes)
         assertEquals("A new body, written outside the app.\n", noteBody(state.note?.source.orEmpty()))
         assertEquals(listOf(Backlink(BOREAL, "LINKS")), state.backlinks)
@@ -232,7 +235,7 @@ class OnyxDesktopStateJvmTest {
         state.refresh()
         awaitIdle(state)
 
-        assertEquals(listOf("list", "list"), transport.commands)
+        assertEquals(listOf("list", "tree", "list", "tree"), transport.commands)
         assertEquals(listOf(ALPINE, BOREAL), state.notes)
         assertNull(state.selected)
     }
@@ -254,7 +257,7 @@ class OnyxDesktopStateJvmTest {
         assertFalse(state.draft.contains("---"), state.draft)
         assertFalse(state.draft.contains("id: alpine"), state.draft)
         // Seeding is local: no request is sent to open the editor.
-        assertEquals(listOf("list", "show", "backlinks"), transport.commands)
+        assertEquals(listOf("list", "tree", "show", "backlinks"), transport.commands)
     }
 
     @Test
@@ -276,7 +279,7 @@ class OnyxDesktopStateJvmTest {
         assertFalse(state.editing)
         assertEquals("", state.draft)
         assertEquals(FRONTMATTER + "\nBody text.\n", state.note?.source)
-        assertEquals(listOf("list", "show", "backlinks"), transport.commands)
+        assertEquals(listOf("list", "tree", "show", "backlinks"), transport.commands)
         assertNull(state.error)
     }
 
@@ -298,7 +301,7 @@ class OnyxDesktopStateJvmTest {
         state.save()
         awaitIdle(state)
 
-        assertEquals(listOf("list", "show", "backlinks", "set-body"), transport.commands)
+        assertEquals(listOf("list", "tree", "show", "backlinks", "set-body"), transport.commands)
         val request = transport.sent.last()
         assertEquals("Alpine", request.getValue("note").jsonPrimitive.content)
         assertEquals("Saved body.\n", request.getValue("body").jsonPrimitive.content)
@@ -355,7 +358,7 @@ class OnyxDesktopStateJvmTest {
         assertTrue(state.editing)
         assertEquals("Half-written body.\n", state.draft)
         // Nothing was asked of the engine, so the file behind the editor did not move on.
-        assertEquals(listOf("list", "show", "backlinks"), transport.commands)
+        assertEquals(listOf("list", "tree", "show", "backlinks"), transport.commands)
     }
 
     @Test
@@ -401,7 +404,7 @@ class OnyxDesktopStateJvmTest {
         assertTrue(state.editing)
         assertEquals("Half-written body.\n", state.draft)
         assertEquals("Save or cancel the body of Alpine before opening another vault.", state.error)
-        assertEquals(listOf("list", "show", "backlinks"), transport.commands)
+        assertEquals(listOf("list", "tree", "show", "backlinks"), transport.commands)
     }
 
     @Test
@@ -873,7 +876,12 @@ class OnyxDesktopStateJvmTest {
         assertEquals(listOf(ALPINE, BOREAL), state.tabs)
         assertEquals(ALPINE, state.selected)
         assertEquals(0, state.activeTabIndex)
-        assertEquals(listOf("list", "show", "backlinks", "show", "backlinks", "show", "backlinks"), transport.commands)
+        assertEquals(
+            listOf(
+                "list", "tree", "show", "backlinks", "show", "backlinks", "show", "backlinks",
+            ),
+            transport.commands,
+        )
     }
 
     @Test
@@ -1595,7 +1603,7 @@ class OnyxDesktopStateJvmTest {
         assertEquals("A note needs a title.", state.createError)
         // The form stays open on the field that needs an answer, and nothing was sent.
         assertTrue(state.creating)
-        assertEquals(listOf("list"), transport.commands)
+        assertEquals(listOf("list", "tree"), transport.commands)
         assertTrue(state.tabs.isEmpty())
         assertNull(state.selected)
     }
@@ -2007,10 +2015,17 @@ class OnyxDesktopStateJvmTest {
         transport: EngineTransport,
         vault: Path,
         recent: RecentVaultsStore = InMemoryRecentVaultsStore(),
-    ): OnyxDesktopState =
-        OnyxDesktopState(scope, EngineSessionFactory { OnyxClient(transport) }, recent).also {
+    ): OnyxDesktopState {
+        if (transport is ScriptedTransport) {
+            // Every vault open and every mutation reads the structure as well as the listing; a
+            // test that does not script it gets an empty one, which is the flat list the tree
+            // degrades to.
+            transport.results.putIfAbsent("tree", treePayload())
+        }
+        return OnyxDesktopState(scope, EngineSessionFactory { OnyxClient(transport) }, recent).also {
             it.vaultPath = vault.toString()
         }
+    }
 
     /**
      * Waits for the recents list to reach its store, so a read after an action is not a race.
@@ -2147,7 +2162,7 @@ private class UnwritableRecentVaultsStore : RecentVaultsStore {
  * for a file that changed on disk. [failures] stands in for a broken connection. [sent] keeps the
  * parameters of every request, so a test can assert what was written, not only which command ran.
  */
-private class ScriptedTransport : EngineTransport {
+internal class ScriptedTransport : EngineTransport {
     val results = mutableMapOf<String, JsonObject>()
     val rejected = mutableMapOf<String, String>()
     val failures = mutableMapOf<String, EngineException>()
@@ -2199,7 +2214,7 @@ private class ScriptedTransport : EngineTransport {
     }
 }
 
-private fun noteJson(note: NoteRef): JsonObject = buildJsonObject {
+internal fun noteJson(note: NoteRef): JsonObject = buildJsonObject {
     note.id?.let { put("id", it) }
     put("title", note.title)
     put("kind", note.kind)
@@ -2207,25 +2222,25 @@ private fun noteJson(note: NoteRef): JsonObject = buildJsonObject {
     putJsonArray("tags") { note.tags.forEach { add(it) } }
 }
 
-private fun notesPayload(vararg notes: NoteRef): JsonObject = buildJsonObject {
+internal fun notesPayload(vararg notes: NoteRef): JsonObject = buildJsonObject {
     putJsonArray("notes") { notes.forEach { add(noteJson(it)) } }
     putJsonArray("warnings") {}
 }
 
 /** One `{source, predicate, target}` edge of a `graph` answer. */
-private fun edgePayload(source: NoteRef, predicate: String, target: NoteRef): JsonObject =
+internal fun edgePayload(source: NoteRef, predicate: String, target: NoteRef): JsonObject =
     buildJsonObject {
         put("source", noteJson(source))
         put("predicate", predicate)
         put("target", noteJson(target))
     }
 
-private fun graphPayload(vararg edges: JsonObject): JsonObject = buildJsonObject {
+internal fun graphPayload(vararg edges: JsonObject): JsonObject = buildJsonObject {
     putJsonArray("edges") { edges.forEach { add(it) } }
     putJsonArray("warnings") {}
 }
 
-private fun shownPayload(
+internal fun shownPayload(
     source: String,
     links: List<String> = emptyList(),
     note: NoteRef = NoteRef("alpine", "Alpine", "Note", "alpine.md"),
@@ -2243,7 +2258,7 @@ private fun shownPayload(
 }
 
 /** One `delete` answer: what moved, and where it landed. */
-private fun deletePayload(
+internal fun deletePayload(
     path: String,
     trashed: String = ".trash/2024-06-01T120000-$path",
 ): JsonObject = buildJsonObject {
@@ -2253,7 +2268,7 @@ private fun deletePayload(
 }
 
 /** One `rename` answer: the `show` payload plus where the file moved from and what followed it. */
-private fun renamedPayload(
+internal fun renamedPayload(
     note: NoteRef,
     source: String,
     previousPath: String,
@@ -2276,7 +2291,7 @@ private fun renamedPayload(
     putJsonArray("warnings") {}
 }
 
-private fun backlinksPayload(vararg sources: NoteRef): JsonObject = buildJsonObject {
+internal fun backlinksPayload(vararg sources: NoteRef): JsonObject = buildJsonObject {
     putJsonArray("backlinks") {
         sources.forEach { source ->
             addJsonObject {

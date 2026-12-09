@@ -267,6 +267,8 @@ private class ScriptedEngine(wholeVaultTransport: Boolean = true) {
 
     init {
         client.results["list"] = oneNotePayload()
+        // The structure the explorer reads beside the listing; these tests do not script folders.
+        client.results["tree"] = treePayload()
         client.results["show"] = buildJsonObject {
             put("id", "alpine")
             put("title", "Alpine")

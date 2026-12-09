@@ -14,6 +14,7 @@ import com.dallay.onyx.engine.NotePropertyValue
 import com.dallay.onyx.engine.NoteRef
 import com.dallay.onyx.engine.OnyxClient
 import com.dallay.onyx.engine.ShowResult
+import com.dallay.onyx.engine.TreeEntry
 import com.dallay.onyx.engine.editableText
 import com.dallay.onyx.engine.notesInPaneOrder
 import com.dallay.onyx.engine.savedFrom
@@ -600,6 +601,99 @@ class OnyxDesktopState(
     var propertyBusy by mutableStateOf(false)
         private set
 
+    /**
+     * The structure of the open vault, as the engine's `tree` command answered it: every folder —
+     * empty ones included — and every `.md` file, each with its vault-relative path.
+     *
+     * It is read when the vault opens, again by [refresh], and after every mutation the explorer
+     * makes, because a create, a move or a trash is exactly when the structure changes. The rows
+     * the pane draws come from this and from [notes] together (see `vaultTreeRows`): the structure
+     * says what exists, the listing says what each note is called.
+     */
+    var vaultEntries by mutableStateOf<List<TreeEntry>>(emptyList())
+        private set
+
+    /** The vault-relative path of the note-creation form's target folder, or `null` while closed. */
+    var creatingNoteFolder by mutableStateOf<String?>(null)
+        private set
+
+    /** Whether a `new-note` request for the form on screen is running. */
+    var createNoteInBusy by mutableStateOf(false)
+        private set
+
+    /** Why the note-creation form refused the last attempt or the engine rejected it. */
+    var createNoteInError by mutableStateOf<String?>(null)
+        private set
+
+    /** The vault-relative path of the folder-creation form's parent, or `null` while closed. */
+    var creatingFolderParent by mutableStateOf<String?>(null)
+        private set
+
+    /** Whether a `new-folder` request for the form on screen is running. */
+    var createFolderBusy by mutableStateOf(false)
+        private set
+
+    /** Why the folder-creation form refused the last attempt or the engine rejected it. */
+    var createFolderError by mutableStateOf<String?>(null)
+        private set
+
+    /** Whether the tree's rename-or-move dialog is on screen. */
+    var moving by mutableStateOf(false)
+        private set
+
+    /**
+     * The vault-relative path the tree dialog is renaming or moving, or `null` while it is closed.
+     *
+     * Kept as a path rather than a free text: the dialog is seeded from this path, and the request
+     * names it, so what the user moves is always what the dialog says it is.
+     */
+    var moveTarget by mutableStateOf<String?>(null)
+        private set
+
+    /**
+     * Whether the open tree dialog renames — one name, inside the folder it is in — or moves.
+     *
+     * Both are the engine's `move` command; the mode only decides what the dialog asks for.
+     */
+    var moveRenames by mutableStateOf(false)
+        private set
+
+    /** Whether a move request is running. */
+    var moveBusy by mutableStateOf(false)
+        private set
+
+    /** Why the tree dialog refused the last attempt or the engine rejected it. */
+    var moveError by mutableStateOf<String?>(null)
+        private set
+
+    /**
+     * The vault-relative path the trash confirmation names, or `null` while it is closed.
+     *
+     * The confirmation is the one step between a click and the OS trash, and it is a dialog rather
+     * than an undo: the engine never deletes permanently, but the file leaves the vault all the
+     * same, so the click asks first.
+     */
+    var trashTarget by mutableStateOf<String?>(null)
+        private set
+
+    /** Whether a trash request is running. */
+    var trashBusy by mutableStateOf(false)
+        private set
+
+    /** Why the trash confirmation was refused by the engine, already described. */
+    var trashError by mutableStateOf<String?>(null)
+        private set
+
+    /**
+     * The quiet notice the last move left behind, or `null` before the first one.
+     *
+     * A move rewrites the `[[wikilink]]` references that resolved to what moved, so the notice is
+     * the one place that says how many: it is a strip, never a dialog, because the move already
+     * succeeded and the user is looking at the tree. A move that rewrote nothing leaves no notice.
+     */
+    var moveNotice by mutableStateOf<String?>(null)
+        private set
+
     val isOpen: Boolean get() = openedVault != null
 
     private var client: OnyxClient? = null
@@ -711,6 +805,7 @@ class OnyxDesktopState(
         client = null
         openedVault = null
         notes = emptyList()
+        vaultEntries = emptyList()
         selected = null
         note = null
         tabs = emptyList()
@@ -724,6 +819,8 @@ class OnyxDesktopState(
         cancelCreate()
         cancelRename()
         renameNotice = null
+        clearExplorerForms()
+        moveNotice = null
         clearEdit()
         clearPropertyEdit()
         scope.launch {
@@ -835,6 +932,8 @@ class OnyxDesktopState(
                 client = created
                 openedVault = vault
                 notes = notesInPaneOrder(listed.notes)
+                vaultEntries = withContext(Dispatchers.IO) { created!!.tree() }.entries
+                if (!isCurrent(mine)) return@launch
                 selected = null
                 note = null
                 tabs = emptyList()
@@ -849,6 +948,8 @@ class OnyxDesktopState(
                 cancelCreate()
                 cancelRename()
                 renameNotice = null
+                clearExplorerForms()
+                moveNotice = null
                 // The start screen offers what actually opened, so only a live vault is recorded.
                 // The ordering, the deduplication by normalised path and the cap are the shared
                 // rules, and a vault that is already on the list keeps the name the user gave it.
@@ -1522,6 +1623,10 @@ class OnyxDesktopState(
             val listed = withContext(Dispatchers.IO) { active.list() }
             if (!isCurrent(mine)) return@launchQuery
             notes = notesInPaneOrder(listed.notes)
+            // The structure is what the explorer draws, and a refresh is the way files that were
+            // created, moved or trashed outside the app reach it.
+            vaultEntries = withContext(Dispatchers.IO) { active.tree() }.entries
+            if (!isCurrent(mine)) return@launchQuery
             val target = current ?: return@launchQuery
             // The file may have been retitled on disk; the fresh list is the source of truth.
             val fresh = notes.firstOrNull { it.path == target.path }
@@ -1758,6 +1863,10 @@ class OnyxDesktopState(
                 val listed = withContext(Dispatchers.IO) { active.list() }
                 if (!isCurrent(mine)) return@launch
                 notes = notesInPaneOrder(listed.notes)
+                // A rename is a path change, so the structure is re-read with the listing: the row
+                // the note had must not outlive it.
+                vaultEntries = withContext(Dispatchers.IO) { active.tree() }.entries
+                if (!isCurrent(mine)) return@launch
                 val fresh = notes.firstOrNull { it.path == renamed.path } ?: renamed.note
                 // The file moved: the tab is the one that held the old path, and it keeps its place.
                 val previous = renamed.previousPath ?: target.path
@@ -1841,6 +1950,492 @@ class OnyxDesktopState(
     /** Moves the note on screen to the trash: what the pane's action and `Cmd+Backspace` call. */
     fun deleteSelected() {
         selected?.let(::delete)
+    }
+
+    /**
+     * Closes every explorer form and its busy and error state, without touching anything else.
+     *
+     * Opening a vault, closing it and leaving one form for another all reach here, so the five
+     * forms cannot be on screen at once and a closed vault cannot leave a form behind.
+     */
+    private fun clearExplorerForms() {
+        creatingNoteFolder = null
+        createNoteInBusy = false
+        createNoteInError = null
+        creatingFolderParent = null
+        createFolderBusy = false
+        createFolderError = null
+        moving = false
+        moveTarget = null
+        moveRenames = false
+        moveBusy = false
+        moveError = null
+        trashTarget = null
+        trashBusy = false
+        trashError = null
+    }
+
+    /** Opens the note-creation form on [folder]; an empty string is the vault root. */
+    fun beginCreateNoteIn(folder: String) {
+        if (client == null) return
+        if (refuseWhileEditing("creating a note")) return
+        // The five forms all own the keyboard, so opening one puts the others away.
+        closeQuickSwitcher()
+        cancelCreate()
+        cancelCreateFolderIn()
+        cancelTreeMove()
+        cancelTrash()
+        createNoteInError = null
+        createNoteInBusy = false
+        creatingNoteFolder = folder
+    }
+
+    /** Closes the note-creation form without sending anything. */
+    fun cancelCreateNoteIn() {
+        if (creatingNoteFolder == null) return
+        creatingNoteFolder = null
+        createNoteInBusy = false
+        createNoteInError = null
+    }
+
+    /** Closes the folder-creation form without sending anything. */
+    fun cancelCreateFolderIn() {
+        if (creatingFolderParent == null) return
+        creatingFolderParent = null
+        createFolderBusy = false
+        createFolderError = null
+    }
+
+    /** Closes the tree's rename-or-move dialog without sending anything. */
+    fun cancelTreeMove() {
+        if (!moving && moveTarget == null) return
+        moving = false
+        moveTarget = null
+        moveRenames = false
+        moveBusy = false
+        moveError = null
+    }
+
+    /** Closes the trash confirmation without sending anything. */
+    fun cancelTrash() {
+        if (trashTarget == null) return
+        trashTarget = null
+        trashBusy = false
+        trashError = null
+    }
+
+    /** Drops the notice a move left behind, which is what its own dismiss control does. */
+    fun dismissMoveNotice() {
+        moveNotice = null
+    }
+
+    /**
+     * Creates an empty note named [name] inside [creatingNoteFolder] with `new-note` and opens it.
+     *
+     * The name is turned into the path the command takes: the form's folder in front, and the
+     * `.md` the note needs appended when the user did not type it — a name the user wrote as
+     * `plan.md` reaches the engine exactly as it was typed. The engine creates the folders the
+     * path names and answers with the file as it reads, so the new note is opened from the
+     * engine's own text and the structure and the listing are refreshed behind it.
+     *
+     * A blank name is refused here, before any request. A path a file already occupies, a folder
+     * that would climb out of the notes root and every other refusal are the engine's own words in
+     * [createNoteInError], with the form left open so the name is not retyped.
+     */
+    fun createNoteIn(name: String) {
+        val active = client ?: return
+        val folder = creatingNoteFolder ?: return
+        if (refuseWhileEditing("creating a note")) return
+        val trimmed = name.trim()
+        if (trimmed.isEmpty()) {
+            createNoteInError = "A note needs a name."
+            return
+        }
+        val fileName = if (trimmed.endsWith(".md")) trimmed else "$trimmed.md"
+        val path = if (folder.isEmpty()) fileName else "$folder/$fileName"
+        createNoteInError = null
+        createNoteInBusy = true
+        val mine = begin()
+        scope.launch {
+            try {
+                val created = withContext(Dispatchers.IO) { active.newNote(path) }
+                if (!isCurrent(mine)) return@launch
+                settleAfterMutation(active, mine)
+                if (!isCurrent(mine)) return@launch
+                val fresh = notes.firstOrNull { it.path == created.path } ?: created.note
+                tabs = tabs.filterNot { it.path == fresh.path } + fresh
+                selected = fresh
+                note = created
+                // A note that did not exist a moment ago cannot have backlinks yet.
+                backlinks = emptyList()
+                backlinksError = null
+                creatingNoteFolder = null
+                createNoteInBusy = false
+                createNoteInError = null
+                // The pane keeps its view: a create from the graph replaces what it is centred on.
+                if (notePaneMode == NotePaneMode.Graph) loadGraph()
+            } catch (failure: CancellationException) {
+                throw failure
+            } catch (failure: Exception) {
+                if (isCurrent(mine)) {
+                    createNoteInError = describe(failure)
+                    createNoteInBusy = false
+                }
+            } finally {
+                end(mine)
+            }
+        }
+    }
+
+    /** Opens the folder-creation form on [parent]; an empty string is the vault root. */
+    fun beginCreateFolderIn(parent: String) {
+        if (client == null) return
+        if (refuseWhileEditing("creating a folder")) return
+        closeQuickSwitcher()
+        cancelCreate()
+        cancelCreateNoteIn()
+        cancelTreeMove()
+        cancelTrash()
+        createFolderError = null
+        createFolderBusy = false
+        creatingFolderParent = parent
+    }
+
+    /**
+     * Creates a folder named [name] inside [creatingFolderParent] with `new-folder`.
+     *
+     * The engine creates the folders the path names, above the last one too, and the structure is
+     * refreshed so the new folder is on screen at once: an empty folder is a place to create a
+     * note, which is why it is part of the tree at all. Nothing else changes — no note is selected
+     * or read — and a refusal is the engine's own words in [createFolderError] with the form left
+     * open.
+     */
+    fun createFolderIn(name: String) {
+        val active = client ?: return
+        val parent = creatingFolderParent ?: return
+        if (refuseWhileEditing("creating a folder")) return
+        val trimmed = name.trim()
+        if (trimmed.isEmpty()) {
+            createFolderError = "A folder needs a name."
+            return
+        }
+        val path = if (parent.isEmpty()) trimmed else "$parent/$trimmed"
+        createFolderError = null
+        createFolderBusy = true
+        val mine = begin()
+        scope.launch {
+            try {
+                withContext(Dispatchers.IO) { active.newFolder(path) }
+                if (!isCurrent(mine)) return@launch
+                settleAfterMutation(active, mine)
+                if (!isCurrent(mine)) return@launch
+                creatingFolderParent = null
+                createFolderBusy = false
+                createFolderError = null
+            } catch (failure: CancellationException) {
+                throw failure
+            } catch (failure: Exception) {
+                if (isCurrent(mine)) {
+                    createFolderError = describe(failure)
+                    createFolderBusy = false
+                }
+            } finally {
+                end(mine)
+            }
+        }
+    }
+
+    /**
+     * Opens the tree's dialog on [target] in its rename mode: one name, inside the folder it is in.
+     *
+     * [target] is the vault-relative path of a note or a folder; the dialog is seeded with the
+     * path's own name. Renaming is a move within the folder, so it is the same command the move is,
+     * and the engine rewrites the links that resolved here either way.
+     */
+    fun beginTreeRename(target: String) {
+        beginTreeMoveOn(target, renames = true)
+    }
+
+    /**
+     * Opens the tree's dialog on [target] in its move mode: a destination folder, with the name it
+     * already has.
+     *
+     * The dialog is the way a move happens here, rather than a drag: one field the destination
+     * folder is typed into — empty for the vault root — is the interaction a test can pin and a
+     * keyboard can drive, and the engine's own refusals — an occupied destination, a path that
+     * climbs out of the notes root — come back as words in it instead of as a drag that quietly
+     * did nothing.
+     */
+    fun beginTreeMove(target: String) {
+        beginTreeMoveOn(target, renames = false)
+    }
+
+    private fun beginTreeMoveOn(target: String, renames: Boolean) {
+        if (client == null) return
+        closeQuickSwitcher()
+        cancelCreate()
+        cancelCreateNoteIn()
+        cancelCreateFolderIn()
+        cancelTrash()
+        moveError = null
+        moveBusy = false
+        moveTarget = target
+        moveRenames = renames
+        moving = true
+    }
+
+    /**
+     * Renames the dialog's target to [name]: a move within the folder it is in.
+     *
+     * A note keeps its `.md`: a name without it is refused here, before any request, because a
+     * note the indexer can no longer see is not a rename. The structure and the listing are
+     * refreshed afterwards, and the tab and the selection follow the note to its new path.
+     */
+    fun commitTreeRename(name: String) {
+        val from = moveTarget ?: return
+        val trimmed = name.trim()
+        if (trimmed.isEmpty()) {
+            moveError = "A name cannot be empty."
+            return
+        }
+        val parent = from.substringBeforeLast('/', missingDelimiterValue = "")
+        val newPath = if (parent.isEmpty()) trimmed else "$parent/$trimmed"
+        if (from.endsWith(".md") && !newPath.endsWith(".md")) {
+            moveError = "A note's name ends with .md."
+            return
+        }
+        commitTreeMoveTo(newPath)
+    }
+
+    /**
+     * Moves the dialog's target into [destinationFolder], keeping the name it has.
+     *
+     * An empty destination is the vault root. The path is composed here and refused only by the
+     * engine when it cannot be made — an occupied destination, a path outside the notes root — so
+     * the dialog's words are always the engine's reasons.
+     */
+    fun commitTreeMove(destinationFolder: String) {
+        val from = moveTarget ?: return
+        val destination = destinationFolder.trim().trim('/')
+        val name = from.substringAfterLast('/')
+        val newPath = if (destination.isEmpty()) name else "$destination/$name"
+        commitTreeMoveTo(newPath)
+    }
+
+    /**
+     * Sends the dialog's move of [moveTarget] to [newPath] and settles the vault behind it.
+     *
+     * A move onto the path it already has is nothing: the dialog closes and no request is sent,
+     * because the engine answers a move like that with counters at zero and nothing touched. The
+     * selection follows the note it was on — to its new path when it moved, or when the folder
+     * holding it did — and the pane re-reads the note and its backlinks there, since the file the
+     * pane was reading has a new path now. The quiet notice counts the links the engine rewrote.
+     */
+    private fun commitTreeMoveTo(newPath: String) {
+        val active = client ?: return
+        val from = moveTarget ?: return
+        if (blocksDraft(from)) {
+            refuseWhileEditing("moving it")
+            return
+        }
+        if (newPath == from) {
+            cancelTreeMove()
+            return
+        }
+        moveError = null
+        moveBusy = true
+        val mine = begin()
+        scope.launch {
+            try {
+                val moved = withContext(Dispatchers.IO) { active.move(from, newPath) }
+                if (!isCurrent(mine)) return@launch
+                settleAfterMutation(
+                    active = active,
+                    mine = mine,
+                    movedFrom = moved.previousPath,
+                    movedTo = moved.path,
+                )
+                if (!isCurrent(mine)) return@launch
+                moving = false
+                moveTarget = null
+                moveRenames = false
+                moveBusy = false
+                moveError = null
+                if (moved.linksUpdated > 0) {
+                    moveNotice = movedNotice(
+                        name = moved.path.substringAfterLast('/'),
+                        linksUpdated = moved.linksUpdated,
+                        updatedNotes = moved.updatedPaths.size,
+                    )
+                }
+                // The graph is the pane's other view of the same note, so its labels follow.
+                if (notePaneMode == NotePaneMode.Graph) loadGraph()
+            } catch (failure: CancellationException) {
+                throw failure
+            } catch (failure: Exception) {
+                if (isCurrent(mine)) {
+                    // The dialog stays open with the engine's own words, so the path is not retyped.
+                    moveError = describe(failure)
+                    moveBusy = false
+                }
+            } finally {
+                end(mine)
+            }
+        }
+    }
+
+    /**
+     * Opens the trash confirmation on [target], the vault-relative path of a note or a folder.
+     *
+     * Nothing is sent until [confirmTrash] says so: the confirmation is the one step between the
+     * click and the OS trash, and cancelling it sends nothing at all.
+     */
+    fun beginTrash(target: String) {
+        if (client == null) return
+        if (blocksDraft(target)) {
+            refuseWhileEditing("trashing it")
+            return
+        }
+        closeQuickSwitcher()
+        cancelCreate()
+        cancelCreateNoteIn()
+        cancelCreateFolderIn()
+        cancelTreeMove()
+        trashError = null
+        trashBusy = false
+        trashTarget = target
+    }
+
+    /**
+     * Sends the confirmed trash of [trashTarget] and settles the vault behind it.
+     *
+     * The engine hands the file to the OS trash — never a permanent deletion, and a refusal leaves
+     * it exactly where it was, with the engine's own words in [trashError] and the confirmation
+     * still on screen. The structure and the listing are refreshed only once the engine has
+     * answered, so a refused trash changes nothing at all; the settlement is the same one every
+     * mutation uses, with the trashed path as what the tabs and the selection have to let go of.
+     */
+    fun confirmTrash() {
+        val active = client ?: return
+        val target = trashTarget ?: return
+        if (blocksDraft(target)) {
+            refuseWhileEditing("trashing it")
+            return
+        }
+        trashError = null
+        trashBusy = true
+        val mine = begin()
+        scope.launch {
+            try {
+                withContext(Dispatchers.IO) { active.trash(target) }
+                if (!isCurrent(mine)) return@launch
+                settleAfterMutation(active, mine, removedPath = target)
+                // The settlement may select a surviving tab, and a selection moves the generation
+                // on — that staleness is about vault-wide state, not about this confirmation,
+                // which has already succeeded. The dialog closes while the confirmation it shows
+                // is still this one; a newer confirmation owns the dialog by then and keeps it.
+                if (trashTarget == target) {
+                    trashTarget = null
+                    trashBusy = false
+                    trashError = null
+                }
+            } catch (failure: CancellationException) {
+                throw failure
+            } catch (failure: Exception) {
+                if (isCurrent(mine)) {
+                    trashError = describe(failure)
+                    trashBusy = false
+                }
+            } finally {
+                end(mine)
+            }
+        }
+    }
+
+    /**
+     * Whether the draft the pane is editing pins [target], so the mutation would take the file the
+     * text belongs to away: the note itself, or a folder that holds it.
+     *
+     * Moving or trashing anything else leaves the draft alone, exactly as closing another note's
+     * tab does; this is the one file a mutation may not take while its text is unsaved.
+     */
+    private fun blocksDraft(target: String): Boolean {
+        val path = editedPath ?: return false
+        return editing && (path == target || path.startsWith("$target/"))
+    }
+
+    /**
+     * Re-reads the vault after a mutation and settles the listing, the structure, the tabs and the
+     * selection from what the engine answered.
+     *
+     * Every explorer mutation reaches here exactly once it has succeeded, so the tree on screen is
+     * always the vault as the engine left it and never an optimistic guess. [movedFrom] and
+     * [movedTo] are the paths a move answered with; [removedPath] is what a trash took. The
+     * selection follows the note it was on: to its new path when the move moved it — the note
+     * itself, or a folder that held it — kept where it was when it survived untouched, and let go
+     * of, with the tab beside it taking over, when the trash took it away.
+     */
+    private suspend fun settleAfterMutation(
+        active: OnyxClient,
+        mine: Int,
+        movedFrom: String? = null,
+        movedTo: String? = null,
+        removedPath: String? = null,
+    ) {
+        val listed = withContext(Dispatchers.IO) { active.list() }
+        if (!isCurrent(mine)) return
+        notes = notesInPaneOrder(listed.notes)
+        vaultEntries = withContext(Dispatchers.IO) { active.tree() }.entries
+        if (!isCurrent(mine)) return
+        val selectedPath = selected?.path ?: return
+        val movedHere = movedFrom != null && movedTo != null &&
+            (selectedPath == movedFrom || selectedPath.startsWith("$movedFrom/"))
+        val targetPath = when {
+            movedFrom != null && movedTo != null && movedHere ->
+                movedTo + selectedPath.removePrefix(movedFrom)
+            else -> selectedPath
+        }
+        val fresh = notes.firstOrNull { it.path == targetPath }
+        if (fresh != null) {
+            selected = fresh
+            refreshTab(selectedPath, fresh)
+            if (removedPath != null) {
+                // A trashed folder takes the tabs of every note under it with it.
+                tabs = tabs.filterNot { it.path.startsWith("$removedPath/") }
+            }
+            if (movedHere) {
+                // The file the pane was reading has a new path now, so the note and its backlinks
+                // are read again where it is.
+                load(active, fresh, mine)
+            }
+            return
+        }
+        // The note the pane was reading is gone — the trash took it, or a folder that held it.
+        // Its tab goes with it, and the tab that was beside it takes over, as closing a tab does.
+        val index = tabs.indexOfFirst { it.path == selectedPath }
+        tabs = tabs.filterNot { tab ->
+            tab.path == selectedPath || (removedPath != null && tab.path.startsWith("$removedPath/"))
+        }
+        val neighbour = tabs.getOrNull(index) ?: tabs.lastOrNull()
+        if (neighbour == null) showNothing() else select(neighbour)
+    }
+
+    /**
+     * The one sentence a move leaves behind: where the file went, and how many links followed it.
+     *
+     * It reports what the engine did — [linksUpdated] `[[...]]` references rewritten in
+     * [updatedNotes] notes — in the same quiet voice the rename notice uses, because the move
+     * already succeeded and the reader only needs to be told what changed around them.
+     */
+    internal fun movedNotice(name: String, linksUpdated: Int, updatedNotes: Int): String {
+        val base = "Moved $name."
+        if (linksUpdated <= 0) return base
+        val links = if (linksUpdated == 1) "1 link" else "$linksUpdated links"
+        val notes = when (updatedNotes) {
+            1 -> "1 note"
+            else -> "$updatedNotes notes"
+        }
+        return "$base Updated $links in $notes."
     }
 
     /** Opens the quick switcher, unless there is no vault or a draft is pinned to the pane. */

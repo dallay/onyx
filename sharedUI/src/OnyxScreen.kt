@@ -233,7 +233,12 @@ private fun VaultScreen(state: OnyxDesktopState) {
         // A rename moved the file and rewrote the notes that linked to it, so the strip says the new
         // name and the count, quietly, over a note the user is already reading.
         state.renameNotice?.let { notice ->
-            RenameNotice(notice, state::dismissRenameNotice)
+            QuietNotice(notice, "Dismiss the rename notice", state::dismissRenameNotice)
+        }
+        // A move rewrote the links that pointed at what moved: the same quiet strip says how many,
+        // and only when there is something to tell.
+        state.moveNotice?.let { notice ->
+            QuietNotice(notice, "Dismiss the move notice", state::dismissMoveNotice)
         }
         HorizontalDivider()
         // What the window has room for decides the arrangement, once, from its own width: a phone
@@ -250,6 +255,10 @@ private fun VaultScreen(state: OnyxDesktopState) {
     }
     if (state.creating) CreateNoteDialog(state)
     if (state.renaming) RenameNoteDialog(state)
+    if (state.creatingNoteFolder != null) CreateNoteInDialog(state)
+    if (state.creatingFolderParent != null) CreateFolderInDialog(state)
+    if (state.moving) TreeMoveDialog(state)
+    if (state.trashTarget != null) TrashConfirmDialog(state)
 }
 
 /** The window's arrangement: the list, the note and the backlinks, side by side. */
@@ -305,14 +314,14 @@ private fun SinglePane(state: OnyxDesktopState, focusSignal: Int) {
 }
 
 /**
- * The quiet strip a rename leaves behind: the new title and how many notes followed it.
+ * The quiet strip a mutation leaves behind: what changed, and how much followed it.
  *
- * It is a notice and not a dialog on purpose: the rename already happened and the notes that link
- * here were rewritten, so the reader only needs to be told what changed while they are looking at
- * the note. Its own control dismisses it, and the next rename or delete replaces it.
+ * It is a notice and not a dialog on purpose: the mutation already happened, so the reader only
+ * needs to be told what changed while they are looking at the note. Its own control dismisses it,
+ * and the next mutation of its kind replaces it.
  */
 @Composable
-private fun RenameNotice(message: String, onDismiss: () -> Unit) {
+private fun QuietNotice(message: String, dismissLabel: String, onDismiss: () -> Unit) {
     val colors = Onyx.colors
     Row(
         modifier = Modifier
@@ -333,7 +342,7 @@ private fun RenameNotice(message: String, onDismiss: () -> Unit) {
             style = Onyx.type.caption,
             color = colors.textSecondary,
         )
-        OnyxGlyphButton(description = "Dismiss the rename notice", onClick = onDismiss) { tint ->
+        OnyxGlyphButton(description = dismissLabel, onClick = onDismiss) { tint ->
             CloseGlyph(size = 8.dp, color = tint)
         }
     }
@@ -372,27 +381,29 @@ private fun NotesPane(state: OnyxDesktopState, modifier: Modifier, focusSignal: 
         }
         when {
             !state.isOpen -> PaneMessage("Open a vault to list its notes.")
-            state.notes.isEmpty() -> PaneMessage("This vault has no notes.")
+            state.notes.isEmpty() && state.vaultEntries.isEmpty() -> PaneMessage("This vault has no notes.")
             else -> NoteTree(state, focusSignal)
         }
     }
 }
 
 /**
- * The notes of the open vault as a tree of folders built from their paths.
+ * The vault's structure as an Obsidian-style explorer: folders from the `tree` answer — empty ones
+ * included, because an empty folder is a place to create a note — and the notes as leaf rows, every
+ * level sorted folders first and then files, in natural order.
  *
- * A note's path is vault-relative, so its segments are the folders it sits under: a vault whose
- * paths hold no separator has no folders and draws the flat list it always drew. Only folders are
- * recorded as open here — the root level is always visible — and the folders that hold the selected
- * note start open, so a nested vault still opens compactly.
+ * Only folders are recorded as open here — the root level is always visible — and the folders that
+ * hold the selected note start open, so a nested vault still opens compactly.
  *
  * Every row is a real focus target, so arrow keys move through the rows on screen, Left and Right
  * close and open a folder, and Enter opens the focused note (a focused folder opens and closes). The
  * ring follows the keyboard only: a pointer click clears the flag, exactly like the vault sidebar.
  *
- * A right click on a note row opens the row's own menu: renaming and trashing belong to the note
- * the pointer is on, so the menu never acts on a row the user did not point at. The secondary
- * button is read through the desktop pointer API, which is why this composable opts in to it.
+ * A right click — or a hold, where the pointer has one button — on any row opens that row's own
+ * menu, and a right click on the space below the rows opens the vault root's: creating, renaming,
+ * moving and trashing belong to the row the pointer is on, so a menu never acts on a row the user
+ * did not point at. The secondary button is read through the desktop pointer API, which is why this
+ * composable opts in to it.
  */
 @OptIn(ExperimentalComposeUiApi::class)
 @Composable
@@ -402,7 +413,9 @@ private fun NoteTree(state: OnyxDesktopState, focusSignal: Int) {
     var expanded by remember(state.openedVault) {
         mutableStateOf(folderAncestorsOf(state.selected?.path))
     }
-    val rows = remember(state.notes, expanded) { noteTreeRows(state.notes, expanded) }
+    val rows = remember(state.vaultEntries, state.notes, expanded) {
+        vaultTreeRows(state.vaultEntries, state.notes, expanded)
+    }
     // A note chosen outside the tree — a wikilink, a backlink — opens the folders that hold it, so
     // the selection is never hidden. Keyed on the path, a plain re-selection changes nothing.
     LaunchedEffect(state.selected?.path) {
@@ -481,34 +494,44 @@ private fun NoteTree(state: OnyxDesktopState, focusSignal: Int) {
         key?.let { focus(it) }
     }
 
-    LazyColumn(
-        state = listState,
-        modifier = Modifier
-            .fillMaxSize()
-            .onPreviewKeyEvent { event ->
-                if (event.type == KeyEventType.KeyDown) keyboardDriven = true
-                false
-            },
-    ) {
+    // The root of the vault is a context of its own: a right click on the space the rows do not
+    // fill is a click on the vault itself, and that is where the first folder and the first note
+    // of an empty one come from.
+    var rootMenuOpen by remember { mutableStateOf(false) }
+    Box(Modifier.fillMaxSize().pointerInput(state.openedVault) {
+        awaitPointerEventScope {
+            while (true) {
+                val event = awaitPointerEvent()
+                if (event.type == PointerEventType.Press && event.buttons.isSecondaryPressed) {
+                    rootMenuOpen = true
+                }
+            }
+        }
+    }) {
+        LazyColumn(
+            state = listState,
+            modifier = Modifier
+                .fillMaxSize()
+                .onPreviewKeyEvent { event ->
+                    if (event.type == KeyEventType.KeyDown) keyboardDriven = true
+                    false
+                },
+        ) {
         items(rows, key = { it.key }) { row ->
-            // A note row carries the two actions that rewrite the vault, on the row they act on, so
-            // a right click never has to guess which note is meant. A folder has no such actions.
+            // Every row carries its own actions on the row they act on, so a right click never has
+            // to guess which note or folder is meant.
             var menuOpen by remember(row.key) { mutableStateOf(false) }
             // Two ways in, one per pointer: a secondary click where the platform has buttons, and a
             // press held down where it has a finger. Neither assumes the other exists.
-            val menuModifier = if (row is NoteTreeRow.Note) {
-                Modifier.pointerInput(row.key) {
-                    awaitPointerEventScope {
-                        while (true) {
-                            val event = awaitPointerEvent()
-                            if (event.type == PointerEventType.Press && event.buttons.isSecondaryPressed) {
-                                menuOpen = true
-                            }
+            val menuModifier = Modifier.pointerInput(row.key) {
+                awaitPointerEventScope {
+                    while (true) {
+                        val event = awaitPointerEvent()
+                        if (event.type == PointerEventType.Press && event.buttons.isSecondaryPressed) {
+                            menuOpen = true
                         }
                     }
                 }
-            } else {
-                Modifier
             }
             Box(Modifier.fillMaxWidth().then(menuModifier)) {
                 NoteTreeRowView(
@@ -549,31 +572,122 @@ private fun NoteTree(state: OnyxDesktopState, focusSignal: Int) {
                         }
                     },
                 )
-                if (row is NoteTreeRow.Note) {
-                    DropdownMenu(
-                        expanded = menuOpen,
-                        onDismissRequest = { menuOpen = false },
-                    ) {
-                        DropdownMenuItem(
-                            text = { Text("Rename…") },
-                            onClick = {
-                                menuOpen = false
-                                state.beginRename(row.note)
-                            },
-                            enabled = !state.editing,
-                        )
-                        DropdownMenuItem(
-                            text = { Text("Move to trash") },
-                            onClick = {
-                                menuOpen = false
-                                state.delete(row.note)
-                            },
-                            enabled = !state.editing,
-                        )
-                    }
-                }
+                ExplorerRowMenu(
+                    row = row,
+                    expanded = menuOpen,
+                    onDismiss = { menuOpen = false },
+                    state = state,
+                )
             }
         }
+        }
+        ExplorerRootMenu(
+            expanded = rootMenuOpen,
+            onDismiss = { rootMenuOpen = false },
+            state = state,
+        )
+    }
+}
+
+/**
+ * One row's context menu, wired to the explorer's own commands: the folder's five actions, or the
+ * note's three.
+ *
+ * A folder is a place as well as a thing: its menu offers the two creations — a note inside it, a
+ * folder inside it — beside its own rename, move and trash. A note is a leaf, so its menu holds
+ * only its own three. Everything goes through the state, so the window cannot mutate the vault in
+ * a way the tests do not cover.
+ */
+@Composable
+private fun ExplorerRowMenu(
+    row: NoteTreeRow,
+    expanded: Boolean,
+    onDismiss: () -> Unit,
+    state: OnyxDesktopState,
+) {
+    DropdownMenu(expanded = expanded, onDismissRequest = onDismiss) {
+        when (row) {
+            is NoteTreeRow.Folder -> {
+                DropdownMenuItem(
+                    text = { Text("New note…") },
+                    onClick = {
+                        onDismiss()
+                        state.beginCreateNoteIn(row.path)
+                    },
+                    enabled = !state.editing,
+                )
+                DropdownMenuItem(
+                    text = { Text("New folder…") },
+                    onClick = {
+                        onDismiss()
+                        state.beginCreateFolderIn(row.path)
+                    },
+                    enabled = !state.editing,
+                )
+            }
+
+            is NoteTreeRow.Note -> Unit
+        }
+        DropdownMenuItem(
+            text = { Text("Rename…") },
+            onClick = {
+                onDismiss()
+                when (row) {
+                    is NoteTreeRow.Folder -> state.beginTreeRename(row.path)
+                    is NoteTreeRow.Note -> state.beginTreeRename(row.note.path)
+                }
+            },
+            enabled = !state.editing,
+        )
+        DropdownMenuItem(
+            text = { Text("Move…") },
+            onClick = {
+                onDismiss()
+                when (row) {
+                    is NoteTreeRow.Folder -> state.beginTreeMove(row.path)
+                    is NoteTreeRow.Note -> state.beginTreeMove(row.note.path)
+                }
+            },
+            enabled = !state.editing,
+        )
+        DropdownMenuItem(
+            text = { Text("Move to trash") },
+            onClick = {
+                onDismiss()
+                when (row) {
+                    is NoteTreeRow.Folder -> state.beginTrash(row.path)
+                    is NoteTreeRow.Note -> state.beginTrash(row.note.path)
+                }
+            },
+            enabled = !state.editing,
+        )
+    }
+}
+
+/** The vault root's context menu: the two creations, on the vault itself. */
+@Composable
+private fun ExplorerRootMenu(
+    expanded: Boolean,
+    onDismiss: () -> Unit,
+    state: OnyxDesktopState,
+) {
+    DropdownMenu(expanded = expanded, onDismissRequest = onDismiss) {
+        DropdownMenuItem(
+            text = { Text("New note…") },
+            onClick = {
+                onDismiss()
+                state.beginCreateNoteIn("")
+            },
+            enabled = !state.editing,
+        )
+        DropdownMenuItem(
+            text = { Text("New folder…") },
+            onClick = {
+                onDismiss()
+                state.beginCreateFolderIn("")
+            },
+            enabled = !state.editing,
+        )
     }
 }
 
@@ -641,14 +755,10 @@ private fun NoteTreeRowView(
                     onClick()
                 },
                 // A touch screen has no second button, so the row's menu also opens on a hold:
-                // the same two actions, reachable with a finger.
-                onLongClick = if (row is NoteTreeRow.Note) {
-                    {
-                        onPointerInteraction()
-                        onLongPress()
-                    }
-                } else {
-                    null
+                // the same actions, reachable with a finger, on a note or on a folder.
+                onLongClick = {
+                    onPointerInteraction()
+                    onLongPress()
                 },
             )
             // The requester comes before the focus target it drives: the row is the focusable node,

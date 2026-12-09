@@ -229,6 +229,89 @@ class OnyxClient(private val transport: EngineTransport) : AutoCloseable {
     }
 
     /**
+     * The structure of the whole vault: every folder — empty ones included — and every `.md` file,
+     * as the file explorer draws it.
+     *
+     * Hidden entries, non-Markdown files and the in-vault `.trash` never appear, exactly as the
+     * indexer sees the vault.
+     */
+    @Throws(EngineException::class)
+    fun tree(): TreeResult = call("tree", buildJsonObject {}) { result ->
+        json.decodeFromJsonElement(TreeResult.serializer(), result)
+    }
+
+    /**
+     * Creates an empty note at [path] — creating the folders it needs on the way — and answers with
+     * the file as it now reads, in the same shape [show] returns.
+     *
+     * Nothing is invented for it: the note has no title and no frontmatter, so its title is the
+     * name of the file. A path a file or a folder already occupies is refused, and nothing is ever
+     * overwritten.
+     *
+     * @throws EngineRequestException when the path does not end in `.md`, climbs out of the notes
+     *   root, holds a hidden or control component, or is already occupied; nothing is written.
+     */
+    @Throws(EngineException::class)
+    fun newNote(path: String): ShowResult = call("new-note", buildJsonObject {
+        put("path", path)
+    }) { result ->
+        json.decodeFromJsonElement(ShowResult.serializer(), result)
+    }
+
+    /**
+     * Creates the folder at [path], creating the folders above it too.
+     *
+     * @throws EngineRequestException when the path climbs out of the notes root, holds a hidden or
+     *   control component, or a file or a folder already occupies it; nothing is written.
+     */
+    @Throws(EngineException::class)
+    fun newFolder(path: String): NewFolderResult = call("new-folder", buildJsonObject {
+        put("path", path)
+    }) { result ->
+        json.decodeFromJsonElement(NewFolderResult.serializer(), result)
+    }
+
+    /**
+     * Moves the note or folder at [path] — with everything under it — to [newPath], the way
+     * Obsidian's `fileManager.renameFile` does: every `[[wikilink]]` that resolved to a moved note
+     * is rewritten in the note that wrote it, and every other byte of every file touched stays
+     * exactly as it was.
+     *
+     * The answer says where the entry sits now ([MoveResult.path]), where it was
+     * ([MoveResult.previousPath] — the path an open tab still holds), how many references were
+     * rewritten ([MoveResult.linksUpdated]) and in which notes ([MoveResult.updatedPaths]).
+     *
+     * @throws EngineRequestException when the source does not exist, the destination is already
+     *   occupied or lies outside the notes root, or the move cannot be made; the source stays
+     *   where it was in that case.
+     */
+    @Throws(EngineException::class)
+    fun move(path: String, newPath: String): MoveResult = call("move", buildJsonObject {
+        put("path", path)
+        put("new_path", newPath)
+    }) { result ->
+        json.decodeFromJsonElement(MoveResult.serializer(), result)
+    }
+
+    /**
+     * Sends the note or folder at [path] to the OS trash, never a permanent deletion.
+     *
+     * On macOS the file goes to the trash in-process; on a platform without a system trash the
+     * request is refused and the file stays exactly where it was — Onyx never deletes a note
+     * permanently. The answer says where the entry was and the absolute path where the trash
+     * left it.
+     *
+     * @throws EngineRequestException when the path does not exist or lies outside the notes root;
+     *   nothing is moved in that case.
+     */
+    @Throws(EngineException::class)
+    fun trash(path: String): TrashResult = call("trash", buildJsonObject {
+        put("path", path)
+    }) { result ->
+        json.decodeFromJsonElement(TrashResult.serializer(), result)
+    }
+
+    /**
      * Directed relationships, optionally focused on [note].
      *
      * [note] is optional because the engine accepts it, but an unfiltered graph serializes the

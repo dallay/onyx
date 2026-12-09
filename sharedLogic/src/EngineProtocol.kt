@@ -140,6 +140,68 @@ data class DeleteResult(
     override val warnings: List<String> = emptyList(),
 ) : WithWarnings
 
+/** `tree`: `{entries, warnings}`, and each entry is `{kind, path}` with `folder` or `note` as kind. */
+@Serializable
+data class TreeResult(
+    val entries: List<TreeEntry>,
+    override val warnings: List<String> = emptyList(),
+) : WithWarnings
+
+/**
+ * One entry of the vault structure the `tree` command answers with: `{kind, path}`.
+ *
+ * [kind] is the engine's own wire word, `folder` or `note`; a folder can be empty, and a note entry
+ * is a `.md` file relative to the notes root. The kind stays a string so a payload from an engine
+ * that grows another kind still decodes.
+ */
+@Serializable
+data class TreeEntry(
+    val kind: String,
+    /** The path relative to the notes root, with `/` as the separator. */
+    val path: String,
+)
+
+/** `new-folder`: `{path, warnings}`, with the path relative to the notes root. */
+@Serializable
+data class NewFolderResult(
+    val path: String,
+    override val warnings: List<String> = emptyList(),
+) : WithWarnings
+
+/**
+ * `move`: `{path, previous_path, links_updated, updated_paths, warnings}`.
+ *
+ * [path] is where the entry sits now and [previousPath] is where it was, which is the path an open
+ * tab still holds. [linksUpdated] counts the `[[...]]` references the engine rewrote so they kept
+ * resolving to what moved, and [updatedPaths] lists the notes it rewrote, with the paths they have
+ * now — a note inside the moved subtree appears where it arrived.
+ */
+@Serializable
+data class MoveResult(
+    val path: String,
+    @SerialName("previous_path")
+    val previousPath: String,
+    @SerialName("links_updated")
+    val linksUpdated: Int = 0,
+    @SerialName("updated_paths")
+    val updatedPaths: List<String> = emptyList(),
+    override val warnings: List<String> = emptyList(),
+) : WithWarnings
+
+/**
+ * `trash`: `{path, trashed, warnings}`.
+ *
+ * The entry is never deleted: it goes to the OS trash, so [trashed] is the absolute path where the
+ * system put it, and [path] is where it was. On a platform without an OS trash the request is
+ * refused and the file stays exactly where it was.
+ */
+@Serializable
+data class TrashResult(
+    val path: String,
+    val trashed: String,
+    override val warnings: List<String> = emptyList(),
+) : WithWarnings
+
 /** `backlinks`: `{backlinks, warnings}`. */
 @Serializable
 data class BacklinksResult(
