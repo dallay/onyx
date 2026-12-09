@@ -438,6 +438,31 @@ internal fun MoreGlyph(size: Dp, color: Color, modifier: Modifier = Modifier) {
 }
 
 /**
+ * A command prompt: the chevron and underscore of a line waiting for a command.
+ *
+ * The command palette's glyph, drawn from the same shapes as the other glyphs so it reads at 14 dp
+ * and needs no asset at any density.
+ */
+@Composable
+internal fun CommandPaletteGlyph(size: Dp, color: Color, modifier: Modifier = Modifier) {
+    Canvas(modifier.size(size)) {
+        val stroke = this.size.width * 0.14f
+        val chevronTop = Offset(this.size.width * 0.18f, this.size.height * 0.26f)
+        val chevronTip = Offset(this.size.width * 0.44f, this.size.height * 0.46f)
+        val chevronBottom = Offset(this.size.width * 0.18f, this.size.height * 0.66f)
+        drawLine(color, chevronTop, chevronTip, strokeWidth = stroke, cap = StrokeCap.Round)
+        drawLine(color, chevronTip, chevronBottom, strokeWidth = stroke, cap = StrokeCap.Round)
+        drawLine(
+            color,
+            Offset(this.size.width * 0.58f, this.size.height * 0.72f),
+            Offset(this.size.width * 0.86f, this.size.height * 0.72f),
+            strokeWidth = stroke,
+            cap = StrokeCap.Round,
+        )
+    }
+}
+
+/**
  * A page with a folded corner: the generic file, for attachment rows in the tree and for the embed
  * card a file that is not an image draws.
  *

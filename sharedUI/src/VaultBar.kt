@@ -90,6 +90,12 @@ internal fun VaultBar(state: OnyxDesktopState) {
             }
         }
         VaultSwitcher(state = state, vault = vault, name = name)
+        // The command palette in the place the vault's other global actions sit: one glyph beside
+        // the vault menu, so the palette is reachable without its chord too — on a touch screen
+        // there is no `Mod+P`, and the palette is how its commands are discovered.
+        OnyxGlyphButton(description = "Command palette", onClick = state::openCommandPalette) { tint ->
+            CommandPaletteGlyph(size = 14.dp, color = tint)
+        }
     }
 }
 

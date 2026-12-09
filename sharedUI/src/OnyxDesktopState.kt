@@ -449,6 +449,18 @@ class OnyxDesktopState(
     var quickSwitcherError by mutableStateOf<String?>(null)
         private set
 
+    /** Whether the command palette is on screen. */
+    var commandPaletteOpen by mutableStateOf(false)
+        private set
+
+    /** What the user typed into the command palette; [updateCommandPaletteQuery] is the only writer. */
+    var commandPaletteQuery by mutableStateOf("")
+        private set
+
+    /** The index of the highlighted command in the palette's visible list. */
+    var commandPaletteSelection by mutableStateOf(0)
+        private set
+
     /** Bumped by every keystroke and every close, so only the current query may publish. */
     private var quickSwitcherGeneration = 0
 
@@ -826,6 +838,7 @@ class OnyxDesktopState(
         clearGraph()
         clearWholeVault()
         closeQuickSwitcher()
+        closeCommandPalette()
         cancelCreate()
         cancelRename()
         renameNotice = null
@@ -955,6 +968,7 @@ class OnyxDesktopState(
                 clearWholeVault()
                 clearPropertyEdit()
                 closeQuickSwitcher()
+                closeCommandPalette()
                 cancelCreate()
                 cancelRename()
                 renameNotice = null
@@ -1732,6 +1746,7 @@ class OnyxDesktopState(
         if (refuseWhileEditing("creating a note")) return
         // The form and the palette both own the keyboard, so opening one puts the other away.
         closeQuickSwitcher()
+        closeCommandPalette()
         createError = null
         createBusy = false
         creating = true
@@ -1819,6 +1834,7 @@ class OnyxDesktopState(
         if (refuseWhileEditing("renaming it")) return
         // The palette and the two forms all own the keyboard, so opening one puts the others away.
         closeQuickSwitcher()
+        closeCommandPalette()
         cancelCreate()
         renameError = null
         renameBusy = false
@@ -1992,6 +2008,7 @@ class OnyxDesktopState(
         if (refuseWhileEditing("creating a note")) return
         // The five forms all own the keyboard, so opening one puts the others away.
         closeQuickSwitcher()
+        closeCommandPalette()
         cancelCreate()
         cancelCreateFolderIn()
         cancelTreeMove()
@@ -2103,6 +2120,7 @@ class OnyxDesktopState(
         if (client == null) return
         if (refuseWhileEditing("creating a folder")) return
         closeQuickSwitcher()
+        closeCommandPalette()
         cancelCreate()
         cancelCreateNoteIn()
         cancelTreeMove()
@@ -2184,6 +2202,7 @@ class OnyxDesktopState(
     private fun beginTreeMoveOn(target: String, renames: Boolean) {
         if (client == null) return
         closeQuickSwitcher()
+        closeCommandPalette()
         cancelCreate()
         cancelCreateNoteIn()
         cancelCreateFolderIn()
@@ -2308,6 +2327,7 @@ class OnyxDesktopState(
             return
         }
         closeQuickSwitcher()
+        closeCommandPalette()
         cancelCreate()
         cancelCreateNoteIn()
         cancelCreateFolderIn()
@@ -2453,6 +2473,7 @@ class OnyxDesktopState(
     fun openQuickSwitcher() {
         if (client == null) return
         if (refuseWhileEditing("opening the quick switcher")) return
+        closeCommandPalette()
         quickSwitcherOpen = true
         updateQuickSwitcherQuery("")
     }
@@ -2529,6 +2550,52 @@ class OnyxDesktopState(
         val target = quickSwitcherResults.getOrNull(quickSwitcherSelection)
         closeQuickSwitcher()
         if (target != null) select(target)
+    }
+
+    /**
+     * Opens the command palette, unless there is no vault.
+     *
+     * Unlike the quick switcher, the palette opens while a draft is on purpose: its editor commands
+     * — saving, cancelling, the format toggles — are exactly what the user needs mid-edit. Opening
+     * it puts the quick switcher away, as every other keyboard owner does.
+     */
+    fun openCommandPalette() {
+        if (client == null) return
+        closeQuickSwitcher()
+        commandPaletteOpen = true
+        updateCommandPaletteQuery("")
+    }
+
+    /** Closes the command palette and forgets its query and highlight. */
+    fun closeCommandPalette() {
+        if (!commandPaletteOpen && commandPaletteQuery.isEmpty()) return
+        commandPaletteOpen = false
+        commandPaletteQuery = ""
+        commandPaletteSelection = 0
+    }
+
+    /** Replaces the palette's query; a new query restarts the highlight at the first command. */
+    fun updateCommandPaletteQuery(text: String) {
+        if (!commandPaletteOpen) return
+        commandPaletteQuery = text
+        commandPaletteSelection = 0
+    }
+
+    /** Moves the palette's highlight [delta] rows over the visible list, wrapping at either end. */
+    fun moveCommandPaletteSelection(delta: Int) {
+        val count = commandPaletteResults().size
+        if (count == 0) return
+        commandPaletteSelection = ((commandPaletteSelection + delta) % count + count) % count
+    }
+
+    /** Runs the command the palette highlights and closes the palette, whatever the command does. */
+    fun runCommandPaletteSelection() {
+        val command = commandPaletteResults().getOrNull(commandPaletteSelection) ?: run {
+            closeCommandPalette()
+            return
+        }
+        closeCommandPalette()
+        command.run()
     }
 
     /** The note [link] points at, when the `[[...]]` destination names a note of this vault. */

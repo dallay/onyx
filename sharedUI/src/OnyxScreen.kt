@@ -217,13 +217,14 @@ private fun EngineNotice(message: String, onDismiss: () -> Unit) {
 @Composable
 private fun VaultScreen(state: OnyxDesktopState) {
     val chrome = host.chrome
-    // The palette closes on Escape and takes its text field with it, so the list has to be told
+    // The palettes close on Escape and take their text field with it, so the list has to be told
     // when to take the keyboard back; that is the one piece of window state kept here.
     var focusSignal by remember { mutableStateOf(0) }
     var paletteWasOpen by remember { mutableStateOf(false) }
-    LaunchedEffect(state.quickSwitcherOpen) {
-        if (!state.quickSwitcherOpen && paletteWasOpen) focusSignal += 1
-        paletteWasOpen = state.quickSwitcherOpen
+    LaunchedEffect(state.quickSwitcherOpen, state.commandPaletteOpen) {
+        val paletteOpen = state.quickSwitcherOpen || state.commandPaletteOpen
+        if (!paletteOpen && paletteWasOpen) focusSignal += 1
+        paletteWasOpen = paletteOpen
     }
 
     // The same top inset as the launcher: the vault bar is drawn under the window's title bar too,
@@ -252,9 +253,10 @@ private fun VaultScreen(state: OnyxDesktopState) {
                 VaultLayout.Panes -> PaneRow(state, focusSignal)
                 VaultLayout.Single -> SinglePane(state, focusSignal)
             }
-            // The palette floats over the panes rather than replacing one: what is behind it is
+            // The palettes float over the panes rather than replacing one: what is behind them is
             // still the vault the user was reading.
             if (state.quickSwitcherOpen) QuickSwitcher(state)
+            if (state.commandPaletteOpen) CommandPalette(state)
         }
     }
     if (state.creating) CreateNoteDialog(state)
