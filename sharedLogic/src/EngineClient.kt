@@ -7,12 +7,33 @@ import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.add
+import kotlinx.serialization.json.addJsonObject
 import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.put
 import kotlinx.serialization.json.putJsonArray
+
+/**
+ * One operation of a `set-properties` batch, exactly as the protocol names them: a key set to a
+ * value, a key removed, or a key renamed to another name.
+ *
+ * The engine applies the operations of one batch **in order**, in a single atomic write, and a
+ * refusal in the middle writes nothing (see `engine/README.md`, "Editar varias propiedades a la
+ * vez"). A [Set] carries the JSON type it is sent — a string, a number, a boolean or a list of
+ * those — which is the type the frontmatter ends up holding.
+ */
+sealed interface PropertyOperation {
+    /** Writes [key] with [value], appending it to the block when the note does not have it. */
+    data class Set(val key: String, val value: JsonElement) : PropertyOperation
+
+    /** Takes [key]'s entry out of the block; removing a key the note does not have is a no-op. */
+    data class Remove(val key: String) : PropertyOperation
+
+    /** Puts [from]'s entry under [to], keeping the value's bytes exactly as they were. */
+    data class Rename(val from: String, val to: String) : PropertyOperation
+}
 
 /**
  * Synchronous client for the `onyx serve` process: the queries a desktop UI needs from a warm
@@ -158,6 +179,51 @@ class OnyxClient(private val transport: EngineTransport) : AutoCloseable {
         ) { result ->
             json.decodeFromJsonElement(ShowResult.serializer(), result)
         }
+
+    /**
+     * Applies a batch of frontmatter operations to [note] in one atomic write and returns the note
+     * as it now reads.
+     *
+     * The engine edits the block as text over the span of each named entry, so the keys the batch
+     * does not name — modelled or not — keep their order, their comments and their spelling, and
+     * the body survives byte for byte. The operations are applied in the order given: a later one
+     * sees the result of the earlier ones, so a set followed by a rename of the same key chains in
+     * one batch.
+     *
+     * The answer is the same payload [show] returns, read from the file that was just written, so
+     * the caller shows what landed instead of guessing it. A batch that changes nothing answers as
+     * success without rewriting the file.
+     *
+     * @throws EngineRequestException when any operation is refused — an empty or invalid key, the
+     *   `id` key, a rename of a key the note does not have or onto a name it already has, a value
+     *   of an unsupported type — or the rewritten block would not read back; nothing is written in
+     *   any of those cases.
+     */
+    @Throws(EngineException::class)
+    fun setProperties(note: String, ops: List<PropertyOperation>): ShowResult = call("set-properties", buildJsonObject {
+        put("note", note)
+        putJsonArray("ops") {
+            ops.forEach { op ->
+                addJsonObject {
+                    when (op) {
+                        is PropertyOperation.Set -> {
+                            put("set", op.key)
+                            put("value", op.value)
+                        }
+
+                        is PropertyOperation.Remove -> put("remove", op.key)
+
+                        is PropertyOperation.Rename -> {
+                            put("rename", op.from)
+                            put("to", op.to)
+                        }
+                    }
+                }
+            }
+        }
+    }) { result ->
+        json.decodeFromJsonElement(ShowResult.serializer(), result)
+    }
 
     /**
      * Creates a note with [title], an optional [type], optional [tags] and an optional [body].

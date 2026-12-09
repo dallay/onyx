@@ -13,11 +13,10 @@ import com.dallay.onyx.engine.NotePropertySave
 import com.dallay.onyx.engine.NotePropertyValue
 import com.dallay.onyx.engine.NoteRef
 import com.dallay.onyx.engine.OnyxClient
+import com.dallay.onyx.engine.PropertyOperation
 import com.dallay.onyx.engine.ShowResult
 import com.dallay.onyx.engine.TreeEntry
-import com.dallay.onyx.engine.editableText
 import com.dallay.onyx.engine.notesInPaneOrder
-import com.dallay.onyx.engine.savedFrom
 import com.dallay.onyx.graphmodel.LocalNoteGraph
 import com.dallay.onyx.graphmodel.WholeVaultPicture
 import com.dallay.onyx.graphmodel.fittedPositions
@@ -43,7 +42,10 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.JsonUnquotedLiteral
+import kotlinx.serialization.json.buildJsonArray
 import java.io.IOException
 import java.nio.file.Files
 import java.nio.file.InvalidPathException
@@ -223,22 +225,27 @@ class PropertiesRecentVaultsStore(private val file: Path) : RecentVaultsStore {
 /**
  * The Properties panel's inline editor: the row it belongs to and what is typed in it.
  *
- * One open editor covers all three edits the panel makes — changing a value, adding a key and
- * naming a new one — because they are one interaction with the same two controls. [value] is the row
- * the draft belongs to, or `null` while the key being written is a new one: a row the note already
- * has keeps its type, and a new key has none to keep.
+ * One open editor covers the four edits the panel makes — changing a value, adding a key with its
+ * type, renaming a key and naming a new one — because they are one interaction with the same two
+ * controls. [value] is the row the draft belongs to, or `null` while the key being written is a new
+ * one or while the editor is renaming: a row the note already has keeps its type, and a new key has
+ * none to keep.
  */
 data class PropertyEditor(
     /** The key of the row being edited; empty while a new key is still to be named. */
     val key: String,
     /** Whether this row is a new key rather than one the note already has. */
     val adding: Boolean,
-    /** The value the row held when the editor opened, or `null` while adding. */
+    /** The value the row held when the editor opened, or `null` while adding or renaming. */
     val value: NotePropertyValue?,
     /** What the value field holds. */
     val draft: String,
-    /** What the key field holds; only a new row's key can be typed into. */
+    /** What the key field holds; only a new row's key, or a rename, can be typed into. */
     val keyDraft: String = key,
+    /** Whether this editor renames the row's key rather than edits its value. */
+    val renaming: Boolean = false,
+    /** The type a new row is added as; its default value comes from it. */
+    val addType: PropertyType = PropertyType.Text,
 )
 
 /**
@@ -602,11 +609,23 @@ class OnyxDesktopState(
     /**
      * The Properties row the inline editor is open on, or `null` when no row is being edited.
      *
-     * It is one editor for the whole panel: editing a row, adding a key and removing one are the
-     * same interaction with the same two controls, so opening a second one is not a state the panel
-     * can be in.
+     * It is one editor for the whole panel: editing a row, adding a key, renaming one and removing
+     * one are the same interaction with the same two controls, so opening a second one is not a
+     * state the panel can be in.
      */
     var propertyEditor by mutableStateOf<PropertyEditor?>(null)
+        private set
+
+    /**
+     * The rows the panel has staged and not applied yet, in the order they were staged.
+     *
+     * A staged row is a local draft — the note on disk only changes when [applyProperties] sends
+     * the rows as one `set-properties` batch and the engine accepts it. Removing a row is not
+     * staged: it writes at once, the way it always has, and takes the row's staged edits with it.
+     * The drafts belong to the note they were staged on; selecting another note, closing the vault
+     * and an applied batch all clear them.
+     */
+    var propertyDrafts by mutableStateOf<List<PropertyRowDraft>>(emptyList())
         private set
 
     /**
@@ -846,6 +865,7 @@ class OnyxDesktopState(
         moveNotice = null
         clearEdit()
         clearPropertyEdit()
+        clearPropertyDrafts()
         scope.launch {
             try {
                 withContext(Dispatchers.IO) { active?.close() }
@@ -967,6 +987,7 @@ class OnyxDesktopState(
                 clearGraph()
                 clearWholeVault()
                 clearPropertyEdit()
+                clearPropertyDrafts()
                 closeQuickSwitcher()
                 closeCommandPalette()
                 cancelCreate()
@@ -1119,15 +1140,23 @@ class OnyxDesktopState(
     }
 
     /**
-     * Reports that the open draft blocks [action] and returns whether the action was refused.
+     * Reports that the open draft blocks [action], reporting the sentence wherever the caller
+     * decides, and returns whether the action was refused.
      */
-    private fun refuseWhileEditing(action: String): Boolean {
+    private fun refuseWhileEditing(action: String, report: (String) -> Unit = { error = it }): Boolean {
         if (!editing) return false
         // Opening another vault or leaving this one would drop the note being edited, and with it
         // the draft.
-        error = "Save or cancel the body of ${selected?.title ?: "the note"} before $action."
+        report("Save or cancel the body of ${selected?.title ?: "the note"} before $action.")
         return true
     }
+
+    /**
+     * The Properties panel's side of the same rule: its actions are refused while a body draft is
+     * open, and the refusal is the panel's message rather than the window's banner.
+     */
+    private fun refusePropertyWhileEditing(action: String): Boolean =
+        refuseWhileEditing(action) { propertyError = it }
 
     /**
      * Selects [target] and loads its note and backlinks.
@@ -1157,6 +1186,7 @@ class OnyxDesktopState(
         if (!sameNote) {
             // The editor belongs to the row it was opened on, so another note starts with no editor.
             clearPropertyEdit()
+            clearPropertyDrafts()
             note = null
             backlinks = emptyList()
         }
@@ -1441,34 +1471,47 @@ class OnyxDesktopState(
     }
 
     /**
-     * Opens the inline editor on [property]'s row, seeded with the text that reads back as its value.
+     * The rows the pane draws for the shown note: the note's frontmatter with the panel's staged
+     * rows over it.
      *
-     * A value the panel cannot carry faithfully — a nested mapping, a key with no value, a list of
-     * anything but comma-free text — opens nothing and says so instead. An editor that quietly
-     * turned a list of numbers into a list of strings would be worse than no editor at all.
+     * A staged row replaces its original in place — renamed or not — and the rows added in this
+     * draft come last. This is the preview of what [applyProperties] would write, and it is what
+     * the panel's rows are read from, so an editor reopens on the staged value and the user never
+     * has to guess which half of an edit is on disk and which is only on screen.
+     */
+    val displayedProperties: List<NoteProperty>
+        get() = applyPropertyDrafts(note?.properties.orEmpty(), propertyDrafts)
+
+    /**
+     * Opens the inline editor on [property]'s row, seeded with the text that reads back as its
+     * value — the value the preview shows, which is the staged one when the row has one.
+     *
+     * A value the panel cannot carry faithfully — a nested mapping — opens nothing and says so
+     * instead. An editor that quietly turned a mapping into text would be worse than no editor at
+     * all. A row that is a checkbox is not edited here: its control toggles it directly.
      */
     fun beginPropertyEdit(property: NoteProperty) {
-        val editable = property.value.editableText
-        if (editable == null) {
+        if (refusePropertyWhileEditing("editing its properties")) return
+        val text = propertyDraftText(property.value)
+        if (text == null) {
             propertyEditor = null
             propertyError = "This value cannot be edited here without changing what it is."
             return
         }
         propertyError = null
-        propertyBusy = false
         propertyEditor = PropertyEditor(
             key = property.key,
             adding = false,
             value = property.value,
-            draft = editable,
+            draft = text,
         )
     }
 
-    /** Opens the editor on a new row: an empty key and an empty value, and nothing sent yet. */
+    /** Opens the editor on a new row: an empty key, the type to add it as, and nothing staged yet. */
     fun beginPropertyAdd() {
+        if (refusePropertyWhileEditing("adding a property")) return
         if (client == null) return
         propertyError = null
-        propertyBusy = false
         propertyEditor = PropertyEditor(key = "", adding = true, value = null, draft = "")
     }
 
@@ -1478,66 +1521,255 @@ class OnyxDesktopState(
         propertyEditor = editor.copy(draft = text)
     }
 
-    /** Replaces the key of the row being added; a row the note already has keeps its own name. */
+    /** Replaces the key of the row being added, or of the rename in progress. */
     fun updatePropertyKeyDraft(text: String) {
         val editor = propertyEditor ?: return
-        if (!editor.adding) return
+        if (!editor.adding && !editor.renaming) return
         propertyEditor = editor.copy(keyDraft = text)
     }
 
-    /** Closes the open editor without sending anything, which is how a cancelled edit is undone. */
+    /** Replaces the type a new row is being added as; its default value comes from the type. */
+    fun updatePropertyAddType(type: PropertyType) {
+        val editor = propertyEditor ?: return
+        if (!editor.adding) return
+        propertyEditor = editor.copy(addType = type)
+    }
+
+    /** Closes the open editor without staging anything, which is how a cancelled edit is undone. */
     fun cancelPropertyEdit() {
         if (propertyEditor == null && propertyError == null) return
         clearPropertyEdit()
     }
 
     /**
-     * Sends the open row with `set-property` and shows the note the engine answers with.
+     * Stages the open row's draft, or a new row with its key and the default value of its type.
      *
-     * Two refusals happen here, before any request: a row with no usable key name, and a draft that
-     * does not fit its row's own type — a number row only takes a number, a boolean row `true` or
-     * `false`. Both are the panel's sentences in [propertyError] and nothing is sent. A new key has
-     * no type to keep, so its value is written as text.
+     * Two refusals happen here, before anything is staged: a row with no usable key name, and a
+     * draft that does not fit its row's own type — a number row only takes a number, a checkbox row
+     * `true` or `false`. Both are the panel's sentences in [propertyError], the editor stays open
+     * and nothing is staged. The row's own type decides, never the shape of the text.
      *
-     * The answer is the file as it now reads, so the row shows what the engine wrote rather than an
-     * optimistic guess, and a refusal leaves every value on screen exactly as it was while the
-     * engine's own message goes in the panel.
+     * Nothing is sent: the staged row joins [propertyDrafts] and the preview shows it, until
+     * [applyProperties] hands the batch to the engine in one call.
      */
-    fun saveProperty() {
-        val active = client ?: return
+    fun stageProperty() {
         val editor = propertyEditor ?: return
-        val shown = note ?: return
-        val key = (if (editor.adding) editor.keyDraft else editor.key).trim()
+        if (editor.adding) {
+            stageAddedProperty(editor)
+            return
+        }
+        if (editor.renaming) return
+        val displayed = displayedProperties.firstOrNull { it.key == editor.key } ?: return
+        when (val staged = stagedPropertyValue(propertyTypeOf(displayed.value), displayed.value, editor.draft)) {
+            is NotePropertySave.Refused -> {
+                // The editor stays open with the draft in it, so the value is not retyped.
+                propertyError = staged.message
+            }
+
+            is NotePropertySave.Value -> {
+                propertyError = null
+                stagePropertyValue(editor.key, staged.json)
+                clearPropertyEdit()
+            }
+        }
+    }
+
+    /** Stages the new row the adding editor holds: its key, and the default value of its type. */
+    private fun stageAddedProperty(editor: PropertyEditor) {
+        val key = editor.keyDraft.trim()
         if (key.isEmpty()) {
             propertyError = "A property needs a key."
             return
         }
-        val value = if (editor.adding) {
-            JsonPrimitive(editor.draft)
-        } else {
-            when (val saved = editor.value?.savedFrom(editor.draft)) {
-                null -> return
-                is NotePropertySave.Refused -> {
-                    propertyError = saved.message
-                    return
-                }
-                is NotePropertySave.Value -> saved.json
-            }
+        if (displayedProperties.any { it.key == key }) {
+            propertyError = "A property named $key is already on this note."
+            return
         }
         propertyError = null
-        propertyBusy = true
-        launchProperty(active) { client -> client.setProperty(shown.title, key, value) }
+        propertyDrafts = propertyDrafts + PropertyRowDraft(
+            originalKey = null,
+            key = key,
+            value = defaultStagedValue(editor.addType),
+        )
+        clearPropertyEdit()
     }
 
-    /** Removes the row [key] from the shown note with `set-property` and shows what the engine answers. */
+    /** The value a newly added row starts with, so the batch can write it before it is edited. */
+    private fun defaultStagedValue(type: PropertyType): JsonElement = when (type) {
+        PropertyType.Text -> JsonPrimitive("")
+        PropertyType.Number -> JsonUnquotedLiteral("0")
+        PropertyType.Checkbox -> JsonPrimitive(false)
+        PropertyType.List -> buildJsonArray { }
+    }
+
+    /** Opens the editor on [key]'s name: the row's value is untouched, only the key is typed. */
+    fun beginPropertyRename(key: String) {
+        if (refusePropertyWhileEditing("renaming it")) return
+        if (client == null) return
+        if (key.isBlank()) return
+        propertyError = null
+        propertyEditor = PropertyEditor(
+            key = key,
+            adding = false,
+            renaming = true,
+            value = null,
+            draft = "",
+            keyDraft = key,
+        )
+    }
+
+    /**
+     * Stages the rename the open editor holds: the row keeps its value and takes the new name.
+     *
+     * A rename onto the name the row already has stages nothing and closes the editor; a blank one
+     * is refused in [propertyError]. A name another row already carries is not refused here — the
+     * engine refuses the batch and the panel shows its words verbatim, which is the one rule both
+     * surfaces share.
+     */
+    fun stagePropertyRename() {
+        val editor = propertyEditor ?: return
+        if (!editor.renaming) return
+        val to = editor.keyDraft.trim()
+        if (to.isEmpty()) {
+            propertyError = "A property needs a key."
+            return
+        }
+        if (to == editor.key) {
+            clearPropertyEdit()
+            return
+        }
+        propertyError = null
+        val staged = stagedRow(editor.key)
+        if (staged != null) {
+            propertyDrafts = propertyDrafts.map { row ->
+                if (row === staged) row.copy(key = to) else row
+            }
+        } else {
+            val displayed = displayedProperties.firstOrNull { it.key == editor.key } ?: return
+            propertyDrafts = propertyDrafts + PropertyRowDraft(
+                originalKey = originalKeyOf(editor.key),
+                key = to,
+                value = displayed.value.toStagedJson(),
+            )
+        }
+        clearPropertyEdit()
+    }
+
+    /**
+     * Toggles the checkbox of [key]'s row: the flipped boolean joins the draft, and Apply sends it.
+     *
+     * Only a row whose value is a boolean can be toggled; anything else is refused with the panel's
+     * sentence rather than converted in silence.
+     */
+    fun togglePropertyCheckbox(key: String) {
+        if (refusePropertyWhileEditing("toggling it")) return
+        if (client == null) return
+        val displayed = displayedProperties.firstOrNull { it.key == key } ?: return
+        val bool = displayed.value as? NotePropertyValue.Bool
+        if (bool == null) {
+            propertyError = "Only a true or false property can be toggled."
+            return
+        }
+        propertyError = null
+        stagePropertyValue(key, JsonPrimitive(!bool.value))
+    }
+
+    /**
+     * Stages [key]'s row as [to]: the value the preview shows is converted, or the refusal is the
+     * panel's sentence and nothing is staged.
+     */
+    fun changePropertyType(key: String, to: PropertyType) {
+        if (refusePropertyWhileEditing("changing its type")) return
+        if (client == null) return
+        val displayed = displayedProperties.firstOrNull { it.key == key } ?: return
+        when (val converted = convertedPropertyValue(displayed.value, to)) {
+            is NotePropertySave.Refused -> propertyError = converted.message
+            is NotePropertySave.Value -> {
+                propertyError = null
+                stagePropertyValue(key, converted.json)
+            }
+        }
+    }
+
+    /** Clears the staged rows without sending anything, which is how a discarded draft is undone. */
+    fun discardPropertyDrafts() {
+        if (propertyDrafts.isEmpty()) return
+        propertyDrafts = emptyList()
+        propertyError = null
+    }
+
+    /**
+     * Sends the staged rows to the engine as one `set-properties` batch and shows the note it
+     * answers with.
+     *
+     * The batch is the one the op builder derives from the staged rows — no duplicate set, no set
+     * left behind on a renamed key — and a batch with nothing to write sends nothing. A refusal is
+     * the engine's own message, verbatim in [propertyError]: the engine validates the batch
+     * atomically and writes nothing when it refuses, so the staged rows stay exactly as they were
+     * for the user to fix. A landed batch is cleared, and the note on screen is the file as the
+     * engine just wrote it.
+     */
+    fun applyProperties() {
+        val active = client ?: return
+        val shown = note ?: return
+        if (refusePropertyWhileEditing("applying its properties")) return
+        val ops = buildPropertyOps(shown.properties, propertyDrafts)
+        if (ops.isEmpty()) return
+        propertyError = null
+        propertyBusy = true
+        val mine = begin()
+        scope.launch {
+            try {
+                val saved = withContext(Dispatchers.IO) { active.setProperties(shown.title, ops) }
+                if (!isCurrent(mine)) return@launch
+                note = saved
+                val listed = notes.firstOrNull { it.path == saved.path }
+                if (listed != null && listed != saved.note) {
+                    notes = notesInPaneOrder(withContext(Dispatchers.IO) { active.list() }.notes)
+                    if (!isCurrent(mine)) return@launch
+                }
+                val fresh = notes.firstOrNull { it.path == saved.path } ?: saved.note
+                selected = fresh
+                refreshTab(saved.path, fresh)
+                propertyDrafts = emptyList()
+                propertyEditor = null
+                propertyError = null
+                propertyBusy = false
+                // The graph is the pane's other view of the same note, so its labels follow.
+                if (notePaneMode == NotePaneMode.Graph) loadGraph()
+            } catch (failure: CancellationException) {
+                throw failure
+            } catch (failure: EngineRequestException) {
+                if (isCurrent(mine)) {
+                    // The engine wrote nothing; its own words are what the panel shows.
+                    propertyError = failure.engineMessage
+                    propertyBusy = false
+                }
+            } catch (failure: Exception) {
+                if (isCurrent(mine)) {
+                    propertyError = describe(failure)
+                    propertyBusy = false
+                }
+            } finally {
+                end(mine)
+            }
+        }
+    }
+
+    /** Removes the row [key] from the shown note at once, and its staged edits go with it. */
     fun removeProperty(key: String) {
         val active = client ?: return
         val shown = note ?: return
+        if (refusePropertyWhileEditing("removing a property")) return
         if (key.isBlank()) {
             propertyError = "A property needs a key."
             return
         }
         propertyError = null
+        propertyDrafts = propertyDrafts.filterNot { it.originalKey == key || it.key == key }
+        // A row that was only added in this draft has no entry in the file to remove: dropping its
+        // staged row is the whole removal, and no request is sent.
+        if (shown.properties.none { it.key == key }) return
         propertyBusy = true
         launchProperty(active) { client -> client.removeProperty(shown.title, key) }
     }
@@ -1590,6 +1822,38 @@ class OnyxDesktopState(
         propertyBusy = false
     }
 
+    /** The staged row the panel's [key] names, by the name it carries now or by its original. */
+    private fun stagedRow(key: String): PropertyRowDraft? =
+        propertyDrafts.firstOrNull { it.originalKey == key || (it.originalKey == null && it.key == key) }
+
+    /** The key the row named [key] in the note's frontmatter, or `null` when the row was added here. */
+    private fun originalKeyOf(key: String): String? =
+        note?.properties?.firstOrNull { it.key == key }?.key
+
+    /**
+     * Stages [value] for the row the preview names [key]: an already staged row takes the value,
+     * and a row that has none starts one, remembering which frontmatter key it came from.
+     */
+    private fun stagePropertyValue(key: String, value: JsonElement) {
+        val staged = stagedRow(key)
+        if (staged != null) {
+            propertyDrafts = propertyDrafts.map { row ->
+                if (row === staged) row.copy(value = value) else row
+            }
+            return
+        }
+        propertyDrafts = propertyDrafts + PropertyRowDraft(
+            originalKey = originalKeyOf(key),
+            key = key,
+            value = value,
+        )
+    }
+
+    /** Forgets the staged rows; they belong to the note they were staged on, and it is gone. */
+    private fun clearPropertyDrafts() {
+        propertyDrafts = emptyList()
+    }
+
     /**
      * Moves the active tab [delta] places along [tabs], wrapping at either end.
      *
@@ -1622,6 +1886,7 @@ class OnyxDesktopState(
         clearGraph()
         clearEdit()
         clearPropertyEdit()
+        clearPropertyDrafts()
     }
 
     /**

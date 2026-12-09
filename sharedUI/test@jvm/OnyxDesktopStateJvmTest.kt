@@ -1131,7 +1131,7 @@ class OnyxDesktopStateJvmTest {
     }
 
     @Test
-    fun `editing a property shows the value the engine answered`() {
+    fun `editing a property stages the draft and sends nothing`() {
         val transport = propertiesTransport()
         val state = state(transport, newVaultDir())
         openAlpine(state)
@@ -1139,7 +1139,29 @@ class OnyxDesktopStateJvmTest {
         state.beginPropertyEdit(propertyRow(state, "status"))
         assertEquals("active", state.propertyEditor?.draft)
         state.updatePropertyDraft("done")
-        transport.results["set-property"] = shownPayload(
+
+        state.stageProperty()
+
+        // The edit is a local draft: nothing reaches the engine until Apply says so.
+        assertNull(state.propertyEditor)
+        assertNull(state.propertyError)
+        assertEquals(1, state.propertyDrafts.size)
+        assertTrue("set-property" !in transport.commands)
+        assertTrue("set-properties" !in transport.commands)
+        // The file's own row is untouched; the preview shows the draft.
+        assertEquals(NotePropertyValue.Text("active"), propertyRow(state, "status").value)
+        assertEquals(NotePropertyValue.Text("done"), displayedRow(state, "status").value)
+    }
+
+    @Test
+    fun `applying the staged rows sends one set-properties call`() {
+        val transport = propertiesTransport()
+        val state = state(transport, newVaultDir())
+        openAlpine(state)
+        state.beginPropertyEdit(propertyRow(state, "status"))
+        state.updatePropertyDraft("done")
+        state.stageProperty()
+        transport.results["set-properties"] = shownPayload(
             source = FRONTMATTER + "\nBody text.\n",
             frontmatter = buildJsonObject {
                 put("id", "alpine")
@@ -1148,42 +1170,76 @@ class OnyxDesktopStateJvmTest {
             },
         )
 
-        state.saveProperty()
+        state.applyProperties()
         awaitIdle(state)
 
-        // The row shows what the engine wrote, not what was typed.
+        // The row shows what the engine wrote, not what was staged.
         assertEquals(NotePropertyValue.Text("done"), propertyRow(state, "status").value)
-        assertNull(state.propertyEditor)
+        assertTrue(state.propertyDrafts.isEmpty(), "a landed batch leaves no staged rows")
         assertNull(state.propertyError)
-        val sent = lastPropertyRequest(transport)
-        assertEquals("status", sent.getValue("key").jsonPrimitive.content)
-        assertEquals("done", sent.getValue("value").jsonPrimitive.content)
-        assertFalse(sent.containsKey("remove"))
+        val sent = lastRequest(transport, "set-properties")
+        assertEquals("Alpine", sent.getValue("note").jsonPrimitive.content)
+        val ops = sent.getValue("ops").jsonArray
+        assertEquals(1, ops.size)
+        assertEquals("status", ops[0].jsonObject.getValue("set").jsonPrimitive.content)
+        assertEquals("done", ops[0].jsonObject.getValue("value").jsonPrimitive.content)
+        assertTrue("set-property" !in transport.commands, "an apply is one call, not one per row")
     }
 
     @Test
-    fun `a refused property edit keeps the old value and shows the engine message`() {
+    fun `applying with nothing staged sends nothing`() {
         val transport = propertiesTransport()
         val state = state(transport, newVaultDir())
         openAlpine(state)
-        state.beginPropertyEdit(propertyRow(state, "id"))
-        state.updatePropertyDraft("otra")
-        transport.rejected["set-property"] =
-            "The id of a note cannot be changed from its properties: its vault refers to the note by it"
 
-        state.saveProperty()
+        state.applyProperties()
         awaitIdle(state)
 
-        // The panel does not lie: the value on screen is still the one in the file.
-        assertEquals(NotePropertyValue.Text("alpine"), propertyRow(state, "id").value)
+        assertTrue("set-properties" !in transport.commands)
+        assertNull(state.propertyError)
+    }
+
+    @Test
+    fun `staging a second edit of a row replaces the first`() {
+        val transport = propertiesTransport()
+        val state = state(transport, newVaultDir())
+        openAlpine(state)
+
+        state.beginPropertyEdit(propertyRow(state, "status"))
+        state.updatePropertyDraft("done")
+        state.stageProperty()
+        // The editor reopens on the staged value, not the file's.
+        state.beginPropertyEdit(displayedRow(state, "status"))
+        assertEquals("done", state.propertyEditor?.draft)
+        state.updatePropertyDraft("shipped")
+        state.stageProperty()
+
+        assertEquals(1, state.propertyDrafts.size, "one row, one draft")
+        assertEquals(NotePropertyValue.Text("shipped"), displayedRow(state, "status").value)
+    }
+
+    @Test
+    fun `an applied batch the engine refuses shows its message verbatim`() {
+        val transport = propertiesTransport()
+        val state = state(transport, newVaultDir())
+        openAlpine(state)
+        state.beginPropertyRename("status")
+        state.updatePropertyKeyDraft("title")
+        state.stagePropertyRename()
+        transport.rejected["set-properties"] =
+            "Cannot rename \"status\" to \"title\": the note already has a \"title\" key"
+
+        state.applyProperties()
+        awaitIdle(state)
+
         assertEquals(
-            "The engine rejected set-property: The id of a note cannot be changed from its properties: " +
-                "its vault refers to the note by it",
+            "Cannot rename \"status\" to \"title\": the note already has a \"title\" key",
             state.propertyError,
+            "the engine's refusal is the panel's words, not a paraphrase",
         )
-        // The draft stays in the field so the edit is not retyped.
-        assertNotNull(state.propertyEditor)
-        assertEquals("otra", state.propertyEditor?.draft)
+        // The draft stays so the user can fix it, and the file's own rows still read as they were.
+        assertTrue(state.propertyDrafts.isNotEmpty())
+        assertEquals(NotePropertyValue.Text("active"), propertyRow(state, "status").value)
     }
 
     @Test
@@ -1195,11 +1251,11 @@ class OnyxDesktopStateJvmTest {
         state.beginPropertyEdit(propertyRow(state, "status"))
         state.updatePropertyDraft("done")
         state.cancelPropertyEdit()
-        awaitIdle(state)
 
         assertNull(state.propertyEditor)
         assertNull(state.propertyError)
         assertTrue("set-property" !in transport.commands, "a cancel must not reach the engine")
+        assertTrue(state.propertyDrafts.isEmpty())
         assertEquals(NotePropertyValue.Text("active"), propertyRow(state, "status").value)
     }
 
@@ -1227,30 +1283,53 @@ class OnyxDesktopStateJvmTest {
     }
 
     @Test
-    fun `adding a property needs a key name before anything is sent`() {
+    fun `removing a property discards its staged edits`() {
+        val transport = propertiesTransport()
+        val state = state(transport, newVaultDir())
+        openAlpine(state)
+        state.beginPropertyEdit(propertyRow(state, "status"))
+        state.updatePropertyDraft("done")
+        state.stageProperty()
+        transport.results["set-property"] = shownPayload(
+            source = FRONTMATTER + "\nBody text.\n",
+            frontmatter = buildJsonObject {
+                put("id", "alpine")
+                put("title", "Alpine")
+            },
+        )
+
+        state.removeProperty("status")
+        awaitIdle(state)
+
+        assertTrue(state.propertyDrafts.isEmpty(), "the staged edit goes with the row")
+        assertTrue(state.note?.properties.orEmpty().none { it.key == "status" })
+    }
+
+    @Test
+    fun `adding a property needs a key name before anything is staged`() {
         val transport = propertiesTransport()
         val state = state(transport, newVaultDir())
         openAlpine(state)
 
         state.beginPropertyAdd()
         state.updatePropertyKeyDraft("   ")
-        state.updatePropertyDraft("Alguien")
-        state.saveProperty()
-        awaitIdle(state)
+        state.stageProperty()
 
         assertEquals("A property needs a key.", state.propertyError)
         assertTrue("set-property" !in transport.commands, "a blank key must not reach the engine")
+        assertTrue("set-properties" !in transport.commands)
+        assertTrue(state.propertyDrafts.isEmpty())
     }
 
     @Test
-    fun `adding a property sends its key and its value`() {
+    fun `adding a property stages its key and type and apply sends one set`() {
         val transport = propertiesTransport()
         val state = state(transport, newVaultDir())
         openAlpine(state)
-        transport.results["set-property"] = shownPayload(
+        transport.results["set-properties"] = shownPayload(
             source = FRONTMATTER + "\nBody text.\n",
             frontmatter = buildJsonObject {
-                put("author", "Alguien")
+                put("author", "")
                 put("id", "alpine")
                 put("title", "Alpine")
             },
@@ -1258,20 +1337,77 @@ class OnyxDesktopStateJvmTest {
 
         state.beginPropertyAdd()
         state.updatePropertyKeyDraft(" author ")
-        state.updatePropertyDraft("Alguien")
-        state.saveProperty()
+        state.stageProperty()
+        state.applyProperties()
         awaitIdle(state)
 
         assertNull(state.propertyEditor)
-        assertEquals(NotePropertyValue.Text("Alguien"), propertyRow(state, "author").value)
-        val sent = lastPropertyRequest(transport)
-        assertEquals("author", sent.getValue("key").jsonPrimitive.content)
-        assertEquals("Alguien", sent.getValue("value").jsonPrimitive.content)
-        assertTrue(sent.getValue("value").jsonPrimitive.isString, "a new property is written as text")
+        assertEquals(NotePropertyValue.Text(""), propertyRow(state, "author").value)
+        val sent = lastRequest(transport, "set-properties")
+        val ops = sent.getValue("ops").jsonArray
+        assertEquals(1, ops.size)
+        assertEquals("author", ops[0].jsonObject.getValue("set").jsonPrimitive.content)
+        assertEquals("", ops[0].jsonObject.getValue("value").jsonPrimitive.content)
+        assertTrue(ops[0].jsonObject.getValue("value").jsonPrimitive.isString, "a new text property is written as text")
     }
 
     @Test
-    fun `a number property is saved as a number`() {
+    fun `adding a property of another type stages its own default`() {
+        val transport = propertiesTransport()
+        val state = state(transport, newVaultDir())
+        openAlpine(state)
+
+        state.beginPropertyAdd()
+        state.updatePropertyKeyDraft("views")
+        state.updatePropertyAddType(PropertyType.Number)
+        state.stageProperty()
+        state.beginPropertyAdd()
+        state.updatePropertyKeyDraft("draft")
+        state.updatePropertyAddType(PropertyType.Checkbox)
+        state.stageProperty()
+        state.beginPropertyAdd()
+        state.updatePropertyKeyDraft("areas")
+        state.updatePropertyAddType(PropertyType.List)
+        state.stageProperty()
+
+        assertEquals(
+            listOf("views" to "0", "draft" to "false", "areas" to "[]"),
+            state.displayedProperties.takeLast(3).map { it.key to it.value.compact },
+        )
+    }
+
+    @Test
+    fun `removing a row that was only added drops it without sending anything`() {
+        val transport = propertiesTransport()
+        val state = state(transport, newVaultDir())
+        openAlpine(state)
+        state.beginPropertyAdd()
+        state.updatePropertyKeyDraft("author")
+        state.stageProperty()
+
+        state.removeProperty("author")
+
+        assertTrue(state.propertyDrafts.isEmpty())
+        assertTrue("set-property" !in transport.commands, "a row the file does not have needs no remove")
+        assertTrue("set-properties" !in transport.commands)
+    }
+
+    @Test
+    fun `adding a property under a name the note already has is refused`() {
+        val transport = propertiesTransport()
+        val state = state(transport, newVaultDir())
+        openAlpine(state)
+
+        state.beginPropertyAdd()
+        state.updatePropertyKeyDraft("status")
+        state.stageProperty()
+
+        assertEquals("A property named status is already on this note.", state.propertyError)
+        assertTrue(state.propertyDrafts.isEmpty())
+    }
+
+    @Test
+    fun `a number property is applied as a number`() {
         val transport = propertiesTransport()
         val state = state(transport, newVaultDir())
         openAlpine(state)
@@ -1279,20 +1415,21 @@ class OnyxDesktopStateJvmTest {
         state.beginPropertyEdit(propertyRow(state, "weight"))
         assertEquals("7", state.propertyEditor?.draft)
         state.updatePropertyDraft("8")
-        transport.results["set-property"] = shownPayload(
+        state.stageProperty()
+        transport.results["set-properties"] = shownPayload(
             source = FRONTMATTER + "\nBody text.\n",
             frontmatter = buildJsonObject {
                 put("id", "alpine")
                 put("weight", 8)
             },
         )
-        state.saveProperty()
+        state.applyProperties()
         awaitIdle(state)
 
-        val sent = lastPropertyRequest(transport)
-        val value = sent.getValue("value").jsonPrimitive
+        val ops = lastRequest(transport, "set-properties").getValue("ops").jsonArray
+        val value = ops.single().jsonObject.getValue("value").jsonPrimitive
         assertEquals("8", value.content)
-        assertFalse(value.isString, "a number stays a number: $sent")
+        assertFalse(value.isString, "a number stays a number: $ops")
         assertEquals(NotePropertyValue.Number("8"), propertyRow(state, "weight").value)
     }
 
@@ -1310,19 +1447,218 @@ class OnyxDesktopStateJvmTest {
     }
 
     @Test
-    fun `a draft that does not fit its row is refused before any request`() {
+    fun `a draft that does not fit its row is refused before anything is staged`() {
         val transport = propertiesTransport()
         val state = state(transport, newVaultDir())
         openAlpine(state)
 
         state.beginPropertyEdit(propertyRow(state, "weight"))
         state.updatePropertyDraft("seven")
-        state.saveProperty()
-        awaitIdle(state)
+        state.stageProperty()
 
         assertEquals("A number property needs a number, like 7 or 1.5", state.propertyError)
         assertTrue("set-property" !in transport.commands)
+        assertTrue("set-properties" !in transport.commands)
+        assertTrue(state.propertyDrafts.isEmpty())
         assertEquals(NotePropertyValue.Number("7"), propertyRow(state, "weight").value)
+    }
+
+    @Test
+    fun `toggling a checkbox stages the flipped bool and apply sends a boolean`() {
+        val transport = mixedPropertiesTransport()
+        val state = state(transport, newVaultDir())
+        openAlpine(state)
+        transport.results["set-properties"] = shownPayload(
+            source = FRONTMATTER + "\nBody text.\n",
+            frontmatter = buildJsonObject {
+                put("id", "alpine")
+                put("status", "active")
+                put("draft", true)
+            },
+        )
+
+        state.togglePropertyCheckbox("draft")
+
+        assertEquals(NotePropertyValue.Bool(true), displayedRow(state, "draft").value)
+        assertTrue("set-properties" !in transport.commands, "a toggle is staged, not sent")
+
+        state.applyProperties()
+        awaitIdle(state)
+
+        val ops = lastRequest(transport, "set-properties").getValue("ops").jsonArray
+        assertEquals("draft", ops.single().jsonObject.getValue("set").jsonPrimitive.content)
+        assertEquals(true, ops.single().jsonObject.getValue("value").jsonPrimitive.booleanOrNull)
+        assertEquals(NotePropertyValue.Bool(true), propertyRow(state, "draft").value)
+    }
+
+    @Test
+    fun `toggling a checkbox on a row that is not one is refused`() {
+        val transport = mixedPropertiesTransport()
+        val state = state(transport, newVaultDir())
+        openAlpine(state)
+
+        state.togglePropertyCheckbox("status")
+
+        assertNotNull(state.propertyError)
+        assertTrue(state.propertyDrafts.isEmpty())
+    }
+
+    @Test
+    fun `changing a row's type stages the sensible conversion`() {
+        val transport = mixedPropertiesTransport()
+        val state = state(transport, newVaultDir())
+        openAlpine(state)
+
+        state.changePropertyType("draft", PropertyType.Text)
+        state.changePropertyType("weight", PropertyType.Text)
+
+        assertEquals(NotePropertyValue.Text("false"), displayedRow(state, "draft").value)
+        assertEquals(NotePropertyValue.Text("7"), displayedRow(state, "weight").value)
+        assertEquals(2, state.propertyDrafts.size)
+    }
+
+    @Test
+    fun `changing a row's type refuses a value that cannot convert`() {
+        val transport = mixedPropertiesTransport()
+        val state = state(transport, newVaultDir())
+        openAlpine(state)
+
+        state.changePropertyType("status", PropertyType.Number)
+
+        assertEquals("A number property needs a number, like 7 or 1.5", state.propertyError)
+        assertTrue(state.propertyDrafts.isEmpty(), "a refused conversion stages nothing")
+        assertEquals(NotePropertyValue.Text("active"), displayedRow(state, "status").value)
+    }
+
+    @Test
+    fun `renaming a property stages the rename and apply sends it`() {
+        val transport = mixedPropertiesTransport()
+        val state = state(transport, newVaultDir())
+        openAlpine(state)
+        transport.results["set-properties"] = shownPayload(
+            source = FRONTMATTER + "\nBody text.\n",
+            frontmatter = buildJsonObject {
+                put("id", "alpine")
+                put("state", "active")
+            },
+        )
+
+        state.beginPropertyRename("status")
+        assertEquals("status", state.propertyEditor?.keyDraft)
+        state.updatePropertyKeyDraft("state")
+        state.stagePropertyRename()
+
+        assertEquals(NotePropertyValue.Text("active"), displayedRow(state, "state").value)
+
+        state.applyProperties()
+        awaitIdle(state)
+
+        val ops = lastRequest(transport, "set-properties").getValue("ops").jsonArray
+        assertEquals(1, ops.size)
+        assertEquals("status", ops[0].jsonObject.getValue("rename").jsonPrimitive.content)
+        assertEquals("state", ops[0].jsonObject.getValue("to").jsonPrimitive.content)
+    }
+
+    @Test
+    fun `renaming a property to an empty name is refused`() {
+        val transport = mixedPropertiesTransport()
+        val state = state(transport, newVaultDir())
+        openAlpine(state)
+
+        state.beginPropertyRename("status")
+        state.updatePropertyKeyDraft("   ")
+        state.stagePropertyRename()
+
+        assertEquals("A property needs a key.", state.propertyError)
+        assertTrue(state.propertyDrafts.isEmpty())
+    }
+
+    @Test
+    fun `renaming a row that was added collapses into one set`() {
+        val transport = propertiesTransport()
+        val state = state(transport, newVaultDir())
+        openAlpine(state)
+
+        state.beginPropertyAdd()
+        state.updatePropertyKeyDraft("author")
+        state.stageProperty()
+        state.beginPropertyRename("author")
+        state.updatePropertyKeyDraft("writer")
+        state.stagePropertyRename()
+
+        assertEquals(1, state.propertyDrafts.size)
+
+        transport.results["set-properties"] = shownPayload(
+            source = FRONTMATTER + "\nBody text.\n",
+            frontmatter = buildJsonObject {
+                put("id", "alpine")
+                put("writer", "")
+            },
+        )
+        state.applyProperties()
+        awaitIdle(state)
+
+        val ops = lastRequest(transport, "set-properties").getValue("ops").jsonArray
+        assertEquals(1, ops.size, "a set staged on a new key and then renamed collapses")
+        assertEquals("writer", ops[0].jsonObject.getValue("set").jsonPrimitive.content)
+        assertTrue(!ops[0].jsonObject.containsKey("rename"))
+    }
+
+    @Test
+    fun `the panel refuses while a body draft is open`() {
+        val transport = mixedPropertiesTransport()
+        val state = state(transport, newVaultDir())
+        openAlpine(state)
+        state.startEdit()
+        assertTrue(state.editing)
+
+        state.beginPropertyEdit(propertyRow(state, "status"))
+        assertEquals(
+            "Save or cancel the body of Alpine before editing its properties.",
+            state.propertyError,
+        )
+        assertNull(state.propertyEditor)
+
+        state.togglePropertyCheckbox("draft")
+        assertEquals(
+            "Save or cancel the body of Alpine before toggling it.",
+            state.propertyError,
+        )
+
+        state.changePropertyType("weight", PropertyType.Text)
+        assertEquals(
+            "Save or cancel the body of Alpine before changing its type.",
+            state.propertyError,
+        )
+
+        state.beginPropertyAdd()
+        assertEquals(
+            "Save or cancel the body of Alpine before adding a property.",
+            state.propertyError,
+        )
+        assertNull(state.propertyEditor)
+
+        state.beginPropertyRename("status")
+        assertEquals(
+            "Save or cancel the body of Alpine before renaming it.",
+            state.propertyError,
+        )
+        assertNull(state.propertyEditor)
+
+        state.applyProperties()
+        assertEquals(
+            "Save or cancel the body of Alpine before applying its properties.",
+            state.propertyError,
+        )
+
+        state.removeProperty("status")
+        assertEquals(
+            "Save or cancel the body of Alpine before removing a property.",
+            state.propertyError,
+        )
+
+        assertTrue("set-property" !in transport.commands)
+        assertTrue("set-properties" !in transport.commands)
     }
 
     @Test
@@ -2004,6 +2340,29 @@ class OnyxDesktopStateJvmTest {
 
     private fun lastPropertyRequest(transport: ScriptedTransport): JsonObject =
         transport.sent.last { it.getValue("cmd").jsonPrimitive.content == "set-property" }
+
+    private fun lastRequest(transport: ScriptedTransport, command: String): JsonObject =
+        transport.sent.last { it.getValue("cmd").jsonPrimitive.content == command }
+
+    private fun displayedRow(state: OnyxDesktopState, key: String): NoteProperty =
+        state.displayedProperties.firstOrNull { it.key == key }
+            ?: fail("the preview has no $key row: ${state.displayedProperties}")
+
+    /** A note whose frontmatter mixes the types a Properties panel edits. */
+    private fun mixedPropertiesTransport(): ScriptedTransport = ScriptedTransport().also { transport ->
+        transport.results["list"] = notesPayload(ALPINE, BOREAL)
+        transport.results["show"] = shownPayload(
+            source = FRONTMATTER + "\nBody text.\n",
+            frontmatter = buildJsonObject {
+                put("id", "alpine")
+                put("status", "active")
+                put("draft", false)
+                put("weight", 7)
+                putJsonArray("areas") { add("saas"); add("tool") }
+            },
+        )
+        transport.results["backlinks"] = backlinksPayload()
+    }
 
     private fun editingTransport(): ScriptedTransport = ScriptedTransport().also { transport ->
         transport.results["list"] = notesPayload(ALPINE, BOREAL)
