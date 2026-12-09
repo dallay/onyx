@@ -680,6 +680,123 @@ fn rename_names_the_file_after_the_title_and_rewrites_the_links_to_it() {
     );
 }
 
+/// Una nota con un comentario dentro del bloque y valores con su ortografia propia,
+/// para probar que `set-properties` solo toca las lineas de las claves que edita.
+const PROPERTIES_NOTE: &str = "---
+id: alpine
+title: Alpine
+status: 'active'
+# Un comentario dentro del bloque.
+tags: [draft]
+---
+
+Cuerpo.
+";
+
+#[test]
+fn set_properties_edits_properties_from_the_command_line() {
+    let workspace = tempdir().unwrap();
+    let root = workspace.path();
+    fs::write(root.join("note.md"), PROPERTIES_NOTE).unwrap();
+
+    let written = successful(run(
+        root,
+        &[
+            "set-properties",
+            "Alpine",
+            "--set",
+            "weight=7",
+            "--set",
+            "draft=true",
+            "--set",
+            "areas=[\"perfiles\",\"a: b\"]",
+            "--remove",
+            "tags",
+            "--rename",
+            "status=period",
+        ],
+    ));
+    assert_eq!(written.trim(), "note.md", "{written}");
+    assert_eq!(
+        fs::read_to_string(root.join("note.md")).unwrap(),
+        "---
+id: alpine
+title: Alpine
+period: 'active'
+# Un comentario dentro del bloque.
+weight: 7
+draft: true
+areas:
+  - perfiles
+  - \"a: b\"
+---
+
+Cuerpo.
+",
+        "sets run first and append, then the removal, then the rename in place; the comment, the body and the value bytes stay"
+    );
+
+    // Con --json publica la misma forma que show, igual que el protocolo.
+    fs::write(root.join("note.md"), PROPERTIES_NOTE).unwrap();
+    let payload: Value = serde_json::from_str(&successful(run(
+        root,
+        &[
+            "--json",
+            "set-properties",
+            "Alpine",
+            "--set",
+            "state=done",
+        ],
+    )))
+    .unwrap();
+    assert_eq!(payload["path"], "note.md", "{payload}");
+    assert_eq!(payload["frontmatter"]["state"], "done");
+    assert_eq!(payload["frontmatter"]["status"], "active");
+    assert_eq!(payload["title"], "Alpine");
+    assert_eq!(payload["warnings"], json!([]));
+}
+
+#[test]
+fn set_properties_refuses_a_bad_operation_and_leaves_the_file_alone() {
+    let workspace = tempdir().unwrap();
+    let root = workspace.path();
+    fs::write(root.join("note.md"), PROPERTIES_NOTE).unwrap();
+
+    let cases: [&[&str]; 5] = [
+        // Renombrar sobre una clave que ya existe.
+        &["set-properties", "Alpine", "--rename", "status=tags"],
+        // Un objeto no es un valor de propiedad.
+        &["set-properties", "Alpine", "--set", "meta={\"a\":1}"],
+        // La identidad del vault no se toca desde las propiedades.
+        &["set-properties", "Alpine", "--remove", "id"],
+        &["set-properties", "Alpine", "--rename", "status"],
+        &["set-properties", "Alpine", "--set", "novalue"],
+    ];
+    for args in cases {
+        let output = run(root, args);
+        assert!(
+            !output.status.success(),
+            "{args:?} must be refused: {}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+        assert!(
+            !String::from_utf8_lossy(&output.stderr).is_empty(),
+            "{args:?} must say why"
+        );
+    }
+
+    assert_eq!(
+        fs::read_to_string(root.join("note.md")).unwrap(),
+        PROPERTIES_NOTE,
+        "no refused request may touch the file"
+    );
+
+    // Una nota que no existe también se rechaza.
+    let missing = run(root, &["set-properties", "Missing", "--set", "a=x"]);
+    assert!(!missing.status.success());
+    assert!(String::from_utf8_lossy(&missing.stderr).contains("not found"));
+}
+
 fn tree_vault() -> tempfile::TempDir {
     let workspace = tempfile::tempdir().unwrap();
     let root = workspace.path();

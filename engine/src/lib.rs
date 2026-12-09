@@ -1926,6 +1926,320 @@ impl Serialize for PropertyEntry<'_> {
     }
 }
 
+/// One operation of a `set-properties` request: set a key, remove a key, or rename a key.
+///
+/// A rename keeps the value the key holds: it is the same entry written under a new name,
+/// never a set of the new key followed by an empty old one. Keys the engine does not model
+/// are ordinary text in the block and take these operations exactly like the modelled ones.
+#[derive(Debug)]
+pub enum PropertyOp {
+    Set { key: String, value: Value },
+    Remove { key: String },
+    Rename { from: String, to: String },
+}
+
+/// Set, remove and rename several frontmatter keys of an existing note in one atomic write,
+/// preserving every other byte of the file.
+///
+/// Every operation is validated before any text is edited and the whole batch is verified
+/// before the file is written, so a request that cannot be honoured touches nothing. A batch
+/// that changes nothing — every operation a no-op — is answered as a success without writing.
+pub fn set_properties(note_path: &Path, ops: &[PropertyOp]) -> Result<()> {
+    let original = fs::read_to_string(note_path)?;
+    let rewritten = set_properties_source(&original, ops)?;
+    if rewritten == original {
+        return Ok(());
+    }
+    write_atomically(note_path, &rewritten)
+}
+
+/// [original] with the frontmatter operations [ops] applied in order over its block.
+///
+/// The block is edited as text over the span of each affected entry, never rebuilt from the
+/// model: the keys the operations do not name keep their order, their comments, their quoting
+/// and their spelling, the line ending the file was written with stays, and the body follows
+/// untouched. A set replaces the lines its key owns, or appends the key at the end of the
+/// block when it is new; a removal takes the entry and nothing else; a rename replaces the
+/// key on the entry's own line and keeps the value bytes exactly as they were. A note with no
+/// block gains the smallest one that can hold the batch, and a batch of only removals on a
+/// blockless note changes nothing.
+pub fn set_properties_source(original: &str, ops: &[PropertyOp]) -> Result<String> {
+    // Every operation is validated and rendered before any text is touched, so a request
+    // with one bad operation is refused whole.
+    let prepared = ops
+        .iter()
+        .map(prepare_property_op)
+        .collect::<std::result::Result<Vec<_>, Box<dyn Error>>>()?;
+    let rewritten = match split_frontmatter(original)? {
+        Some(split) => {
+            let block = &original[split.yaml.0..split.yaml.1];
+            let line_ending = if block.contains("\r\n") { "\r\n" } else { "\n" };
+            let mut edited = block.to_owned();
+            for op in &prepared {
+                edited = apply_block_op(&edited, op, line_ending)?;
+            }
+            let mut whole = String::with_capacity(original.len() + edited.len());
+            whole.push_str(&original[..split.yaml.0]);
+            whole.push_str(&edited);
+            whole.push_str(&original[split.yaml.1..]);
+            whole
+        }
+        None => {
+            let line_ending = if original.contains("\r\n") {
+                "\r\n"
+            } else {
+                "\n"
+            };
+            let mut block = String::new();
+            for op in &prepared {
+                match op {
+                    PreparedOp::Set { entry, .. } => {
+                        block.push_str(&entry.replace('\n', line_ending));
+                        block.push_str(line_ending);
+                    }
+                    PreparedOp::Remove { .. } => {
+                        // A block the note never had holds nothing to remove.
+                    }
+                    PreparedOp::Rename { from, .. } => {
+                        return Err(format!("Cannot rename {from:?}: the note has no such key").into())
+                    }
+                }
+            }
+            if block.is_empty() {
+                return Ok(original.to_owned());
+            }
+            // A byte-order mark belongs at the very start of the file, so the new block is
+            // written after it rather than in front of it.
+            let (bom, text) = match original.strip_prefix('\u{feff}') {
+                Some(text) => ("\u{feff}", text),
+                None => ("", original),
+            };
+            format!("{bom}---{line_ending}{block}---{line_ending}{line_ending}{text}")
+        }
+    };
+    ensure_properties_landed(&rewritten, ops, &prepared)?;
+    Ok(rewritten)
+}
+
+/// One [`PropertyOp`] with its key validated and its text rendered, ready to edit the block.
+enum PreparedOp {
+    Set { key: String, entry: String },
+    Remove { key: String },
+    Rename { from: String, to: String, key_text: String },
+}
+
+fn prepare_property_op(op: &PropertyOp) -> Result<PreparedOp> {
+    match op {
+        PropertyOp::Set { key, value } => {
+            let key = property_key(key)?;
+            Ok(PreparedOp::Set {
+                key: key.clone(),
+                entry: block_property_entry(&key, value)?,
+            })
+        }
+        PropertyOp::Remove { key } => Ok(PreparedOp::Remove {
+            key: property_key(key)?,
+        }),
+        PropertyOp::Rename { from, to } => {
+            let from = property_key(from)?;
+            let to = property_key(to)?;
+            Ok(PreparedOp::Rename {
+                from,
+                to: to.clone(),
+                key_text: rendered_property_key(&to)?,
+            })
+        }
+    }
+}
+
+/// The YAML text of one frontmatter entry in the style `set-properties` writes, without its
+/// final line ending: a scalar after `key: `, or a block list — `key:` and one `  - item` line
+/// per item — the way Obsidian writes lists.
+///
+/// Each item and each scalar is serialized by the same library the engine reads YAML with, so a
+/// value that would otherwise be read back as something else — a number, a boolean, a null, a
+/// YAML 1.1 date — is written quoted. That is the whole rule for what a value becomes: the JSON
+/// type the request sent is the YAML type the file holds, and nothing is guessed from what the
+/// text looks like. The one exception is an empty list, written in flow style — `key: []` —
+/// because a block list with no items is what YAML reads back as a null.
+fn block_property_entry(key: &str, value: &Value) -> Result<String> {
+    if !is_property_value(value) {
+        return Err(format!(
+            "A property value must be a string, a number, a boolean or a list of those: {value:?} is none of them"
+        )
+        .into());
+    }
+    let key_text = rendered_property_key(key)?;
+    match value {
+        Value::Array(items) if !items.is_empty() => {
+            let mut entry = format!("{key_text}:\n");
+            for item in items {
+                let rendered = rendered_scalar(item)?;
+                let mut lines = rendered.split('\n');
+                entry.push_str(&format!("  - {}\n", lines.next().unwrap_or_default()));
+                // A multi-line item — a block scalar the serializer chose — keeps its body
+                // two columns deeper, where it belongs under the `- ` that carries it.
+                for line in lines {
+                    entry.push_str(&format!("  {line}\n"));
+                }
+            }
+            Ok(entry.trim_end_matches('\n').to_owned())
+        }
+        Value::Array(_) => Ok(format!("{key_text}: []")),
+        scalar => {
+            let rendered = rendered_scalar(scalar)?;
+            Ok(format!("{key_text}: {rendered}"))
+        }
+    }
+}
+
+/// The YAML text the serializer writes for one scalar value, without its final line ending.
+fn rendered_scalar(value: &Value) -> Result<String> {
+    let mut probe = BTreeMap::new();
+    probe.insert("k", PropertyEntry(value));
+    let yaml = serde_saphyr::to_string(&probe)?;
+    yaml.strip_prefix("k: ")
+        .map(|rest| rest.trim_end_matches('\n').to_owned())
+        .ok_or_else(|| "a property value could not be serialized".into())
+}
+
+/// The key [key] as an entry line writes it: plain when the block can carry it so, quoted when
+/// only a quoted key reads back as [key].
+fn rendered_property_key(key: &str) -> Result<String> {
+    let mut probe = BTreeMap::new();
+    probe.insert(key, "");
+    let yaml = serde_saphyr::to_string(&probe)?;
+    let line = yaml.trim_end_matches('\n');
+    line.strip_suffix(": \"\"").map(str::to_owned).ok_or_else(|| {
+        let message = format!("A property key cannot be written: {key:?} is not a key the block can hold");
+        message.into()
+    })
+}
+
+/// The byte index, within [line], of the colon that ends its top-level key, quoted or not.
+fn property_key_colon(line: &str) -> Option<usize> {
+    let bytes = line.as_bytes();
+    let quoted_end = |start: usize, quote: u8| -> Option<usize> {
+        let mut index = start;
+        while index < bytes.len() {
+            match bytes[index] {
+                b'\\' => index += 2,
+                byte if byte == quote => {
+                    return line[index + 1..].find(':').map(|colon| index + 1 + colon);
+                }
+                _ => index += 1,
+            }
+        }
+        None
+    };
+    match bytes.first() {
+        Some(b'"') => quoted_end(1, b'"'),
+        Some(b'\'') => quoted_end(1, b'\''),
+        _ => line.find(':'),
+    }
+}
+
+/// Apply one prepared operation to [block], in the line ending the block was written with.
+fn apply_block_op(block: &str, op: &PreparedOp, line_ending: &str) -> Result<String> {
+    match op {
+        PreparedOp::Set { key, entry } => Ok(set_block_entry(
+            block,
+            key,
+            &entry.replace('\n', line_ending),
+            line_ending,
+        )),
+        PreparedOp::Remove { key } => Ok(remove_block_entry(block, key)),
+        PreparedOp::Rename {
+            from,
+            to,
+            key_text,
+        } => {
+            let Some(span) = entry_span(block, from) else {
+                return Err(format!("Cannot rename {from:?}: the note has no such key").into());
+            };
+            if entry_span(block, to).is_some() {
+                return Err(format!(
+                    "Cannot rename {from:?} to {to:?}: the note already has a {to:?} key"
+                )
+                .into());
+            }
+            // Only the key text of the entry's first line changes: the value bytes, the
+            // quoting and the line ending it was written with stay exactly as they were.
+            let line_end = block[span.start..]
+                .find('\n')
+                .map(|index| span.start + index + 1)
+                .unwrap_or(span.end);
+            let line = &block[span.start..line_end];
+            let colon = property_key_colon(line).ok_or_else(|| {
+                format!("Cannot rename {from:?}: the entry line cannot carry {to:?} as its key")
+            })?;
+            let mut renamed = String::with_capacity(block.len() + key_text.len());
+            renamed.push_str(&block[..span.start]);
+            renamed.push_str(key_text);
+            renamed.push_str(&line[colon..]);
+            renamed.push_str(&block[line_end..]);
+            Ok(renamed)
+        }
+    }
+}
+
+/// Refuse [source] unless its frontmatter block reads back with every operation applied: each
+/// set key holding its value, each removed key gone, and each renamed key absent under its old
+/// name and present under the new one.
+///
+/// This is the guard that lets the batch be a text edit: whatever the block does with the text
+/// that was written — a flow mapping that swallowed it, a value quoted into something else — is
+/// caught here, before the file is touched.
+fn ensure_properties_landed(
+    source: &str,
+    ops: &[PropertyOp],
+    prepared: &[PreparedOp],
+) -> Result<()> {
+    let landed = match split_frontmatter(source)? {
+        Some(split) => {
+            let yaml = source[split.yaml.0..split.yaml.1].replace("\r\n", "\n");
+            serde_saphyr::from_str::<Option<BTreeMap<String, Value>>>(&yaml)
+                .map_err(|error| {
+                    format!(
+                        "Properties cannot be written here: this note's frontmatter block cannot carry them: {error}"
+                    )
+                })?
+                .unwrap_or_default()
+        }
+        None => BTreeMap::new(),
+    };
+    let refuse = |key: &str| {
+        format!(
+            "A property cannot be written here: this note's frontmatter block cannot carry {key:?} unchanged"
+        )
+    };
+    for (op, prepared) in ops.iter().zip(prepared) {
+        match (op, prepared) {
+            (PropertyOp::Set { value, .. }, PreparedOp::Set { key, .. }) => {
+                if landed.get(key.as_str()) != Some(value) {
+                    return Err(refuse(key).into());
+                }
+            }
+            (PropertyOp::Remove { .. }, PreparedOp::Remove { key }) => {
+                if landed.contains_key(key.as_str()) {
+                    return Err(refuse(key).into());
+                }
+            }
+            (
+                PropertyOp::Rename { .. },
+                PreparedOp::Rename { from, to, .. },
+            ) => {
+                if landed.contains_key(from.as_str()) || !landed.contains_key(to.as_str()) {
+                    return Err(refuse(to).into());
+                }
+            }
+            // Both vectors are built from the same operations, in the same order.
+            _ => unreachable!("prepared operations must match the operations they came from"),
+        }
+    }
+    Ok(())
+}
+
 /// Replace the `title` of an existing note, preserving every other byte of the file.
 pub fn set_title(note_path: &Path, title: &str) -> Result<()> {
     let original = fs::read_to_string(note_path)?;
@@ -2918,6 +3232,7 @@ fn answer(vault: &mut Vault, request: &Value, id: &Value) -> Result<String> {
     match request.get("cmd").and_then(Value::as_str) {
         Some("set-body") => return write_body(vault, request, id),
         Some("set-property") => return write_property(vault, request, id),
+        Some("set-properties") => return write_properties(vault, request, id),
         Some("create") => return create(vault, request, id),
         Some("rename") => return rename(vault, request, id),
         Some("delete") => return delete(vault, request, id),
@@ -2983,6 +3298,93 @@ fn write_property(vault: &mut Vault, request: &Value, id: &Value) -> Result<Stri
         .position(|note| note.relative_path == relative)
         .ok_or_else(|| format!("the note {relative} is missing from the vault"))?;
     show_line(vault.graph(), &vault.graph().notes[index], id)
+}
+
+/// Set, remove and rename several frontmatter keys in one atomic write and answer with the note
+/// as it now reads, in the same shape `show` produces, so a properties panel needs no follow-up
+/// request after a save.
+///
+/// The note is found by the path it had before the edit, because the edit may itself have changed
+/// the `title` the vault knows it by. Nothing is written unless every operation can be honoured:
+/// the batch is validated, applied over the block as text and verified before the file changes.
+fn write_properties(vault: &mut Vault, request: &Value, id: &Value) -> Result<String> {
+    let note = required(request, "set-properties", "note")?;
+    let ops = property_ops(request)?;
+    let relative = {
+        let graph = vault.graph();
+        let index = graph.resolve(&note)?;
+        graph.notes[index].relative_path.clone()
+    };
+    set_properties(&vault.root().join(&relative), &ops)?;
+    vault.invalidate(&relative);
+    vault.refresh()?;
+    let index = vault
+        .graph()
+        .notes
+        .iter()
+        .position(|note| note.relative_path == relative)
+        .ok_or_else(|| format!("the note {relative} is missing from the vault"))?;
+    show_line(vault.graph(), &vault.graph().notes[index], id)
+}
+
+/// The operations a `set-properties` request carries, in the order the client sent them.
+fn property_ops(request: &Value) -> Result<Vec<PropertyOp>> {
+    let Some(ops) = request.get("ops") else {
+        return Err("a set-properties request needs an \"ops\" array of operations".into());
+    };
+    let Value::Array(ops) = ops else {
+        return Err("\"ops\" must be an array of operations".into());
+    };
+    ops.iter().map(property_op).collect()
+}
+
+/// One operation of a `set-properties` request: an object naming exactly one of `set`, `remove`
+/// or `rename`, with the value to set or the new name beside it.
+fn property_op(value: &Value) -> Result<PropertyOp> {
+    let object = value
+        .as_object()
+        .ok_or("each set-properties operation must be a JSON object")?;
+    let named = ["set", "remove", "rename"]
+        .into_iter()
+        .filter(|kind| object.contains_key(*kind))
+        .count();
+    if named != 1 {
+        return Err(
+            "a set-properties operation must name exactly one of \"set\", \"remove\" or \"rename\""
+                .into(),
+        );
+    }
+    if let Some(set) = object.get("set") {
+        let key = set.as_str().ok_or("\"set\" must be a string key")?;
+        let value = object
+            .get("value")
+            .ok_or("a \"set\" operation needs a \"value\"")?;
+        if !is_property_value(value) {
+            return Err(
+                "A property value must be a string, a number, a boolean or a list of those".into(),
+            );
+        }
+        return Ok(PropertyOp::Set {
+            key: key.to_owned(),
+            value: value.clone(),
+        });
+    }
+    if let Some(remove) = object.get("remove") {
+        let key = remove.as_str().ok_or("\"remove\" must be a string key")?;
+        return Ok(PropertyOp::Remove { key: key.to_owned() });
+    }
+    let from = object
+        .get("rename")
+        .and_then(Value::as_str)
+        .ok_or("\"rename\" must be a string key")?;
+    let to = object
+        .get("to")
+        .and_then(Value::as_str)
+        .ok_or("a \"rename\" operation needs a string \"to\"")?;
+    Ok(PropertyOp::Rename {
+        from: from.to_owned(),
+        to: to.to_owned(),
+    })
 }
 
 /// The value a `set-property` request sets, or `None` when it removes the key.

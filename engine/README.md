@@ -49,7 +49,7 @@ relations:
 Prototipo local.
 ```
 
-Un destino puede ser un ID, un nombre de nota o una ruta relativa a la raíz de notas. Usa el ID cuando la referencia no deba depender de un nombre: un renombrado reescribe los `[[enlaces]]` y las `relations`, pero nunca toca un ID. Las notas sin frontmatter usan el nombre del archivo como título y el tipo `Note`. Los tipos y predicados son abiertos. La búsqueda literal y los filtros ignoran mayúsculas y minúsculas. El motor modela cinco claves del frontmatter (`id`, `title`, `type`, `tags` y `relations`); las demás no las interpreta, pero tampoco las pierde: `set-body` y `set-property` las conservan byte a byte y `show --json` las publica en el campo `frontmatter`.
+Un destino puede ser un ID, un nombre de nota o una ruta relativa a la raíz de notas. Usa el ID cuando la referencia no deba depender de un nombre: un renombrado reescribe los `[[enlaces]]` y las `relations`, pero nunca toca un ID. Las notas sin frontmatter usan el nombre del archivo como título y el tipo `Note`. Los tipos y predicados son abiertos. La búsqueda literal y los filtros ignoran mayúsculas y minúsculas. El motor modela cinco claves del frontmatter (`id`, `title`, `type`, `tags` y `relations`); las demás no las interpreta, pero tampoco las pierde: `set-body`, `set-property` y `set-properties` las conservan byte a byte y `show --json` las publica en el campo `frontmatter`.
 
 `check` comprueba el frontmatter, los IDs duplicados y los destinos que falten o tengan varias coincidencias. Devuelve un código de error si hay incidencias. Las demás consultas muestran los avisos y operan sobre los datos que pudieron leer y resolver. El cuerpo de una nota también crea relaciones: cada `[[Destino]]` escrito en el texto añade una relación `LINKS`, de modo que `graph <nota> --direction incoming --predicate links` lista las notas que la enlazan. Los destinos entre acentos graves o dentro de un bloque de código no cuentan, y los enlaces del cuerpo y los del frontmatter conviven en el mismo grafo.
 
@@ -57,7 +57,7 @@ Un destino puede ser un ID, un nombre de nota o una ruta relativa a la raíz de 
 
 ## Salida JSON
 
-La bandera global `--json` sustituye el texto por un objeto JSON de una sola línea, pensado para un cliente de escritorio que consume el motor por un subproceso. Funciona con `check`, `list`, `search`, `graph`, `graph-all`, `layout`, `shared`, `backlinks`, `show`, `rename`, `delete`, `tree`, `new-note`, `new-folder`, `move` y `trash`; `new` y `edit` no la usan, y `serve` la acepta pero la ignora porque su salida ya es JSON. En `rename` y `delete` el objeto es el mismo que responde el protocolo: `rename` publica además `previous_path`, `rewritten` y `rewritten_paths`, y el aviso de enlaces rotos viaja dentro de `broken_links` en vez de por la salida de error, y `move` publica además `links_updated` y `updated_paths` (ver más abajo). Sin la bandera, cada comando imprime exactamente lo mismo que antes, incluidos los avisos `Warning:` en la salida de error.
+La bandera global `--json` sustituye el texto por un objeto JSON de una sola línea, pensado para un cliente de escritorio que consume el motor por un subproceso. Funciona con `check`, `list`, `search`, `graph`, `graph-all`, `layout`, `shared`, `backlinks`, `show`, `rename`, `delete`, `tree`, `new-note`, `new-folder`, `move`, `trash` y `set-properties`; `new`, `edit` y `set-body` no la usan, y `serve` la acepta pero la ignora porque su salida ya es JSON. En `rename` y `delete` el objeto es el mismo que responde el protocolo: `rename` publica además `previous_path`, `rewritten` y `rewritten_paths`, y el aviso de enlaces rotos viaja dentro de `broken_links` en vez de por la salida de error, y `move` publica además `links_updated` y `updated_paths` (ver más abajo). Sin la bandera, cada comando imprime exactamente lo mismo que antes, incluidos los avisos `Warning:` en la salida de error.
 
 Una nota se serializa como `{id, title, kind, path, tags}`: `id` vale `null` si el frontmatter no declara ninguno y `path` es la ruta relativa a la raíz de notas, con `/` como separador. Todas las respuestas llevan `warnings` en el nivel superior, así que un cliente ve los destinos que faltan o son ambiguos en un solo sitio. Con `--json` no se escribe ninguna línea `Warning:`; los errores de resolución siguen saliendo en la salida de error con el mismo código de salida que el modo de texto. Una raíz de notas ausente o que no es un directorio también es un fallo en este modo: no se imprime ningún objeto en la salida estándar, el mensaje sale en la salida de error y el código de salida no es cero.
 
@@ -75,6 +75,7 @@ Una nota se serializa como `{id, title, kind, path, tags}`: `id` vale `null` si 
 | `new-folder` | `{path, warnings}`, con la ruta relativa a la raíz de notas |
 | `move` | `{path, previous_path, links_updated, updated_paths, warnings}`, con la ruta que la entrada tiene ahora, la que tenía, cuántas referencias `[[...]]` se reescribieron y en qué notas |
 | `trash` | `{path, trashed, warnings}`, con la ruta que tenía la entrada y el camino absoluto donde la papelera del sistema la dejó |
+| `set-properties` | la nota en la forma de `show`, con el frontmatter que quedó tras el lote (ver más abajo) |
 | `graph-all` | `{nodes, predicates, edges, warnings}`, el vault entero sin repetir ninguna nota (ver abajo) |
 | `layout` | `{points, nodes, offset, converged, tolerance, movement, seed, millis}`, las posiciones del dibujo |
 
@@ -260,6 +261,53 @@ El tipo JSON que se envía es el tipo YAML que queda en el archivo, y nada se ad
 Se rechazan con `ok: false` y sin tocar el archivo: una clave vacía (`A property needs a key`), la clave `id` (`The id of a note cannot be changed from its properties: its vault refers to the note by it`), una clave con una comilla doble, una barra invertida o un carácter de control, un valor de un tipo no admitido, una petición con `value` y `remove` a la vez, y un bloque que no puede recibir la edición, como un mapeo en estilo flujo. Antes de escribir, la reescritura se vuelve a leer y tiene que contener la clave con el valor pedido: si no, se rechaza en lugar de dejar una nota que el motor no podría volver a leer.
 
 La respuesta es la nota tal como queda, con la misma forma que `show`, con `source` y `frontmatter` incluidos, de modo que un cliente no necesita una segunda petición. La caché de esa nota se invalida antes de reindexar, así que la respuesta nunca es el bloque que la edición acaba de sustituir.
+
+### Editar varias propiedades a la vez: `set-properties`
+
+`set-properties` aplica un lote de operaciones al frontmatter en **una sola escritura atómica**, sin tocar el cuerpo ni un byte de las claves que el lote no nombra. Existe en las dos superficies: como subcomando de la CLI y en el protocolo, y `--json` publica el mismo payload en las dos.
+
+En el protocolo, `ops` es un array de operaciones, cada una un objeto que nombra exactamente una de `set`, `remove` o `rename`:
+
+```json
+{"id": 13, "cmd": "set-properties", "note": "Mi proyecto", "ops": [
+  {"set": "status", "value": "done"},
+  {"set": "areas", "value": ["perfiles", "saas"]},
+  {"set": "weight", "value": 7},
+  {"set": "draft", "value": false},
+  {"remove": "legacy"},
+  {"rename": "autor", "to": "author"}
+]}
+```
+
+En la CLI, las mismas tres clases de operación son banderas repetibles. El orden en que se aplican es fijo: primero todos los `--set`, después todos los `--remove`, después todos los `--rename`:
+
+```sh
+./target/debug/onyx -w /tmp/onyx-demo set-properties "Mi proyecto" \
+  --set 'status=done' --set 'weight=7' --set 'draft=true' \
+  --set 'areas=["perfiles","saas"]' \
+  --remove legacy --rename autor=author
+# Mi proyecto.md
+```
+
+El valor de un `--set` es JSON cuando el texto se puede leer como un valor JSON y una cadena literal en caso contrario: `7` es un número, `true` un booleano, `["a","b"]` una lista, y `activo` o `2024-01-02` cadenas. Cuando un valor tendría que leerse como otra cosa, se escribe entrecomillado: `--set 'code="7"'` escribe la cadena `"7"`, nunca el número. Las listas tienen que ser arrays JSON.
+
+Las reglas de serialización son las propiedades de Obsidian: una cadena se escribe sin comillas cuando es un escalar simple y entrecomillada cuando YAML la leería de otro modo —`"7"`, `"true"`, `"2024-01-02"`, un valor con dos puntos o con un indicador al principio—, un número y un booleano van sin comillas (`true`/`false`), y una lista se escribe en estilo bloque:
+
+```yaml
+areas:
+  - perfiles
+  - "a: b"
+```
+
+La única excepción es una lista vacía, que se escribe en estilo flujo —`key: []`— porque una lista de bloque sin elementos es lo que YAML lee de vuelta como un nulo. El tipo JSON que se envía es el tipo YAML que queda en el archivo, y nada se adivina por el aspecto del texto.
+
+El bloque se edita como texto sobre el tramo de cada entrada, nunca reconstruyendo el documento: las claves que el lote no nombra conservan su orden, sus comentarios, sus comillas y su ortografía, los finales de línea (incluido CRLF) se quedan como estaban y el cuerpo sigue intacto. Un `set` sustituye las líneas que su clave posee o añade la clave al final del bloque cuando es nueva; un borrado se lleva la entrada y nada más; un renombrado sustituye la clave en la línea de la entrada y conserva los bytes del valor tal como estaban, comillas incluidas. Una nota sin frontmatter gana el bloque mínimo que puede contener el lote, y el resto del archivo queda donde estaba.
+
+Un lote que no cambia nada —poner el valor que la clave ya tiene, borrar una clave que no existe— responde como éxito sin reescribir el archivo. Poner un valor que la clave ya tiene pero con otra ortografía (sin las comillas que tenía, por ejemplo) es un éxito de valor idéntico pero un cambio de bytes: la entrada se reescribe con la ortografía propia del motor.
+
+Se rechazan con `ok: false` (o un código de salida distinto de cero en la CLI) y sin tocar el archivo: un valor que no sea cadena, número, booleano o lista de esos, una operación que no nombre exactamente una de `set`, `remove` o `rename`, un `set` sin `value`, un `rename` sin `to`, renombrar una clave que la nota no tiene (`Cannot rename "x": the note has no such key`), renombrar sobre una clave que ya existe —la que ya estaba en el bloque o la que una operación anterior del mismo lote acaba de crear— (`Cannot rename "x" to "y": the note already has a "y" key`), y las mismas claves que rechaza `set-property`: vacía, con comilla, barra invertida o carácter de control, o la clave `id`. Antes de escribir, la reescritura se vuelve a leer y tiene que contener cada clave con el valor pedido, cada borrada ausente y cada renombrada bajo su nombre nuevo; si no, se rechaza en lugar de dejar una nota que el motor no podría volver a leer. Las operaciones se aplican en orden: una operación posterior ve el resultado de las anteriores, así que un `set` y después un `rename` de esa misma clave se encadenan en el mismo lote, y el rechazo de una operación a mitad del lote no escribe nada.
+
+Dos claves repetidas en el mismo bloque invalidan el bloque entero, igual que en la lectura: la nota no se indexa y ninguna superficie puede alcanzarla para editarla, así que el motor nunca tiene que elegir entre duplicados.
 
 `rename` mueve el archivo, actualiza su `title` y reescribe los enlaces que apuntaban a la nota, y responde con la nota en la misma forma que `show` más lo que cambió a su alrededor:
 

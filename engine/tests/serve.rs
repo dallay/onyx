@@ -185,13 +185,281 @@ fn cli_text(workspace: &Path, args: &[&str]) -> String {
     String::from_utf8(output.stdout).unwrap()
 }
 
+/// Una nota con un comentario dentro del bloque, claves modeladas y no modeladas, y
+/// valores con su ortografia propia: exactamente lo que `set-properties` no puede tocar.
+const PROPERTIES_NOTE: &str = "---
+# Editado por el panel de propiedades.
+id: alpine
+title: \"Alpine: a note\"
+type: Note
+status: 'active'
+tags: [draft]
+custom:
+  nested: true
+---
+
+Cuerpo con [[Kotlin]].
+";
+
+#[test]
+fn set_properties_sets_several_values_in_one_request_and_keeps_every_other_byte() {
+    let workspace = tempdir().unwrap();
+    note_file(workspace.path(), "alpine.md", PROPERTIES_NOTE);
+    let mut server = Server::open(workspace.path());
+
+    let response = server.request(json!({
+        "id": 1, "cmd": "set-properties", "note": "Alpine: a note",
+        "ops": [
+            {"set": "tags", "value": ["perfiles", "a: b"]},
+            {"set": "weight", "value": 7},
+            {"set": "draft", "value": false},
+            {"set": "alias", "value": "plan de montana"}
+        ]
+    }));
+
+    assert_eq!(response["ok"], json!(true), "{response}");
+    // Las listas se escriben en bloque, cada cadena sin comillas cuando es simple, un
+    // numero y un booleano sin comillas, y una clave nueva al final del bloque.
+    let expected = "---
+# Editado por el panel de propiedades.
+id: alpine
+title: \"Alpine: a note\"
+type: Note
+status: 'active'
+tags:
+  - perfiles
+  - \"a: b\"
+custom:
+  nested: true
+weight: 7
+draft: false
+alias: plan de montana
+---
+
+Cuerpo con [[Kotlin]].
+";
+    assert_eq!(
+        fs::read_to_string(workspace.path().join("alpine.md")).unwrap(),
+        expected,
+        "only the lines the edited keys own may differ"
+    );
+    // La respuesta es la nota tal como queda, en la misma forma que `show`.
+    assert_eq!(response["result"]["source"], json!(expected), "{response}");
+    assert_eq!(response["result"]["frontmatter"]["tags"], json!(["perfiles", "a: b"]));
+    assert_eq!(response["result"]["frontmatter"]["weight"], json!(7));
+    assert!(response["result"]["frontmatter"]["weight"].is_i64(), "{response}");
+    assert_eq!(response["result"]["frontmatter"]["draft"], json!(false));
+    assert_eq!(response["result"]["frontmatter"]["status"], json!("active"));
+    assert_eq!(response["result"]["frontmatter"]["custom"], json!({"nested": true}));
+
+    let (status, stderr, stray) = server.close();
+    assert!(status.success());
+    assert_eq!(stderr, "");
+    assert_eq!(stray, "");
+}
+
+#[test]
+fn set_properties_removes_and_renames_touching_only_the_lines_they_own() {
+    let workspace = tempdir().unwrap();
+    note_file(workspace.path(), "alpine.md", PROPERTIES_NOTE);
+    // Una clave que se escribe entrecomillada se encuentra y se renombra igual, y el
+    // nombre nuevo se entrecomilla solo cuando lo necesita.
+    note_file(
+        workspace.path(),
+        "quoted.md",
+        "---\ntitle: Quoted\n\"period:\": daily\n---\n\nCuerpo.\n",
+    );
+    let mut server = Server::open(workspace.path());
+
+    // `status` es una clave que el motor no modela: se renombra igualmente, y su valor
+    // conserva los bytes exactos que tenia, comillas incluidas.
+    let response = server.request(json!({
+        "id": 1, "cmd": "set-properties", "note": "Alpine: a note",
+        "ops": [
+            {"remove": "tags"},
+            {"rename": "status", "to": "state"}
+        ]
+    }));
+
+    assert_eq!(response["ok"], json!(true), "{response}");
+    let expected = "---
+# Editado por el panel de propiedades.
+id: alpine
+title: \"Alpine: a note\"
+type: Note
+state: 'active'
+custom:
+  nested: true
+---
+
+Cuerpo con [[Kotlin]].
+";
+    assert_eq!(
+        fs::read_to_string(workspace.path().join("alpine.md")).unwrap(),
+        expected,
+        "a rename replaces the key on the entry's own line and keeps the value bytes"
+    );
+    assert_eq!(response["result"]["frontmatter"]["state"], json!("active"));
+    assert!(response["result"]["frontmatter"].get("status").is_none(), "{response}");
+    assert!(response["result"]["frontmatter"].get("tags").is_none(), "{response}");
+    assert_eq!(response["result"]["frontmatter"]["custom"], json!({"nested": true}));
+
+    // El renombrado conserva los bytes del valor, comillas incluidas.
+    let quoted = server.request(json!({
+        "id": 2, "cmd": "set-properties", "note": "Quoted",
+        "ops": [{"rename": "period:", "to": "cadencia"}]
+    }));
+    assert_eq!(quoted["ok"], json!(true), "{quoted}");
+    assert_eq!(
+        fs::read_to_string(workspace.path().join("quoted.md")).unwrap(),
+        "---\ntitle: Quoted\ncadencia: daily\n---\n\nCuerpo.\n"
+    );
+    let back = server.request(json!({
+        "id": 3, "cmd": "set-properties", "note": "Quoted",
+        "ops": [{"rename": "cadencia", "to": "periodo:"}]
+    }));
+    assert_eq!(back["ok"], json!(true), "{back}");
+    assert_eq!(
+        fs::read_to_string(workspace.path().join("quoted.md")).unwrap(),
+        "---\ntitle: Quoted\n\"periodo:\": daily\n---\n\nCuerpo.\n"
+    );
+
+    let (status, stderr, stray) = server.close();
+    assert!(status.success());
+    assert_eq!(stderr, "");
+    assert_eq!(stray, "");
+}
+
+#[test]
+fn set_properties_creates_a_frontmatter_block_when_the_note_has_none() {
+    let workspace = tempdir().unwrap();
+    note_file(workspace.path(), "loose.md", "Solo un cuerpo.\n");
+    let mut server = Server::open(workspace.path());
+
+    let response = server.request(json!({
+        "id": 1, "cmd": "set-properties", "note": "loose",
+        "ops": [
+            {"set": "status", "value": "active"},
+            {"set": "weight", "value": 7}
+        ]
+    }));
+    assert_eq!(response["ok"], json!(true), "{response}");
+    assert_eq!(
+        fs::read_to_string(workspace.path().join("loose.md")).unwrap(),
+        "---\nstatus: active\nweight: 7\n---\n\nSolo un cuerpo.\n",
+        "the minimal block is created at the top and the body is left untouched"
+    );
+
+    // Un lote de solo borrados sobre una nota sin bloque no escribe nada.
+    let removal = server.request(json!({
+        "id": 2, "cmd": "set-properties", "note": "loose",
+        "ops": [{"remove": "absent"}]
+    }));
+    assert_eq!(removal["ok"], json!(true), "{removal}");
+    assert_eq!(
+        fs::read_to_string(workspace.path().join("loose.md")).unwrap(),
+        "---\nstatus: active\nweight: 7\n---\n\nSolo un cuerpo.\n"
+    );
+
+    // Renombrar en una nota sin bloque se rechaza: no hay ninguna clave que mover.
+    let renamed = server.request(json!({
+        "id": 3, "cmd": "set-properties", "note": "loose",
+        "ops": [{"rename": "absent", "to": "other"}]
+    }));
+    assert_eq!(renamed["ok"], json!(false), "{renamed}");
+    assert!(
+        renamed["error"].as_str().unwrap().contains("no such key"),
+        "{renamed}"
+    );
+
+    let (status, _, _) = server.close();
+    assert!(status.success());
+}
+
+#[test]
+fn set_properties_allows_a_no_op_and_leaves_the_file_untouched() {
+    let workspace = tempdir().unwrap();
+    let before = "---\nid: alpine\ntitle: Alpine\nstatus: active\nweight: 7\n---\n\nCuerpo.\n";
+    note_file(workspace.path(), "alpine.md", before);
+    let mut server = Server::open(workspace.path());
+
+    let response = server.request(json!({
+        "id": 1, "cmd": "set-properties", "note": "Alpine",
+        "ops": [
+            {"set": "status", "value": "active"},
+            {"set": "weight", "value": 7},
+            {"remove": "absent"}
+        ]
+    }));
+    assert_eq!(response["ok"], json!(true), "{response}");
+    assert_eq!(
+        fs::read_to_string(workspace.path().join("alpine.md")).unwrap(),
+        before,
+        "a request that changes nothing must not rewrite the file"
+    );
+
+    let (status, _, _) = server.close();
+    assert!(status.success());
+}
+
+#[test]
+fn set_properties_refuses_a_request_it_cannot_honour_without_writing() {
+    let workspace = tempdir().unwrap();
+    note_file(workspace.path(), "alpine.md", PROPERTIES_NOTE);
+    let mut server = Server::open(workspace.path());
+
+    let cases = [
+        // Un objeto no es un valor de propiedad.
+        json!({"id": 1, "cmd": "set-properties", "note": "Alpine: a note",
+               "ops": [{"set": "meta", "value": {"a": 1}}]}),
+        // Renombrar sobre una clave que ya existe se rechaza.
+        json!({"id": 2, "cmd": "set-properties", "note": "Alpine: a note",
+               "ops": [{"rename": "status", "to": "tags"}]}),
+        // Renombrar una clave que la nota no tiene se rechaza.
+        json!({"id": 3, "cmd": "set-properties", "note": "Alpine: a note",
+               "ops": [{"rename": "absent", "to": "other"}]}),
+        // La identidad del vault no se toca desde las propiedades.
+        json!({"id": 4, "cmd": "set-properties", "note": "Alpine: a note",
+               "ops": [{"remove": "id"}]}),
+        // Una operacion sin una sola forma entre set, remove y rename.
+        json!({"id": 5, "cmd": "set-properties", "note": "Alpine: a note",
+               "ops": [{"set": "a", "value": "x", "remove": "b"}]}),
+        json!({"id": 6, "cmd": "set-properties", "note": "Alpine: a note",
+               "ops": [{"set": "a"}]}),
+        // Una nota que no existe no se toca.
+        json!({"id": 7, "cmd": "set-properties", "note": "Missing",
+               "ops": [{"set": "a", "value": "x"}]}),
+    ];
+    for case in cases {
+        let response = server.request(case.clone());
+        assert_eq!(
+            response["ok"],
+            json!(false),
+            "{case} must be refused: {response}"
+        );
+        assert!(response["error"].is_string(), "{response}");
+    }
+
+    assert_eq!(
+        fs::read_to_string(workspace.path().join("alpine.md")).unwrap(),
+        PROPERTIES_NOTE,
+        "no refused request may touch the file"
+    );
+    // La sesion sigue contestando despues de los rechazos.
+    let shown = server.request(json!({"id": 8, "cmd": "show", "note": "Alpine: a note"}));
+    assert_eq!(shown["ok"], json!(true), "{shown}");
+
+    let (status, _, _) = server.close();
+    assert!(status.success());
+}
+
 #[test]
 fn every_command_answers_one_round_trip_with_the_same_payload_as_the_json_cli() {
     let dir = broken_vault();
     let root = dir.path();
     let mut server = Server::open(root);
 
-    let cases: [(Value, &[&str]); 9] = [
+    let cases: [(Value, &[&str]); 10] = [
         (json!({"id": 1, "cmd": "check"}), &["check"]),
         (
             json!({"id": "dos", "cmd": "list", "type": "Technology"}),
@@ -241,6 +509,21 @@ fn every_command_answers_one_round_trip_with_the_same_payload_as_the_json_cli() 
             &["backlinks", "Kotlin"],
         ),
         (json!({"id": 6, "cmd": "tree"}), &["tree"]),
+        (
+            // El servidor escribe primero, así que la CLI repite las mismas operaciones
+            // sobre lo ya escrito: poner el valor que ya tiene y borrar una clave que no
+            // existe son no-ops, y los dos payloads describen la misma nota.
+            json!({
+                "id": 7,
+                "cmd": "set-properties",
+                "note": "Kotlin",
+                "ops": [
+                    {"set": "status", "value": "done"},
+                    {"remove": "absent"}
+                ],
+            }),
+            &["set-properties", "Kotlin", "--set", "status=done", "--remove", "absent"],
+        ),
     ];
 
     for (request, args) in cases {

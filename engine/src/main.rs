@@ -1,10 +1,10 @@
 use clap::{Parser, Subcommand, ValueEnum};
 use onyx_cli::layout::{DEFAULT_MAX_ITERATIONS, DEFAULT_SEED, DEFAULT_TOLERANCE};
 use onyx_cli::{
-    Direction as FilterDirection, Edge, Frontmatter, Graph, LayoutOptions, Note, Query, Relation,
-    Result, Selection, Session, TreeKind, Vault, broken_links_note, create_note_at,
-    created_payload, delete_payload, layout_payload, move_payload, notes_path, payload,
-    rename_payload, select, set_body, tree_payload, vault_graph_payload,
+    Direction as FilterDirection, Edge, Frontmatter, Graph, LayoutOptions, Note, PropertyOp,
+    Query, Relation, Result, Selection, Session, TreeKind, Vault, broken_links_note,
+    create_note_at, created_payload, delete_payload, layout_payload, move_payload, notes_path,
+    payload, rename_payload, select, set_body, set_properties, tree_payload, vault_graph_payload,
 };
 use serde::Serialize;
 use std::io::{BufRead, Read, Write};
@@ -57,6 +57,20 @@ enum Action {
     },
     /// Replace a note body read from stdin, preserving its frontmatter byte for byte.
     SetBody { note: String },
+    /// Set, remove and rename frontmatter keys in one write, keeping the body untouched.
+    SetProperties {
+        note: String,
+        /// Keys to set, as `KEY=VALUE`, where VALUE is JSON when it parses as JSON and a
+        /// literal string otherwise; lists are arrays of JSON scalars.
+        #[arg(long = "set", value_name = "KEY=VALUE")]
+        set: Vec<String>,
+        /// Keys to remove.
+        #[arg(long, value_name = "KEY")]
+        remove: Vec<String>,
+        /// Keys to rename, as `OLD=NEW`, keeping the value each old key holds.
+        #[arg(long, value_name = "OLD=NEW")]
+        rename: Vec<String>,
+    },
     /// Change a note's title: its file takes the new name and the notes that link here follow.
     Rename { note: String, title: String },
     /// Move a note to <vault>/.trash, keeping the file's bytes; never deletes it permanently.
@@ -199,6 +213,22 @@ fn run(cli: Cli) -> Result<()> {
             return move_at(&workspace, &notes_root, path, new_path, json);
         }
         Action::Trash { path } => return trash_at(&workspace, &notes_root, path, json),
+        Action::SetProperties {
+            note,
+            set,
+            remove,
+            rename,
+        } => {
+            return set_properties_at(
+                &workspace,
+                &notes_root,
+                note,
+                &set,
+                &remove,
+                &rename,
+                json,
+            );
+        }
         _ => {}
     }
 
@@ -227,7 +257,8 @@ fn run(cli: Cli) -> Result<()> {
         | Action::NewNote { .. }
         | Action::NewFolder { .. }
         | Action::Move { .. }
-        | Action::Trash { .. } => {
+        | Action::Trash { .. }
+        | Action::SetProperties { .. } => {
             unreachable!()
         }
         Action::Show { note } => run_query(&graph, Query::Show { note }, json),
@@ -454,6 +485,84 @@ fn trash_at(workspace: &Path, notes_root: &Path, path: &str, json: bool) -> Resu
     }
     println!("{}", trashed.trashed);
     Ok(())
+}
+
+/// Set, remove and rename several frontmatter keys of a note in one atomic write, and print
+/// the path the note has now.
+///
+/// With `--json` the payload is the same one the protocol publishes: the note in the same shape
+/// `show` produces, with the complete frontmatter it now holds.
+fn set_properties_at(
+    workspace: &Path,
+    notes_root: &Path,
+    note: &str,
+    set: &[String],
+    remove: &[String],
+    rename: &[String],
+    json: bool,
+) -> Result<()> {
+    let ops = cli_property_ops(set, remove, rename)?;
+    let mut vault = Vault::at(workspace, notes_root);
+    vault.refresh()?;
+    let relative = {
+        let graph = vault.graph();
+        let index = graph.resolve(note)?;
+        graph.notes[index].relative_path.clone()
+    };
+    set_properties(&vault.root().join(&relative), &ops)?;
+    vault.invalidate(&relative);
+    vault.refresh()?;
+    let index = vault
+        .graph()
+        .notes
+        .iter()
+        .position(|note| note.relative_path == relative)
+        .ok_or_else(|| format!("the note {relative} is missing from the vault"))?;
+    if json {
+        return emit(&payload(vault.graph(), Selection::Show(&vault.graph().notes[index])));
+    }
+    println!("{relative}");
+    Ok(())
+}
+
+/// The operations the command line asks for, in the order they are applied: the sets first,
+/// then the removals, then the renames.
+fn cli_property_ops(
+    set: &[String],
+    remove: &[String],
+    rename: &[String],
+) -> Result<Vec<PropertyOp>> {
+    let mut ops = Vec::new();
+    for spec in set {
+        let Some((key, value)) = spec.split_once('=') else {
+            return Err(format!("expected KEY=VALUE for --set, got {spec:?}").into());
+        };
+        ops.push(PropertyOp::Set {
+            key: key.to_owned(),
+            value: cli_property_value(value),
+        });
+    }
+    for key in remove {
+        ops.push(PropertyOp::Remove { key: key.clone() });
+    }
+    for spec in rename {
+        let Some((from, to)) = spec.split_once('=') else {
+            return Err(format!("expected OLD=NEW for --rename, got {spec:?}").into());
+        };
+        ops.push(PropertyOp::Rename {
+            from: from.to_owned(),
+            to: to.to_owned(),
+        });
+    }
+    Ok(ops)
+}
+
+/// The value a `--set` carries: JSON when the text parses as one JSON value, a literal string
+/// otherwise. Nothing is guessed beyond that rule, so `7` is a number, `true` a boolean, a JSON
+/// array a list — and a value that would be read back as something else can always be written
+/// quoted, as `code="7"`.
+fn cli_property_value(text: &str) -> serde_json::Value {
+    serde_json::from_str(text).unwrap_or_else(|_| serde_json::Value::String(text.to_owned()))
 }
 
 fn edit(
