@@ -199,7 +199,7 @@ class OnyxDesktopStateSnapshotsJvmTest {
         if (!Files.exists(root)) return
         val paths = Files.walk(root)
         try {
-            paths.sorted(java.util.Comparator.reverseOrder()).forEach { java.io.File(it.toString()).delete() }
+            paths.sorted(java.util.Comparator.reverseOrder()).forEach { Files.delete(it) }
         } finally {
             paths.close()
         }
