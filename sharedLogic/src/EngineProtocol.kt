@@ -209,6 +209,38 @@ data class BacklinksResult(
     override val warnings: List<String> = emptyList(),
 ) : WithWarnings
 
+/**
+ * One entry of a note's recovery history, exactly as the engine serializes it: `{index, timestamp,
+ * op}`.
+ *
+ * [index] is the position in the history with `0` the newest — the position a restore names — and
+ * [op] is the operation that produced the snapshot (`set-body`, `restore-snapshot`, `new-note`,
+ * `move`, `rename`, `delete`, `trash`), which is what the browser shows the entry was.
+ */
+@Serializable
+data class SnapshotEntry(
+    /** The position in the history, `0` the newest. */
+    val index: Int,
+    /** When the snapshot was taken, as the engine stamps it (`2026-07-13T10:15:30.123Z`). */
+    val timestamp: String,
+    /** The operation that produced the snapshot. */
+    val op: String,
+)
+
+/**
+ * `snapshots`: `{path, snapshots, warnings}`, newest first — index `0` is the newest.
+ *
+ * A note without snapshots answers an empty list, not an error: a history that has not begun is
+ * the truth about the note, not a failure to read it.
+ */
+@Serializable
+data class SnapshotsResult(
+    /** The path the note answers by, relative to the notes root. */
+    val path: String,
+    val snapshots: List<SnapshotEntry>,
+    override val warnings: List<String> = emptyList(),
+) : WithWarnings
+
 /** The `direction` filter of a `graph` request. The wire value is lowercase. */
 enum class EdgeDirection(val wire: String) {
     Incoming("incoming"),

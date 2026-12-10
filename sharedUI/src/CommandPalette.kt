@@ -111,6 +111,10 @@ internal fun commandPaletteSpecs(): List<PaletteCommandSpec> = listOf(
     PaletteCommandSpec("view.vault", "Open whole-vault view") { it.vaultOpen },
     PaletteCommandSpec("view.document", "Back to document view") { it.showingGraph },
     PaletteCommandSpec("vault.refresh", "Refresh vault") { it.vaultOpen },
+    // Obsidian ships no default chord for its vault switcher, and none is invented here: the
+    // command is menu-and-palette only, and opening it is the same menu the vault bar's glyph
+    // opens, so the two routes cannot disagree.
+    PaletteCommandSpec("vault.switch", "Switch vault") { it.vaultOpen && !it.editing },
     PaletteCommandSpec("switcher.open", "Open quick switcher", AppShortcutAction.QuickSwitcher) {
         it.vaultOpen && !it.editing
     },
@@ -152,6 +156,7 @@ internal fun OnyxDesktopState.runPaletteCommand(id: String) {
         "view.vault" -> showWholeVault()
         "view.document" -> showDocument()
         "vault.refresh" -> refresh()
+        "vault.switch" -> openVaultMenu()
         "switcher.open" -> openQuickSwitcher()
         "palette.open" -> openCommandPalette()
         "tab.close" -> closeActiveTab()

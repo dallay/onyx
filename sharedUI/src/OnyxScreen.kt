@@ -325,6 +325,9 @@ private fun VaultScreen(state: OnyxDesktopState) {
     if (state.creatingFolderParent != null) CreateFolderInDialog(state)
     if (state.moving) TreeMoveDialog(state)
     if (state.trashTarget != null) TrashConfirmDialog(state)
+    if (state.snapshotsOpen) SnapshotsDialog(state)
+    if (state.restoreTarget != null) RestoreConfirmDialog(state)
+    if (state.managingVaults) ManageVaultsDialog(state)
 }
 
 /** The window's arrangement: the list, the note and the backlinks, side by side. */
@@ -1173,10 +1176,16 @@ private fun NotePane(state: OnyxDesktopState, preview: LinkPreview, modifier: Mo
                     }
                 }
             }
-            // Renaming and trashing belong to the note on screen, whichever view of it the pane is
-            // showing, so they are not part of the document-only block above. The whole vault is not
-            // about any one note, so it offers neither.
+            // Renaming, snapshots and trashing belong to the note on screen, whichever view of it
+            // the pane is showing, so they are not part of the document-only block above. The
+            // whole vault is not about any one note, so it offers none of them.
             if (target != null && !vaultMode && !state.editing) {
+                TextButton(
+                    onClick = state::beginSnapshots,
+                    enabled = !state.busy,
+                ) {
+                    Text("Snapshots")
+                }
                 TextButton(
                     onClick = { state.beginRename(target) },
                     enabled = !state.busy,

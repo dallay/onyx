@@ -71,6 +71,8 @@ class ThrowingSurfaceJvmTest {
             "graph",
             "backlinks",
             "shared",
+            "snapshots",
+            "restoreSnapshot",
         )
     }
 }

@@ -15,6 +15,7 @@ import com.dallay.onyx.engine.NoteRef
 import com.dallay.onyx.engine.OnyxClient
 import com.dallay.onyx.engine.PropertyOperation
 import com.dallay.onyx.engine.ShowResult
+import com.dallay.onyx.engine.SnapshotEntry
 import com.dallay.onyx.engine.TreeEntry
 import com.dallay.onyx.engine.notesInPaneOrder
 import com.dallay.onyx.graphmodel.LocalNoteGraph
@@ -35,6 +36,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
@@ -300,9 +302,9 @@ enum class NotePaneMode {
  * Owns the state of the single desktop window: the start screen while no vault is open, and the
  * engine session of the vault that is.
  *
- * It holds one [OnyxClient] over the session opened by [EngineSessionFactory]. The client is created
- * by [start] and closed by [close], [closeVault] or by the next open; nothing else creates or closes
- * one.
+ * It holds one active [OnyxClient] over the session opened by [EngineSessionFactory]. The client is
+ * created by [start] and closed by [close], [closeVault] or by the next successful open; nothing
+ * else creates or closes one.
  *
  * **Recent vaults.** A vault that opens successfully is remembered through [RecentVaultsStore],
  * newest first and without duplicates, so the start screen can offer it on the next launch. Only a
@@ -753,10 +755,58 @@ class OnyxDesktopState(
     var moveNotice by mutableStateOf<String?>(null)
         private set
 
+    /** Whether the snapshot browser of the shown note is on screen. */
+    var snapshotsOpen by mutableStateOf(false)
+        private set
+
+    /**
+     * The note whose history the browser shows, by the title the query was made with.
+     *
+     * The restore names this note, so what the dialog restores is always the note the list it
+     * shows was read for — never a note the user selected after the browser opened.
+     */
+    var snapshotsNote by mutableStateOf<String?>(null)
+        private set
+
+    /** The history the last `snapshots` query answered, newest first, as the engine ordered it. */
+    var snapshotEntries by mutableStateOf<List<SnapshotEntry>>(emptyList())
+        private set
+
+    /** Whether the history is being read, so the browser shows it rather than a half of it. */
+    var snapshotsBusy by mutableStateOf(false)
+        private set
+
+    /** Why the history could not be read, already described. */
+    var snapshotsError by mutableStateOf<String?>(null)
+        private set
+
+    /** The snapshot awaiting its restore confirmation, or `null` while none is. */
+    var restoreTarget by mutableStateOf<SnapshotEntry?>(null)
+        private set
+
+    /** Whether a confirmed restore is running, so the dialog cannot send it twice. */
+    var restoreBusy by mutableStateOf(false)
+        private set
+
+    /** Why the confirmed restore was refused by the engine, already described. */
+    var restoreError by mutableStateOf<String?>(null)
+        private set
+
+    /** Whether the vault menu of the vault bar is open; the palette's command opens it too. */
+    var vaultMenuOpen by mutableStateOf(false)
+        private set
+
+    /** Whether the manage-vaults dialog is on screen. */
+    var managingVaults by mutableStateOf(false)
+        private set
+
     val isOpen: Boolean get() = openedVault != null
 
     private var client: OnyxClient? = null
     private var generation = 0
+
+    /** Bumped by every history query, so an answer for a closed browser is never published. */
+    private var snapshotsGeneration = 0
 
     /** Bumped by every graph query, so an answer for a note the user left is dropped. */
     private var graphGeneration = 0
@@ -777,8 +827,9 @@ class OnyxDesktopState(
     /**
      * Opens [vaultPath] as an engine session and lists its notes.
      *
-     * A previous session is closed first, so at most one engine process exists at a time. A missing
-     * binary, a rejected path or a dead engine ends here as [error] instead of an exception.
+     * A candidate session is prepared while the current session stays active. The current session
+     * closes only after the candidate opens successfully; a missing binary, rejected path or dead
+     * engine is reported in [error] instead of escaping as an exception.
      */
     fun openVault() {
         if (refuseWhileEditing("opening another vault")) return
@@ -882,6 +933,9 @@ class OnyxDesktopState(
         renameNotice = null
         clearExplorerForms()
         moveNotice = null
+        cancelSnapshots()
+        vaultMenuOpen = false
+        cancelManageVaults()
         clearEdit()
         clearPropertyEdit()
         clearPropertyDrafts()
@@ -962,40 +1016,33 @@ class OnyxDesktopState(
     /**
      * Opens the already-validated [vault], creating its directory first when [create] asks for it.
      *
-     * The process is started and the first `list` runs on [Dispatchers.IO], so the window stays
-     * usable while a cold engine parses the vault; the result is published only when [vault] is
-     * still the session the user wants.
+     * The candidate session's first `list` and `tree` run on [Dispatchers.IO], so the window stays
+     * usable while a cold engine parses the vault. The session is published only after both succeed
+     * and [vault] is still the session the user wants.
      */
     private fun start(vault: Path, create: Boolean) {
         val previous = client
-        client = null
-        vaultPath = vault.toString()
         val mine = begin()
         scope.launch {
-            var created: OnyxClient? = null
+            var candidate: OnyxClient? = null
+            var published = false
             try {
-                val listed = withContext(Dispatchers.IO) {
-                    previous?.close()
+                val (opened, listed, entries) = withContext(Dispatchers.IO) {
                     if (create) Files.createDirectories(vault)
-                    val opened = engine.open(vault)
-                    created = opened
-                    try {
-                        opened.list()
-                    } catch (failure: Throwable) {
-                        opened.close()
-                        created = null
-                        throw failure
-                    }
+                    val opened = engine.open(vault).also { candidate = it }
+                    val listed = opened.list()
+                    val entries = opened.tree().entries
+                    Triple(opened, listed, entries)
                 }
                 if (!isCurrent(mine)) {
-                    created?.let { stale -> withContext(Dispatchers.IO) { stale.close() } }
                     return@launch
                 }
-                client = created
+                vaultPath = vault.toString()
+                client = opened
+                published = true
                 openedVault = vault
                 notes = notesInPaneOrder(listed.notes)
-                vaultEntries = withContext(Dispatchers.IO) { created!!.tree() }.entries
-                if (!isCurrent(mine)) return@launch
+                vaultEntries = entries
                 selected = null
                 note = null
                 tabs = emptyList()
@@ -1025,11 +1072,19 @@ class OnyxDesktopState(
                         cap = MAX_RECENT_VAULTS,
                     ).map { it.toDesktopVault() },
                 )
+                previous?.let { old ->
+                    withContext(NonCancellable + Dispatchers.IO) { old.close() }
+                }
             } catch (failure: CancellationException) {
                 throw failure
             } catch (failure: Exception) {
                 if (isCurrent(mine)) error = describe(failure)
             } finally {
+                if (!published) {
+                    candidate?.let { abandoned ->
+                        withContext(NonCancellable + Dispatchers.IO) { abandoned.close() }
+                    }
+                }
                 end(mine)
             }
         }
@@ -1209,6 +1264,9 @@ class OnyxDesktopState(
             clearPropertyDrafts()
             note = null
             backlinks = emptyList()
+            // The browser shows the history of the note it was opened for: a restore it confirms
+            // names that note, so it closes rather than restoring one the pane no longer shows.
+            if (snapshotsOpen) cancelSnapshots()
         }
         backlinksError = null
         // The whole-vault picture is not about any one note: opening one from it — from the tree, a
@@ -2395,6 +2453,177 @@ class OnyxDesktopState(
     /** Drops the notice a move left behind, which is what its own dismiss control does. */
     fun dismissMoveNotice() {
         moveNotice = null
+    }
+
+    /**
+     * Opens the snapshot browser of the shown note and reads its history.
+     *
+     * The browser is refused while a draft is open, with the same sentence every other dialog
+     * uses: its restore rewrites the whole file of the note the draft belongs to, and a history
+     * read beside an unsaved draft would invite exactly that. Opening it puts the palettes away,
+     * as every other owner of the keyboard does.
+     */
+    fun beginSnapshots() {
+        if (client == null) return
+        val shown = note ?: return
+        if (refuseWhileEditing("viewing its snapshots")) return
+        closeQuickSwitcher()
+        closeCommandPalette()
+        restoreError = null
+        restoreBusy = false
+        restoreTarget = null
+        snapshotsOpen = true
+        loadSnapshots(shown.title)
+    }
+
+    /** Closes the browser and its restore confirmation without sending anything. */
+    fun cancelSnapshots() {
+        if (!snapshotsOpen && snapshotsNote == null) return
+        snapshotsGeneration += 1
+        snapshotsOpen = false
+        snapshotsNote = null
+        snapshotEntries = emptyList()
+        snapshotsBusy = false
+        snapshotsError = null
+        restoreError = null
+        restoreBusy = false
+        restoreTarget = null
+    }
+
+    /**
+     * Reads the history of [title] off the UI thread, in the engine's own order.
+     *
+     * The query carries its own generation rather than the window's, so a slow history never
+     * holds up the note it belongs to and an answer for a closed browser is dropped on its own.
+     */
+    private fun loadSnapshots(title: String) {
+        val active = client ?: return
+        snapshotsGeneration += 1
+        val mine = snapshotsGeneration
+        snapshotsNote = title
+        snapshotsBusy = true
+        snapshotsError = null
+        scope.launch {
+            try {
+                val history = withContext(Dispatchers.IO) { active.snapshots(title) }
+                if (mine != snapshotsGeneration) return@launch
+                snapshotEntries = history.snapshots
+                snapshotsBusy = false
+            } catch (failure: CancellationException) {
+                throw failure
+            } catch (failure: Exception) {
+                if (mine == snapshotsGeneration) {
+                    snapshotsError = describe(failure)
+                    snapshotsBusy = false
+                }
+            }
+        }
+    }
+
+    /**
+     * Opens the restore confirmation on [entry], the step between the click and the engine.
+     *
+     * Nothing is sent until [confirmRestore] says so: the restore rewrites the whole file —
+     * frontmatter included — so the click asks first, exactly as trashing does.
+     */
+    fun beginRestore(entry: SnapshotEntry) {
+        if (client == null) return
+        restoreError = null
+        restoreTarget = entry
+    }
+
+    /** Closes the restore confirmation without sending anything. */
+    fun cancelRestore() {
+        if (restoreTarget == null && !restoreBusy) return
+        restoreTarget = null
+        restoreBusy = false
+        restoreError = null
+    }
+
+    /**
+     * Sends the confirmed restore of [restoreTarget] and settles the note behind it.
+     *
+     * The engine rewrites the whole file — frontmatter included — so a draft open on the note is
+     * refused first, with the same sentence every other mutation of that file uses. A landed
+     * restore publishes the note the engine answered with, re-lists the vault when the frontmatter
+     * the note had changed its title or kind, and re-reads the history: the restore itself is now
+     * the newest snapshot, and the browser the user is looking at is where that shows.
+     */
+    fun confirmRestore() {
+        val active = client ?: return
+        val target = restoreTarget ?: return
+        val title = snapshotsNote ?: note?.title ?: return
+        if (refuseWhileEditing("restoring a snapshot")) return
+        restoreError = null
+        restoreBusy = true
+        val mine = begin()
+        scope.launch {
+            try {
+                val restored = withContext(Dispatchers.IO) { active.restoreSnapshot(title, target.index) }
+                if (!isCurrent(mine)) return@launch
+                note = restored
+                // The frontmatter the note had is back now, so its title or kind may have changed
+                // with it: the listing is the truth about the row the tree shows.
+                val listed = notes.firstOrNull { it.path == restored.path }
+                if (listed != null && listed != restored.note) {
+                    notes = notesInPaneOrder(withContext(Dispatchers.IO) { active.list() }.notes)
+                    if (!isCurrent(mine)) return@launch
+                    vaultEntries = withContext(Dispatchers.IO) { active.tree() }.entries
+                    if (!isCurrent(mine)) return@launch
+                }
+                val fresh = notes.firstOrNull { it.path == restored.path } ?: restored.note
+                selected = fresh
+                refreshTab(restored.path, fresh)
+                restoreTarget = null
+                restoreBusy = false
+                restoreError = null
+                // The browser is the one place the restore shows itself: the entry it just wrote
+                // is the newest one the engine answers with now.
+                loadSnapshots(restored.title)
+                if (notePaneMode == NotePaneMode.Graph) loadGraph()
+            } catch (failure: CancellationException) {
+                throw failure
+            } catch (failure: EngineRequestException) {
+                if (isCurrent(mine)) {
+                    // The engine wrote nothing; its own words are what the dialog shows.
+                    restoreError = failure.engineMessage
+                    restoreBusy = false
+                }
+            } catch (failure: Exception) {
+                if (isCurrent(mine)) {
+                    restoreError = describe(failure)
+                    restoreBusy = false
+                }
+            } finally {
+                end(mine)
+            }
+        }
+    }
+
+    /** Opens the vault menu of the vault bar — the glyph and the palette command share it. */
+    fun openVaultMenu() {
+        if (client == null) return
+        closeQuickSwitcher()
+        closeCommandPalette()
+        vaultMenuOpen = true
+    }
+
+    /** Closes the vault menu. */
+    fun closeVaultMenu() {
+        vaultMenuOpen = false
+    }
+
+    /** Opens the manage-vaults dialog over the vault screen. */
+    fun beginManageVaults() {
+        if (client == null) return
+        closeVaultMenu()
+        managingVaults = true
+    }
+
+    /** Closes the manage-vaults dialog without removing anything. */
+    fun cancelManageVaults() {
+        if (!managingVaults) return
+        managingVaults = false
     }
 
     /**

@@ -413,6 +413,47 @@ class OnyxClient(private val transport: EngineTransport) : AutoCloseable {
         json.decodeFromJsonElement(BacklinksResult.serializer(), result)
     }
 
+    /**
+     * The recovery-snapshot history of [note], newest first: the content every vault write
+     * replaced, one entry per snapshot.
+     *
+     * The engine keeps the store in the vault itself (`<vault>/.onyx/snapshots/<note-path>/`),
+     * so the history survives wherever the vault is synchronized. A note without snapshots
+     * answers an empty list, not an error, and [index] in each entry is the position a
+     * [restoreSnapshot] names — `0` the newest.
+     *
+     * @throws EngineRequestException when the note does not exist; nothing is read.
+     */
+    @Throws(EngineException::class)
+    fun snapshots(note: String): SnapshotsResult = call("snapshots", buildJsonObject {
+        put("note", note)
+    }) { result ->
+        json.decodeFromJsonElement(SnapshotsResult.serializer(), result)
+    }
+
+    /**
+     * Restores the snapshot at [index] of [note] and returns the note as it now reads.
+     *
+     * The engine rewrites the **whole** file with the snapshot's bytes — frontmatter included —
+     * which is what makes this different from [setBody], that keeps the frontmatter the note has
+     * now: a snapshot holds the full content the note had when it was taken, and restoring it
+     * gives back exactly those bytes, whatever frontmatter the note has gained or lost since.
+     * The restore goes through the normal write path, so the content it replaces is saved first
+     * as one more snapshot (`op: "restore-snapshot"`) and the restore can always be undone.
+     *
+     * The answer is the same payload [show] returns, read from the file that was just written.
+     *
+     * @throws EngineRequestException when the note does not exist or no snapshot sits at
+     *   [index]; the file is untouched in those cases.
+     */
+    @Throws(EngineException::class)
+    fun restoreSnapshot(note: String, index: Int): ShowResult = call("restore-snapshot", buildJsonObject {
+        put("note", note)
+        put("index", index)
+    }) { result ->
+        json.decodeFromJsonElement(ShowResult.serializer(), result)
+    }
+
     /** The outgoing targets [left] and [right] have in common. */
     @Throws(EngineException::class)
     fun shared(

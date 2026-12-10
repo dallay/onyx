@@ -144,6 +144,21 @@ class CommandPaletteJvmTest {
         assertEquals(ids.distinct().size, ids.size)
     }
 
+    @Test
+    fun `switching vaults is listed with a vault open and not while editing`() {
+        val open = PaletteContext(
+            vaultOpen = true,
+            editing = false,
+            hasSelection = false,
+            hasNote = false,
+            showingGraph = false,
+            hasTabs = false,
+        )
+        val command = commandPaletteSpecs().first { it.id == "vault.switch" }
+        assertTrue(command.available(open), "the switcher is a vault command")
+        assertFalse(command.available(open.copy(editing = true)), "the state refuses a switch while editing")
+    }
+
     // -- State wiring -------------------------------------------------------------------------
 
     @Test
@@ -254,6 +269,18 @@ class CommandPaletteJvmTest {
         assertFalse(state.commandPaletteOpen)
         assertEquals("", state.commandPaletteQuery)
         assertEquals(0, state.commandPaletteSelection)
+    }
+
+    @Test
+    fun `running Switch vault closes the palette and opens the vault menu`() {
+        val state = openVaultState()
+        state.openCommandPalette()
+        state.updateCommandPaletteQuery("switch vault")
+
+        state.runCommandPaletteSelection()
+
+        assertFalse(state.commandPaletteOpen)
+        assertTrue(state.vaultMenuOpen)
     }
 
     @Test
