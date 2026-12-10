@@ -4,6 +4,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.unit.Dp
 import java.nio.file.Path
 
@@ -95,6 +96,27 @@ interface HostServices {
 
     /** Hands [url] to whatever opens addresses on this platform. */
     fun openUrl(url: String)
+
+    /**
+     * Opens [path] with the platform's default handler for its type — the system's own player for
+     * an audio file, its viewer for a PDF — and answers the sentence the user reads when this host
+     * cannot open files at all, or `null` once the opening is under way.
+     *
+     * The default is the honest one: a host that does not spell an opener says so instead of doing
+     * nothing, and the embed that offered the action shows the sentence beside it.
+     */
+    fun openExternally(path: Path): String? =
+        "Opening files with another app is not available here."
+
+    /**
+     * Decodes the image at [path] as a bitmap no wider than [maxWidthPx], or `null` when this host
+     * cannot decode images or the file does not hold one.
+     *
+     * Downsampled on purpose: a huge picture must never reach memory at its full resolution just to
+     * be shown at the width of a note, so the host reads as little of the file as the answer needs.
+     * Runs on the caller's dispatcher, which the embed keeps off the frame.
+     */
+    fun decodeImage(path: Path, maxWidthPx: Int): ImageBitmap? = null
 
     /**
      * Draws [content], showing [text] on a tooltip where the platform has a hovering pointer.

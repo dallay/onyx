@@ -13,10 +13,11 @@ import com.dallay.onyx.engine.NotePropertySave
 import com.dallay.onyx.engine.NotePropertyValue
 import com.dallay.onyx.engine.NoteRef
 import com.dallay.onyx.engine.OnyxClient
+import com.dallay.onyx.engine.PropertyOperation
 import com.dallay.onyx.engine.ShowResult
-import com.dallay.onyx.engine.editableText
+import com.dallay.onyx.engine.SnapshotEntry
+import com.dallay.onyx.engine.TreeEntry
 import com.dallay.onyx.engine.notesInPaneOrder
-import com.dallay.onyx.engine.savedFrom
 import com.dallay.onyx.graphmodel.LocalNoteGraph
 import com.dallay.onyx.graphmodel.WholeVaultPicture
 import com.dallay.onyx.graphmodel.fittedPositions
@@ -35,6 +36,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
@@ -42,7 +44,10 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.JsonUnquotedLiteral
+import kotlinx.serialization.json.buildJsonArray
 import java.io.IOException
 import java.nio.file.Files
 import java.nio.file.InvalidPathException
@@ -222,22 +227,27 @@ class PropertiesRecentVaultsStore(private val file: Path) : RecentVaultsStore {
 /**
  * The Properties panel's inline editor: the row it belongs to and what is typed in it.
  *
- * One open editor covers all three edits the panel makes — changing a value, adding a key and
- * naming a new one — because they are one interaction with the same two controls. [value] is the row
- * the draft belongs to, or `null` while the key being written is a new one: a row the note already
- * has keeps its type, and a new key has none to keep.
+ * One open editor covers the four edits the panel makes — changing a value, adding a key with its
+ * type, renaming a key and naming a new one — because they are one interaction with the same two
+ * controls. [value] is the row the draft belongs to, or `null` while the key being written is a new
+ * one or while the editor is renaming: a row the note already has keeps its type, and a new key has
+ * none to keep.
  */
 data class PropertyEditor(
     /** The key of the row being edited; empty while a new key is still to be named. */
     val key: String,
     /** Whether this row is a new key rather than one the note already has. */
     val adding: Boolean,
-    /** The value the row held when the editor opened, or `null` while adding. */
+    /** The value the row held when the editor opened, or `null` while adding or renaming. */
     val value: NotePropertyValue?,
     /** What the value field holds. */
     val draft: String,
-    /** What the key field holds; only a new row's key can be typed into. */
+    /** What the key field holds; only a new row's key, or a rename, can be typed into. */
     val keyDraft: String = key,
+    /** Whether this editor renames the row's key rather than edits its value. */
+    val renaming: Boolean = false,
+    /** The type a new row is added as; its default value comes from it. */
+    val addType: PropertyType = PropertyType.Text,
 )
 
 /**
@@ -292,9 +302,9 @@ enum class NotePaneMode {
  * Owns the state of the single desktop window: the start screen while no vault is open, and the
  * engine session of the vault that is.
  *
- * It holds one [OnyxClient] over the session opened by [EngineSessionFactory]. The client is created
- * by [start] and closed by [close], [closeVault] or by the next open; nothing else creates or closes
- * one.
+ * It holds one active [OnyxClient] over the session opened by [EngineSessionFactory]. The client is
+ * created by [start] and closed by [close], [closeVault] or by the next successful open; nothing
+ * else creates or closes one.
  *
  * **Recent vaults.** A vault that opens successfully is remembered through [RecentVaultsStore],
  * newest first and without duplicates, so the start screen can offer it on the next launch. Only a
@@ -448,6 +458,18 @@ class OnyxDesktopState(
     var quickSwitcherError by mutableStateOf<String?>(null)
         private set
 
+    /** Whether the command palette is on screen. */
+    var commandPaletteOpen by mutableStateOf(false)
+        private set
+
+    /** What the user typed into the command palette; [updateCommandPaletteQuery] is the only writer. */
+    var commandPaletteQuery by mutableStateOf("")
+        private set
+
+    /** The index of the highlighted command in the palette's visible list. */
+    var commandPaletteSelection by mutableStateOf(0)
+        private set
+
     /** Bumped by every keystroke and every close, so only the current query may publish. */
     private var quickSwitcherGeneration = 0
 
@@ -558,6 +580,16 @@ class OnyxDesktopState(
      */
     var draft by mutableStateOf("")
 
+    /**
+     * The caret or selection the editor's text field reports for [draft], as `first..last`
+     * inclusive over the characters, where `first == last` is the caret.
+     *
+     * It lives beside the draft because a format command — from the keyboard or the toolbar — has
+     * to know where the user was standing, and the field reports it here so a command can answer
+     * the new text and the new caret together. [startEdit] seeds it and [clearEdit] clears it.
+     */
+    var draftSelection by mutableStateOf(0..0)
+
     /** What [startEdit] put in [draft], so an untouched editor is not reported as unsaved. */
     private var seededDraft = ""
 
@@ -577,13 +609,43 @@ class OnyxDesktopState(
     private var propertiesExpansion by mutableStateOf<Map<String, Boolean>>(emptyMap())
 
     /**
+     * The tag the notes list is filtered to, or `null` while it shows every note of the vault.
+     *
+     * Chosen from the Tags section of the notes pane ([toggleTagFilter]); choosing the tag that is
+     * already active is how the filter comes off, and [clearTagFilter] is the explicit way out.
+     * Closing the vault clears it with everything else the vault screen holds.
+     */
+    var selectedTag by mutableStateOf<String?>(null)
+        private set
+
+    /** Whether the Tags section of the notes pane is expanded; the user's choice for the session. */
+    var tagsExpanded by mutableStateOf(true)
+        private set
+
+    /** The notes the notes pane lists: every note of the vault, or only those [selectedTag] tags. */
+    val visibleNotes: List<NoteRef>
+        get() = selectedTag?.let { notesTagged(notes, it) } ?: notes
+
+    /**
      * The Properties row the inline editor is open on, or `null` when no row is being edited.
      *
-     * It is one editor for the whole panel: editing a row, adding a key and removing one are the
-     * same interaction with the same two controls, so opening a second one is not a state the panel
-     * can be in.
+     * It is one editor for the whole panel: editing a row, adding a key, renaming one and removing
+     * one are the same interaction with the same two controls, so opening a second one is not a
+     * state the panel can be in.
      */
     var propertyEditor by mutableStateOf<PropertyEditor?>(null)
+        private set
+
+    /**
+     * The rows the panel has staged and not applied yet, in the order they were staged.
+     *
+     * A staged row is a local draft — the note on disk only changes when [applyProperties] sends
+     * the rows as one `set-properties` batch and the engine accepts it. Removing a row is not
+     * staged: it writes at once, the way it always has, and takes the row's staged edits with it.
+     * The drafts belong to the note they were staged on; selecting another note, closing the vault
+     * and an applied batch all clear them.
+     */
+    var propertyDrafts by mutableStateOf<List<PropertyRowDraft>>(emptyList())
         private set
 
     /**
@@ -600,10 +662,151 @@ class OnyxDesktopState(
     var propertyBusy by mutableStateOf(false)
         private set
 
+    /**
+     * The structure of the open vault, as the engine's `tree` command answered it: every folder —
+     * empty ones included — and every `.md` file, each with its vault-relative path.
+     *
+     * It is read when the vault opens, again by [refresh], and after every mutation the explorer
+     * makes, because a create, a move or a trash is exactly when the structure changes. The rows
+     * the pane draws come from this and from [notes] together (see `vaultTreeRows`): the structure
+     * says what exists, the listing says what each note is called.
+     */
+    var vaultEntries by mutableStateOf<List<TreeEntry>>(emptyList())
+        private set
+
+    /** The vault-relative path of the note-creation form's target folder, or `null` while closed. */
+    var creatingNoteFolder by mutableStateOf<String?>(null)
+        private set
+
+    /** Whether a `new-note` request for the form on screen is running. */
+    var createNoteInBusy by mutableStateOf(false)
+        private set
+
+    /** Why the note-creation form refused the last attempt or the engine rejected it. */
+    var createNoteInError by mutableStateOf<String?>(null)
+        private set
+
+    /** The vault-relative path of the folder-creation form's parent, or `null` while closed. */
+    var creatingFolderParent by mutableStateOf<String?>(null)
+        private set
+
+    /** Whether a `new-folder` request for the form on screen is running. */
+    var createFolderBusy by mutableStateOf(false)
+        private set
+
+    /** Why the folder-creation form refused the last attempt or the engine rejected it. */
+    var createFolderError by mutableStateOf<String?>(null)
+        private set
+
+    /** Whether the tree's rename-or-move dialog is on screen. */
+    var moving by mutableStateOf(false)
+        private set
+
+    /**
+     * The vault-relative path the tree dialog is renaming or moving, or `null` while it is closed.
+     *
+     * Kept as a path rather than a free text: the dialog is seeded from this path, and the request
+     * names it, so what the user moves is always what the dialog says it is.
+     */
+    var moveTarget by mutableStateOf<String?>(null)
+        private set
+
+    /**
+     * Whether the open tree dialog renames — one name, inside the folder it is in — or moves.
+     *
+     * Both are the engine's `move` command; the mode only decides what the dialog asks for.
+     */
+    var moveRenames by mutableStateOf(false)
+        private set
+
+    /** Whether a move request is running. */
+    var moveBusy by mutableStateOf(false)
+        private set
+
+    /** Why the tree dialog refused the last attempt or the engine rejected it. */
+    var moveError by mutableStateOf<String?>(null)
+        private set
+
+    /**
+     * The vault-relative path the trash confirmation names, or `null` while it is closed.
+     *
+     * The confirmation is the one step between a click and the OS trash, and it is a dialog rather
+     * than an undo: the engine never deletes permanently, but the file leaves the vault all the
+     * same, so the click asks first.
+     */
+    var trashTarget by mutableStateOf<String?>(null)
+        private set
+
+    /** Whether a trash request is running. */
+    var trashBusy by mutableStateOf(false)
+        private set
+
+    /** Why the trash confirmation was refused by the engine, already described. */
+    var trashError by mutableStateOf<String?>(null)
+        private set
+
+    /**
+     * The quiet notice the last move left behind, or `null` before the first one.
+     *
+     * A move rewrites the `[[wikilink]]` references that resolved to what moved, so the notice is
+     * the one place that says how many: it is a strip, never a dialog, because the move already
+     * succeeded and the user is looking at the tree. A move that rewrote nothing leaves no notice.
+     */
+    var moveNotice by mutableStateOf<String?>(null)
+        private set
+
+    /** Whether the snapshot browser of the shown note is on screen. */
+    var snapshotsOpen by mutableStateOf(false)
+        private set
+
+    /**
+     * The note whose history the browser shows, by the title the query was made with.
+     *
+     * The restore names this note, so what the dialog restores is always the note the list it
+     * shows was read for — never a note the user selected after the browser opened.
+     */
+    var snapshotsNote by mutableStateOf<String?>(null)
+        private set
+
+    /** The history the last `snapshots` query answered, newest first, as the engine ordered it. */
+    var snapshotEntries by mutableStateOf<List<SnapshotEntry>>(emptyList())
+        private set
+
+    /** Whether the history is being read, so the browser shows it rather than a half of it. */
+    var snapshotsBusy by mutableStateOf(false)
+        private set
+
+    /** Why the history could not be read, already described. */
+    var snapshotsError by mutableStateOf<String?>(null)
+        private set
+
+    /** The snapshot awaiting its restore confirmation, or `null` while none is. */
+    var restoreTarget by mutableStateOf<SnapshotEntry?>(null)
+        private set
+
+    /** Whether a confirmed restore is running, so the dialog cannot send it twice. */
+    var restoreBusy by mutableStateOf(false)
+        private set
+
+    /** Why the confirmed restore was refused by the engine, already described. */
+    var restoreError by mutableStateOf<String?>(null)
+        private set
+
+    /** Whether the vault menu of the vault bar is open; the palette's command opens it too. */
+    var vaultMenuOpen by mutableStateOf(false)
+        private set
+
+    /** Whether the manage-vaults dialog is on screen. */
+    var managingVaults by mutableStateOf(false)
+        private set
+
     val isOpen: Boolean get() = openedVault != null
 
     private var client: OnyxClient? = null
     private var generation = 0
+
+    /** Bumped by every history query, so an answer for a closed browser is never published. */
+    private var snapshotsGeneration = 0
 
     /** Bumped by every graph query, so an answer for a note the user left is dropped. */
     private var graphGeneration = 0
@@ -624,8 +827,9 @@ class OnyxDesktopState(
     /**
      * Opens [vaultPath] as an engine session and lists its notes.
      *
-     * A previous session is closed first, so at most one engine process exists at a time. A missing
-     * binary, a rejected path or a dead engine ends here as [error] instead of an exception.
+     * A candidate session is prepared while the current session stays active. The current session
+     * closes only after the candidate opens successfully; a missing binary, rejected path or dead
+     * engine is reported in [error] instead of escaping as an exception.
      */
     fun openVault() {
         if (refuseWhileEditing("opening another vault")) return
@@ -711,6 +915,7 @@ class OnyxDesktopState(
         client = null
         openedVault = null
         notes = emptyList()
+        vaultEntries = emptyList()
         selected = null
         note = null
         tabs = emptyList()
@@ -718,14 +923,22 @@ class OnyxDesktopState(
         backlinksError = null
         error = null
         notePaneMode = NotePaneMode.Document
+        selectedTag = null
         clearGraph()
         clearWholeVault()
         closeQuickSwitcher()
+        closeCommandPalette()
         cancelCreate()
         cancelRename()
         renameNotice = null
+        clearExplorerForms()
+        moveNotice = null
+        cancelSnapshots()
+        vaultMenuOpen = false
+        cancelManageVaults()
         clearEdit()
         clearPropertyEdit()
+        clearPropertyDrafts()
         scope.launch {
             try {
                 withContext(Dispatchers.IO) { active?.close() }
@@ -803,38 +1016,33 @@ class OnyxDesktopState(
     /**
      * Opens the already-validated [vault], creating its directory first when [create] asks for it.
      *
-     * The process is started and the first `list` runs on [Dispatchers.IO], so the window stays
-     * usable while a cold engine parses the vault; the result is published only when [vault] is
-     * still the session the user wants.
+     * The candidate session's first `list` and `tree` run on [Dispatchers.IO], so the window stays
+     * usable while a cold engine parses the vault. The session is published only after both succeed
+     * and [vault] is still the session the user wants.
      */
     private fun start(vault: Path, create: Boolean) {
         val previous = client
-        client = null
-        vaultPath = vault.toString()
         val mine = begin()
         scope.launch {
-            var created: OnyxClient? = null
+            var candidate: OnyxClient? = null
+            var published = false
             try {
-                val listed = withContext(Dispatchers.IO) {
-                    previous?.close()
+                val (opened, listed, entries) = withContext(Dispatchers.IO) {
                     if (create) Files.createDirectories(vault)
-                    val opened = engine.open(vault)
-                    created = opened
-                    try {
-                        opened.list()
-                    } catch (failure: Throwable) {
-                        opened.close()
-                        created = null
-                        throw failure
-                    }
+                    val opened = engine.open(vault).also { candidate = it }
+                    val listed = opened.list()
+                    val entries = opened.tree().entries
+                    Triple(opened, listed, entries)
                 }
                 if (!isCurrent(mine)) {
-                    created?.let { stale -> withContext(Dispatchers.IO) { stale.close() } }
                     return@launch
                 }
-                client = created
+                vaultPath = vault.toString()
+                client = opened
+                published = true
                 openedVault = vault
                 notes = notesInPaneOrder(listed.notes)
+                vaultEntries = entries
                 selected = null
                 note = null
                 tabs = emptyList()
@@ -842,13 +1050,18 @@ class OnyxDesktopState(
                 backlinksError = null
                 error = null
                 notePaneMode = NotePaneMode.Document
+                selectedTag = null
                 clearGraph()
                 clearWholeVault()
                 clearPropertyEdit()
+                clearPropertyDrafts()
                 closeQuickSwitcher()
+                closeCommandPalette()
                 cancelCreate()
                 cancelRename()
                 renameNotice = null
+                clearExplorerForms()
+                moveNotice = null
                 // The start screen offers what actually opened, so only a live vault is recorded.
                 // The ordering, the deduplication by normalised path and the cap are the shared
                 // rules, and a vault that is already on the list keeps the name the user gave it.
@@ -859,11 +1072,19 @@ class OnyxDesktopState(
                         cap = MAX_RECENT_VAULTS,
                     ).map { it.toDesktopVault() },
                 )
+                previous?.let { old ->
+                    withContext(NonCancellable + Dispatchers.IO) { old.close() }
+                }
             } catch (failure: CancellationException) {
                 throw failure
             } catch (failure: Exception) {
                 if (isCurrent(mine)) error = describe(failure)
             } finally {
+                if (!published) {
+                    candidate?.let { abandoned ->
+                        withContext(NonCancellable + Dispatchers.IO) { abandoned.close() }
+                    }
+                }
                 end(mine)
             }
         }
@@ -994,15 +1215,23 @@ class OnyxDesktopState(
     }
 
     /**
-     * Reports that the open draft blocks [action] and returns whether the action was refused.
+     * Reports that the open draft blocks [action], reporting the sentence wherever the caller
+     * decides, and returns whether the action was refused.
      */
-    private fun refuseWhileEditing(action: String): Boolean {
+    private fun refuseWhileEditing(action: String, report: (String) -> Unit = { error = it }): Boolean {
         if (!editing) return false
         // Opening another vault or leaving this one would drop the note being edited, and with it
         // the draft.
-        error = "Save or cancel the body of ${selected?.title ?: "the note"} before $action."
+        report("Save or cancel the body of ${selected?.title ?: "the note"} before $action.")
         return true
     }
+
+    /**
+     * The Properties panel's side of the same rule: its actions are refused while a body draft is
+     * open, and the refusal is the panel's message rather than the window's banner.
+     */
+    private fun refusePropertyWhileEditing(action: String): Boolean =
+        refuseWhileEditing(action) { propertyError = it }
 
     /**
      * Selects [target] and loads its note and backlinks.
@@ -1032,8 +1261,12 @@ class OnyxDesktopState(
         if (!sameNote) {
             // The editor belongs to the row it was opened on, so another note starts with no editor.
             clearPropertyEdit()
+            clearPropertyDrafts()
             note = null
             backlinks = emptyList()
+            // The browser shows the history of the note it was opened for: a restore it confirms
+            // names that note, so it closes rather than restoring one the pane no longer shows.
+            if (snapshotsOpen) cancelSnapshots()
         }
         backlinksError = null
         // The whole-vault picture is not about any one note: opening one from it — from the tree, a
@@ -1315,35 +1548,71 @@ class OnyxDesktopState(
         propertiesExpansion = propertiesExpansion + (path to !propertiesExpanded(path, propertyCount))
     }
 
+    /** Folds the Tags section of the notes pane out, or away when it is already out. */
+    fun toggleTagsPane() {
+        tagsExpanded = !tagsExpanded
+    }
+
     /**
-     * Opens the inline editor on [property]'s row, seeded with the text that reads back as its value.
+     * Filters the notes list to [tag], or clears the filter when [tag] is the one already active.
      *
-     * A value the panel cannot carry faithfully — a nested mapping, a key with no value, a list of
-     * anything but comma-free text — opens nothing and says so instead. An editor that quietly
-     * turned a list of numbers into a list of strings would be worse than no editor at all.
+     * The filter is a view of the listing, never a new query: the state already holds every note
+     * with its tags, and the pane order is the one the list was read in.
+     */
+    fun toggleTagFilter(tag: String) {
+        if (client == null) return
+        val candidate = tag.trim()
+        if (candidate.isEmpty()) return
+        selectedTag = if (selectedTag.equals(candidate, ignoreCase = true)) null else candidate
+    }
+
+    /** Clears the tag filter, showing every note of the vault again. */
+    fun clearTagFilter() {
+        selectedTag = null
+    }
+
+    /**
+     * The rows the pane draws for the shown note: the note's frontmatter with the panel's staged
+     * rows over it.
+     *
+     * A staged row replaces its original in place — renamed or not — and the rows added in this
+     * draft come last. This is the preview of what [applyProperties] would write, and it is what
+     * the panel's rows are read from, so an editor reopens on the staged value and the user never
+     * has to guess which half of an edit is on disk and which is only on screen.
+     */
+    val displayedProperties: List<NoteProperty>
+        get() = applyPropertyDrafts(note?.properties.orEmpty(), propertyDrafts)
+
+    /**
+     * Opens the inline editor on [property]'s row, seeded with the text that reads back as its
+     * value — the value the preview shows, which is the staged one when the row has one.
+     *
+     * A value the panel cannot carry faithfully — a nested mapping — opens nothing and says so
+     * instead. An editor that quietly turned a mapping into text would be worse than no editor at
+     * all. A row that is a checkbox is not edited here: its control toggles it directly.
      */
     fun beginPropertyEdit(property: NoteProperty) {
-        val editable = property.value.editableText
-        if (editable == null) {
+        if (refusePropertyWhileEditing("editing its properties")) return
+        val text = propertyDraftText(property.value)
+        if (text == null) {
             propertyEditor = null
             propertyError = "This value cannot be edited here without changing what it is."
             return
         }
         propertyError = null
-        propertyBusy = false
         propertyEditor = PropertyEditor(
             key = property.key,
             adding = false,
             value = property.value,
-            draft = editable,
+            draft = text,
         )
     }
 
-    /** Opens the editor on a new row: an empty key and an empty value, and nothing sent yet. */
+    /** Opens the editor on a new row: an empty key, the type to add it as, and nothing staged yet. */
     fun beginPropertyAdd() {
+        if (refusePropertyWhileEditing("adding a property")) return
         if (client == null) return
         propertyError = null
-        propertyBusy = false
         propertyEditor = PropertyEditor(key = "", adding = true, value = null, draft = "")
     }
 
@@ -1353,66 +1622,255 @@ class OnyxDesktopState(
         propertyEditor = editor.copy(draft = text)
     }
 
-    /** Replaces the key of the row being added; a row the note already has keeps its own name. */
+    /** Replaces the key of the row being added, or of the rename in progress. */
     fun updatePropertyKeyDraft(text: String) {
         val editor = propertyEditor ?: return
-        if (!editor.adding) return
+        if (!editor.adding && !editor.renaming) return
         propertyEditor = editor.copy(keyDraft = text)
     }
 
-    /** Closes the open editor without sending anything, which is how a cancelled edit is undone. */
+    /** Replaces the type a new row is being added as; its default value comes from the type. */
+    fun updatePropertyAddType(type: PropertyType) {
+        val editor = propertyEditor ?: return
+        if (!editor.adding) return
+        propertyEditor = editor.copy(addType = type)
+    }
+
+    /** Closes the open editor without staging anything, which is how a cancelled edit is undone. */
     fun cancelPropertyEdit() {
         if (propertyEditor == null && propertyError == null) return
         clearPropertyEdit()
     }
 
     /**
-     * Sends the open row with `set-property` and shows the note the engine answers with.
+     * Stages the open row's draft, or a new row with its key and the default value of its type.
      *
-     * Two refusals happen here, before any request: a row with no usable key name, and a draft that
-     * does not fit its row's own type — a number row only takes a number, a boolean row `true` or
-     * `false`. Both are the panel's sentences in [propertyError] and nothing is sent. A new key has
-     * no type to keep, so its value is written as text.
+     * Two refusals happen here, before anything is staged: a row with no usable key name, and a
+     * draft that does not fit its row's own type — a number row only takes a number, a checkbox row
+     * `true` or `false`. Both are the panel's sentences in [propertyError], the editor stays open
+     * and nothing is staged. The row's own type decides, never the shape of the text.
      *
-     * The answer is the file as it now reads, so the row shows what the engine wrote rather than an
-     * optimistic guess, and a refusal leaves every value on screen exactly as it was while the
-     * engine's own message goes in the panel.
+     * Nothing is sent: the staged row joins [propertyDrafts] and the preview shows it, until
+     * [applyProperties] hands the batch to the engine in one call.
      */
-    fun saveProperty() {
-        val active = client ?: return
+    fun stageProperty() {
         val editor = propertyEditor ?: return
-        val shown = note ?: return
-        val key = (if (editor.adding) editor.keyDraft else editor.key).trim()
+        if (editor.adding) {
+            stageAddedProperty(editor)
+            return
+        }
+        if (editor.renaming) return
+        val displayed = displayedProperties.firstOrNull { it.key == editor.key } ?: return
+        when (val staged = stagedPropertyValue(propertyTypeOf(displayed.value), displayed.value, editor.draft)) {
+            is NotePropertySave.Refused -> {
+                // The editor stays open with the draft in it, so the value is not retyped.
+                propertyError = staged.message
+            }
+
+            is NotePropertySave.Value -> {
+                propertyError = null
+                stagePropertyValue(editor.key, staged.json)
+                clearPropertyEdit()
+            }
+        }
+    }
+
+    /** Stages the new row the adding editor holds: its key, and the default value of its type. */
+    private fun stageAddedProperty(editor: PropertyEditor) {
+        val key = editor.keyDraft.trim()
         if (key.isEmpty()) {
             propertyError = "A property needs a key."
             return
         }
-        val value = if (editor.adding) {
-            JsonPrimitive(editor.draft)
-        } else {
-            when (val saved = editor.value?.savedFrom(editor.draft)) {
-                null -> return
-                is NotePropertySave.Refused -> {
-                    propertyError = saved.message
-                    return
-                }
-                is NotePropertySave.Value -> saved.json
-            }
+        if (displayedProperties.any { it.key == key }) {
+            propertyError = "A property named $key is already on this note."
+            return
         }
         propertyError = null
-        propertyBusy = true
-        launchProperty(active) { client -> client.setProperty(shown.title, key, value) }
+        propertyDrafts = propertyDrafts + PropertyRowDraft(
+            originalKey = null,
+            key = key,
+            value = defaultStagedValue(editor.addType),
+        )
+        clearPropertyEdit()
     }
 
-    /** Removes the row [key] from the shown note with `set-property` and shows what the engine answers. */
+    /** The value a newly added row starts with, so the batch can write it before it is edited. */
+    private fun defaultStagedValue(type: PropertyType): JsonElement = when (type) {
+        PropertyType.Text -> JsonPrimitive("")
+        PropertyType.Number -> JsonUnquotedLiteral("0")
+        PropertyType.Checkbox -> JsonPrimitive(false)
+        PropertyType.List -> buildJsonArray { }
+    }
+
+    /** Opens the editor on [key]'s name: the row's value is untouched, only the key is typed. */
+    fun beginPropertyRename(key: String) {
+        if (refusePropertyWhileEditing("renaming it")) return
+        if (client == null) return
+        if (key.isBlank()) return
+        propertyError = null
+        propertyEditor = PropertyEditor(
+            key = key,
+            adding = false,
+            renaming = true,
+            value = null,
+            draft = "",
+            keyDraft = key,
+        )
+    }
+
+    /**
+     * Stages the rename the open editor holds: the row keeps its value and takes the new name.
+     *
+     * A rename onto the name the row already has stages nothing and closes the editor; a blank one
+     * is refused in [propertyError]. A name another row already carries is not refused here — the
+     * engine refuses the batch and the panel shows its words verbatim, which is the one rule both
+     * surfaces share.
+     */
+    fun stagePropertyRename() {
+        val editor = propertyEditor ?: return
+        if (!editor.renaming) return
+        val to = editor.keyDraft.trim()
+        if (to.isEmpty()) {
+            propertyError = "A property needs a key."
+            return
+        }
+        if (to == editor.key) {
+            clearPropertyEdit()
+            return
+        }
+        propertyError = null
+        val staged = stagedRow(editor.key)
+        if (staged != null) {
+            propertyDrafts = propertyDrafts.map { row ->
+                if (row === staged) row.copy(key = to) else row
+            }
+        } else {
+            val displayed = displayedProperties.firstOrNull { it.key == editor.key } ?: return
+            propertyDrafts = propertyDrafts + PropertyRowDraft(
+                originalKey = originalKeyOf(editor.key),
+                key = to,
+                value = displayed.value.toStagedJson(),
+            )
+        }
+        clearPropertyEdit()
+    }
+
+    /**
+     * Toggles the checkbox of [key]'s row: the flipped boolean joins the draft, and Apply sends it.
+     *
+     * Only a row whose value is a boolean can be toggled; anything else is refused with the panel's
+     * sentence rather than converted in silence.
+     */
+    fun togglePropertyCheckbox(key: String) {
+        if (refusePropertyWhileEditing("toggling it")) return
+        if (client == null) return
+        val displayed = displayedProperties.firstOrNull { it.key == key } ?: return
+        val bool = displayed.value as? NotePropertyValue.Bool
+        if (bool == null) {
+            propertyError = "Only a true or false property can be toggled."
+            return
+        }
+        propertyError = null
+        stagePropertyValue(key, JsonPrimitive(!bool.value))
+    }
+
+    /**
+     * Stages [key]'s row as [to]: the value the preview shows is converted, or the refusal is the
+     * panel's sentence and nothing is staged.
+     */
+    fun changePropertyType(key: String, to: PropertyType) {
+        if (refusePropertyWhileEditing("changing its type")) return
+        if (client == null) return
+        val displayed = displayedProperties.firstOrNull { it.key == key } ?: return
+        when (val converted = convertedPropertyValue(displayed.value, to)) {
+            is NotePropertySave.Refused -> propertyError = converted.message
+            is NotePropertySave.Value -> {
+                propertyError = null
+                stagePropertyValue(key, converted.json)
+            }
+        }
+    }
+
+    /** Clears the staged rows without sending anything, which is how a discarded draft is undone. */
+    fun discardPropertyDrafts() {
+        if (propertyDrafts.isEmpty()) return
+        propertyDrafts = emptyList()
+        propertyError = null
+    }
+
+    /**
+     * Sends the staged rows to the engine as one `set-properties` batch and shows the note it
+     * answers with.
+     *
+     * The batch is the one the op builder derives from the staged rows — no duplicate set, no set
+     * left behind on a renamed key — and a batch with nothing to write sends nothing. A refusal is
+     * the engine's own message, verbatim in [propertyError]: the engine validates the batch
+     * atomically and writes nothing when it refuses, so the staged rows stay exactly as they were
+     * for the user to fix. A landed batch is cleared, and the note on screen is the file as the
+     * engine just wrote it.
+     */
+    fun applyProperties() {
+        val active = client ?: return
+        val shown = note ?: return
+        if (refusePropertyWhileEditing("applying its properties")) return
+        val ops = buildPropertyOps(shown.properties, propertyDrafts)
+        if (ops.isEmpty()) return
+        propertyError = null
+        propertyBusy = true
+        val mine = begin()
+        scope.launch {
+            try {
+                val saved = withContext(Dispatchers.IO) { active.setProperties(shown.title, ops) }
+                if (!isCurrent(mine)) return@launch
+                note = saved
+                val listed = notes.firstOrNull { it.path == saved.path }
+                if (listed != null && listed != saved.note) {
+                    notes = notesInPaneOrder(withContext(Dispatchers.IO) { active.list() }.notes)
+                    if (!isCurrent(mine)) return@launch
+                }
+                val fresh = notes.firstOrNull { it.path == saved.path } ?: saved.note
+                selected = fresh
+                refreshTab(saved.path, fresh)
+                propertyDrafts = emptyList()
+                propertyEditor = null
+                propertyError = null
+                propertyBusy = false
+                // The graph is the pane's other view of the same note, so its labels follow.
+                if (notePaneMode == NotePaneMode.Graph) loadGraph()
+            } catch (failure: CancellationException) {
+                throw failure
+            } catch (failure: EngineRequestException) {
+                if (isCurrent(mine)) {
+                    // The engine wrote nothing; its own words are what the panel shows.
+                    propertyError = failure.engineMessage
+                    propertyBusy = false
+                }
+            } catch (failure: Exception) {
+                if (isCurrent(mine)) {
+                    propertyError = describe(failure)
+                    propertyBusy = false
+                }
+            } finally {
+                end(mine)
+            }
+        }
+    }
+
+    /** Removes the row [key] from the shown note at once, and its staged edits go with it. */
     fun removeProperty(key: String) {
         val active = client ?: return
         val shown = note ?: return
+        if (refusePropertyWhileEditing("removing a property")) return
         if (key.isBlank()) {
             propertyError = "A property needs a key."
             return
         }
         propertyError = null
+        propertyDrafts = propertyDrafts.filterNot { it.originalKey == key || it.key == key }
+        // A row that was only added in this draft has no entry in the file to remove: dropping its
+        // staged row is the whole removal, and no request is sent.
+        if (shown.properties.none { it.key == key }) return
         propertyBusy = true
         launchProperty(active) { client -> client.removeProperty(shown.title, key) }
     }
@@ -1465,6 +1923,38 @@ class OnyxDesktopState(
         propertyBusy = false
     }
 
+    /** The staged row the panel's [key] names, by the name it carries now or by its original. */
+    private fun stagedRow(key: String): PropertyRowDraft? =
+        propertyDrafts.firstOrNull { it.originalKey == key || (it.originalKey == null && it.key == key) }
+
+    /** The key the row named [key] in the note's frontmatter, or `null` when the row was added here. */
+    private fun originalKeyOf(key: String): String? =
+        note?.properties?.firstOrNull { it.key == key }?.key
+
+    /**
+     * Stages [value] for the row the preview names [key]: an already staged row takes the value,
+     * and a row that has none starts one, remembering which frontmatter key it came from.
+     */
+    private fun stagePropertyValue(key: String, value: JsonElement) {
+        val staged = stagedRow(key)
+        if (staged != null) {
+            propertyDrafts = propertyDrafts.map { row ->
+                if (row === staged) row.copy(value = value) else row
+            }
+            return
+        }
+        propertyDrafts = propertyDrafts + PropertyRowDraft(
+            originalKey = originalKeyOf(key),
+            key = key,
+            value = value,
+        )
+    }
+
+    /** Forgets the staged rows; they belong to the note they were staged on, and it is gone. */
+    private fun clearPropertyDrafts() {
+        propertyDrafts = emptyList()
+    }
+
     /**
      * Moves the active tab [delta] places along [tabs], wrapping at either end.
      *
@@ -1497,6 +1987,7 @@ class OnyxDesktopState(
         clearGraph()
         clearEdit()
         clearPropertyEdit()
+        clearPropertyDrafts()
     }
 
     /**
@@ -1522,6 +2013,10 @@ class OnyxDesktopState(
             val listed = withContext(Dispatchers.IO) { active.list() }
             if (!isCurrent(mine)) return@launchQuery
             notes = notesInPaneOrder(listed.notes)
+            // The structure is what the explorer draws, and a refresh is the way files that were
+            // created, moved or trashed outside the app reach it.
+            vaultEntries = withContext(Dispatchers.IO) { active.tree() }.entries
+            if (!isCurrent(mine)) return@launchQuery
             val target = current ?: return@launchQuery
             // The file may have been retitled on disk; the fresh list is the source of truth.
             val fresh = notes.firstOrNull { it.path == target.path }
@@ -1549,6 +2044,7 @@ class OnyxDesktopState(
         draft = noteBody(shown.source)
         seededDraft = draft
         editedPath = shown.path
+        draftSelection = 0..0
         editing = true
     }
 
@@ -1591,6 +2087,38 @@ class OnyxDesktopState(
     }
 
     /**
+     * Toggles the task checkbox on one line of the shown note's body — the one write a rendered
+     * checkbox makes.
+     *
+     * The click names the line the item was rendered from ([MarkdownListItem.line]); the toggle
+     * edits exactly that line's `[ ]`↔`[x]` and sends the whole body through the same engine
+     * `set-body` path the editor's save uses, so the frontmatter — which the body never carries —
+     * stays byte-identical, and the note on screen is refreshed from the engine's answer.
+     *
+     * **When the note is not editable.** A click is refused while the editor holds a draft of the
+     * note (the draft owns the body), when no vault is open or no note is shown, and when the line
+     * the click names is not a task in the body as the engine last read it — which is what a click
+     * on a stale render, or on a note whose body changed underneath it, is.
+     */
+    fun toggleTaskCheckbox(line: Int) {
+        val active = client ?: return
+        val shown = note ?: return
+        if (editing) return
+        val body = noteBody(shown.source)
+        val updated = toggleTaskCheckboxLine(body, line) ?: return
+        launchQuery { active, mine ->
+            val saved = withContext(Dispatchers.IO) { active.setBody(shown.title, updated) }
+            if (!isCurrent(mine)) return@launchQuery
+            note = saved
+            // A note retitled on disk is listed under its new title; the list stays the truth.
+            val fresh = notes.firstOrNull { it.path == saved.path } ?: saved.note
+            selected = fresh
+            refreshTab(saved.path, fresh)
+            if (notePaneMode == NotePaneMode.Graph) loadGraph()
+        }
+    }
+
+    /**
      * The type the create form starts on: the kind this vault uses most, or `Note` when it is not
      * clear.
      *
@@ -1616,6 +2144,7 @@ class OnyxDesktopState(
         if (refuseWhileEditing("creating a note")) return
         // The form and the palette both own the keyboard, so opening one puts the other away.
         closeQuickSwitcher()
+        closeCommandPalette()
         createError = null
         createBusy = false
         creating = true
@@ -1703,6 +2232,7 @@ class OnyxDesktopState(
         if (refuseWhileEditing("renaming it")) return
         // The palette and the two forms all own the keyboard, so opening one puts the others away.
         closeQuickSwitcher()
+        closeCommandPalette()
         cancelCreate()
         renameError = null
         renameBusy = false
@@ -1758,6 +2288,10 @@ class OnyxDesktopState(
                 val listed = withContext(Dispatchers.IO) { active.list() }
                 if (!isCurrent(mine)) return@launch
                 notes = notesInPaneOrder(listed.notes)
+                // A rename is a path change, so the structure is re-read with the listing: the row
+                // the note had must not outlive it.
+                vaultEntries = withContext(Dispatchers.IO) { active.tree() }.entries
+                if (!isCurrent(mine)) return@launch
                 val fresh = notes.firstOrNull { it.path == renamed.path } ?: renamed.note
                 // The file moved: the tab is the one that held the old path, and it keeps its place.
                 val previous = renamed.previousPath ?: target.path
@@ -1843,10 +2377,672 @@ class OnyxDesktopState(
         selected?.let(::delete)
     }
 
+    /**
+     * Closes every explorer form and its busy and error state, without touching anything else.
+     *
+     * Opening a vault, closing it and leaving one form for another all reach here, so the five
+     * forms cannot be on screen at once and a closed vault cannot leave a form behind.
+     */
+    private fun clearExplorerForms() {
+        creatingNoteFolder = null
+        createNoteInBusy = false
+        createNoteInError = null
+        creatingFolderParent = null
+        createFolderBusy = false
+        createFolderError = null
+        moving = false
+        moveTarget = null
+        moveRenames = false
+        moveBusy = false
+        moveError = null
+        trashTarget = null
+        trashBusy = false
+        trashError = null
+    }
+
+    /** Opens the note-creation form on [folder]; an empty string is the vault root. */
+    fun beginCreateNoteIn(folder: String) {
+        if (client == null) return
+        if (refuseWhileEditing("creating a note")) return
+        // The five forms all own the keyboard, so opening one puts the others away.
+        closeQuickSwitcher()
+        closeCommandPalette()
+        cancelCreate()
+        cancelCreateFolderIn()
+        cancelTreeMove()
+        cancelTrash()
+        createNoteInError = null
+        createNoteInBusy = false
+        creatingNoteFolder = folder
+    }
+
+    /** Closes the note-creation form without sending anything. */
+    fun cancelCreateNoteIn() {
+        if (creatingNoteFolder == null) return
+        creatingNoteFolder = null
+        createNoteInBusy = false
+        createNoteInError = null
+    }
+
+    /** Closes the folder-creation form without sending anything. */
+    fun cancelCreateFolderIn() {
+        if (creatingFolderParent == null) return
+        creatingFolderParent = null
+        createFolderBusy = false
+        createFolderError = null
+    }
+
+    /** Closes the tree's rename-or-move dialog without sending anything. */
+    fun cancelTreeMove() {
+        if (!moving && moveTarget == null) return
+        moving = false
+        moveTarget = null
+        moveRenames = false
+        moveBusy = false
+        moveError = null
+    }
+
+    /** Closes the trash confirmation without sending anything. */
+    fun cancelTrash() {
+        if (trashTarget == null) return
+        trashTarget = null
+        trashBusy = false
+        trashError = null
+    }
+
+    /** Drops the notice a move left behind, which is what its own dismiss control does. */
+    fun dismissMoveNotice() {
+        moveNotice = null
+    }
+
+    /**
+     * Opens the snapshot browser of the shown note and reads its history.
+     *
+     * The browser is refused while a draft is open, with the same sentence every other dialog
+     * uses: its restore rewrites the whole file of the note the draft belongs to, and a history
+     * read beside an unsaved draft would invite exactly that. Opening it puts the palettes away,
+     * as every other owner of the keyboard does.
+     */
+    fun beginSnapshots() {
+        if (client == null) return
+        val shown = note ?: return
+        if (refuseWhileEditing("viewing its snapshots")) return
+        closeQuickSwitcher()
+        closeCommandPalette()
+        restoreError = null
+        restoreBusy = false
+        restoreTarget = null
+        snapshotsOpen = true
+        loadSnapshots(shown.title)
+    }
+
+    /** Closes the browser and its restore confirmation without sending anything. */
+    fun cancelSnapshots() {
+        if (!snapshotsOpen && snapshotsNote == null) return
+        snapshotsGeneration += 1
+        snapshotsOpen = false
+        snapshotsNote = null
+        snapshotEntries = emptyList()
+        snapshotsBusy = false
+        snapshotsError = null
+        restoreError = null
+        restoreBusy = false
+        restoreTarget = null
+    }
+
+    /**
+     * Reads the history of [title] off the UI thread, in the engine's own order.
+     *
+     * The query carries its own generation rather than the window's, so a slow history never
+     * holds up the note it belongs to and an answer for a closed browser is dropped on its own.
+     */
+    private fun loadSnapshots(title: String) {
+        val active = client ?: return
+        snapshotsGeneration += 1
+        val mine = snapshotsGeneration
+        snapshotsNote = title
+        snapshotsBusy = true
+        snapshotsError = null
+        scope.launch {
+            try {
+                val history = withContext(Dispatchers.IO) { active.snapshots(title) }
+                if (mine != snapshotsGeneration) return@launch
+                snapshotEntries = history.snapshots
+                snapshotsBusy = false
+            } catch (failure: CancellationException) {
+                throw failure
+            } catch (failure: Exception) {
+                if (mine == snapshotsGeneration) {
+                    snapshotsError = describe(failure)
+                    snapshotsBusy = false
+                }
+            }
+        }
+    }
+
+    /**
+     * Opens the restore confirmation on [entry], the step between the click and the engine.
+     *
+     * Nothing is sent until [confirmRestore] says so: the restore rewrites the whole file —
+     * frontmatter included — so the click asks first, exactly as trashing does.
+     */
+    fun beginRestore(entry: SnapshotEntry) {
+        if (client == null) return
+        restoreError = null
+        restoreTarget = entry
+    }
+
+    /** Closes the restore confirmation without sending anything. */
+    fun cancelRestore() {
+        if (restoreTarget == null && !restoreBusy) return
+        restoreTarget = null
+        restoreBusy = false
+        restoreError = null
+    }
+
+    /**
+     * Sends the confirmed restore of [restoreTarget] and settles the note behind it.
+     *
+     * The engine rewrites the whole file — frontmatter included — so a draft open on the note is
+     * refused first, with the same sentence every other mutation of that file uses. A landed
+     * restore publishes the note the engine answered with, re-lists the vault when the frontmatter
+     * the note had changed its title or kind, and re-reads the history: the restore itself is now
+     * the newest snapshot, and the browser the user is looking at is where that shows.
+     */
+    fun confirmRestore() {
+        val active = client ?: return
+        val target = restoreTarget ?: return
+        val title = snapshotsNote ?: note?.title ?: return
+        if (refuseWhileEditing("restoring a snapshot")) return
+        restoreError = null
+        restoreBusy = true
+        val mine = begin()
+        scope.launch {
+            try {
+                val restored = withContext(Dispatchers.IO) { active.restoreSnapshot(title, target.index) }
+                if (!isCurrent(mine)) return@launch
+                note = restored
+                // The frontmatter the note had is back now, so its title or kind may have changed
+                // with it: the listing is the truth about the row the tree shows.
+                val listed = notes.firstOrNull { it.path == restored.path }
+                if (listed != null && listed != restored.note) {
+                    notes = notesInPaneOrder(withContext(Dispatchers.IO) { active.list() }.notes)
+                    if (!isCurrent(mine)) return@launch
+                    vaultEntries = withContext(Dispatchers.IO) { active.tree() }.entries
+                    if (!isCurrent(mine)) return@launch
+                }
+                val fresh = notes.firstOrNull { it.path == restored.path } ?: restored.note
+                selected = fresh
+                refreshTab(restored.path, fresh)
+                restoreTarget = null
+                restoreBusy = false
+                restoreError = null
+                // The browser is the one place the restore shows itself: the entry it just wrote
+                // is the newest one the engine answers with now.
+                loadSnapshots(restored.title)
+                if (notePaneMode == NotePaneMode.Graph) loadGraph()
+            } catch (failure: CancellationException) {
+                throw failure
+            } catch (failure: EngineRequestException) {
+                if (isCurrent(mine)) {
+                    // The engine wrote nothing; its own words are what the dialog shows.
+                    restoreError = failure.engineMessage
+                    restoreBusy = false
+                }
+            } catch (failure: Exception) {
+                if (isCurrent(mine)) {
+                    restoreError = describe(failure)
+                    restoreBusy = false
+                }
+            } finally {
+                end(mine)
+            }
+        }
+    }
+
+    /** Opens the vault menu of the vault bar — the glyph and the palette command share it. */
+    fun openVaultMenu() {
+        if (client == null) return
+        closeQuickSwitcher()
+        closeCommandPalette()
+        vaultMenuOpen = true
+    }
+
+    /** Closes the vault menu. */
+    fun closeVaultMenu() {
+        vaultMenuOpen = false
+    }
+
+    /** Opens the manage-vaults dialog over the vault screen. */
+    fun beginManageVaults() {
+        if (client == null) return
+        closeVaultMenu()
+        managingVaults = true
+    }
+
+    /** Closes the manage-vaults dialog without removing anything. */
+    fun cancelManageVaults() {
+        if (!managingVaults) return
+        managingVaults = false
+    }
+
+    /**
+     * Creates an empty note named [name] inside [creatingNoteFolder] with `new-note` and opens it.
+     *
+     * The name is turned into the path the command takes: the form's folder in front, and the
+     * `.md` the note needs appended when the user did not type it — a name the user wrote as
+     * `plan.md` reaches the engine exactly as it was typed. The engine creates the folders the
+     * path names and answers with the file as it reads, so the new note is opened from the
+     * engine's own text and the structure and the listing are refreshed behind it.
+     *
+     * A blank name is refused here, before any request. A path a file already occupies, a folder
+     * that would climb out of the notes root and every other refusal are the engine's own words in
+     * [createNoteInError], with the form left open so the name is not retyped.
+     */
+    fun createNoteIn(name: String) {
+        val active = client ?: return
+        val folder = creatingNoteFolder ?: return
+        if (refuseWhileEditing("creating a note")) return
+        val trimmed = name.trim()
+        if (trimmed.isEmpty()) {
+            createNoteInError = "A note needs a name."
+            return
+        }
+        val fileName = if (trimmed.endsWith(".md")) trimmed else "$trimmed.md"
+        val path = if (folder.isEmpty()) fileName else "$folder/$fileName"
+        createNoteInError = null
+        createNoteInBusy = true
+        val mine = begin()
+        scope.launch {
+            try {
+                val created = withContext(Dispatchers.IO) { active.newNote(path) }
+                if (!isCurrent(mine)) return@launch
+                settleAfterMutation(active, mine)
+                if (!isCurrent(mine)) return@launch
+                val fresh = notes.firstOrNull { it.path == created.path } ?: created.note
+                tabs = tabs.filterNot { it.path == fresh.path } + fresh
+                selected = fresh
+                note = created
+                // A note that did not exist a moment ago cannot have backlinks yet.
+                backlinks = emptyList()
+                backlinksError = null
+                creatingNoteFolder = null
+                createNoteInBusy = false
+                createNoteInError = null
+                // The pane keeps its view: a create from the graph replaces what it is centred on.
+                if (notePaneMode == NotePaneMode.Graph) loadGraph()
+            } catch (failure: CancellationException) {
+                throw failure
+            } catch (failure: Exception) {
+                if (isCurrent(mine)) {
+                    createNoteInError = describe(failure)
+                    createNoteInBusy = false
+                }
+            } finally {
+                end(mine)
+            }
+        }
+    }
+
+    /** Opens the folder-creation form on [parent]; an empty string is the vault root. */
+    fun beginCreateFolderIn(parent: String) {
+        if (client == null) return
+        if (refuseWhileEditing("creating a folder")) return
+        closeQuickSwitcher()
+        closeCommandPalette()
+        cancelCreate()
+        cancelCreateNoteIn()
+        cancelTreeMove()
+        cancelTrash()
+        createFolderError = null
+        createFolderBusy = false
+        creatingFolderParent = parent
+    }
+
+    /**
+     * Creates a folder named [name] inside [creatingFolderParent] with `new-folder`.
+     *
+     * The engine creates the folders the path names, above the last one too, and the structure is
+     * refreshed so the new folder is on screen at once: an empty folder is a place to create a
+     * note, which is why it is part of the tree at all. Nothing else changes — no note is selected
+     * or read — and a refusal is the engine's own words in [createFolderError] with the form left
+     * open.
+     */
+    fun createFolderIn(name: String) {
+        val active = client ?: return
+        val parent = creatingFolderParent ?: return
+        if (refuseWhileEditing("creating a folder")) return
+        val trimmed = name.trim()
+        if (trimmed.isEmpty()) {
+            createFolderError = "A folder needs a name."
+            return
+        }
+        val path = if (parent.isEmpty()) trimmed else "$parent/$trimmed"
+        createFolderError = null
+        createFolderBusy = true
+        val mine = begin()
+        scope.launch {
+            try {
+                withContext(Dispatchers.IO) { active.newFolder(path) }
+                if (!isCurrent(mine)) return@launch
+                settleAfterMutation(active, mine)
+                if (!isCurrent(mine)) return@launch
+                creatingFolderParent = null
+                createFolderBusy = false
+                createFolderError = null
+            } catch (failure: CancellationException) {
+                throw failure
+            } catch (failure: Exception) {
+                if (isCurrent(mine)) {
+                    createFolderError = describe(failure)
+                    createFolderBusy = false
+                }
+            } finally {
+                end(mine)
+            }
+        }
+    }
+
+    /**
+     * Opens the tree's dialog on [target] in its rename mode: one name, inside the folder it is in.
+     *
+     * [target] is the vault-relative path of a note or a folder; the dialog is seeded with the
+     * path's own name. Renaming is a move within the folder, so it is the same command the move is,
+     * and the engine rewrites the links that resolved here either way.
+     */
+    fun beginTreeRename(target: String) {
+        beginTreeMoveOn(target, renames = true)
+    }
+
+    /**
+     * Opens the tree's dialog on [target] in its move mode: a destination folder, with the name it
+     * already has.
+     *
+     * The dialog is the way a move happens here, rather than a drag: one field the destination
+     * folder is typed into — empty for the vault root — is the interaction a test can pin and a
+     * keyboard can drive, and the engine's own refusals — an occupied destination, a path that
+     * climbs out of the notes root — come back as words in it instead of as a drag that quietly
+     * did nothing.
+     */
+    fun beginTreeMove(target: String) {
+        beginTreeMoveOn(target, renames = false)
+    }
+
+    private fun beginTreeMoveOn(target: String, renames: Boolean) {
+        if (client == null) return
+        closeQuickSwitcher()
+        closeCommandPalette()
+        cancelCreate()
+        cancelCreateNoteIn()
+        cancelCreateFolderIn()
+        cancelTrash()
+        moveError = null
+        moveBusy = false
+        moveTarget = target
+        moveRenames = renames
+        moving = true
+    }
+
+    /**
+     * Renames the dialog's target to [name]: a move within the folder it is in.
+     *
+     * A note keeps its `.md`: a name without it is refused here, before any request, because a
+     * note the indexer can no longer see is not a rename. The structure and the listing are
+     * refreshed afterwards, and the tab and the selection follow the note to its new path.
+     */
+    fun commitTreeRename(name: String) {
+        val from = moveTarget ?: return
+        val trimmed = name.trim()
+        if (trimmed.isEmpty()) {
+            moveError = "A name cannot be empty."
+            return
+        }
+        val parent = from.substringBeforeLast('/', missingDelimiterValue = "")
+        val newPath = if (parent.isEmpty()) trimmed else "$parent/$trimmed"
+        if (from.endsWith(".md") && !newPath.endsWith(".md")) {
+            moveError = "A note's name ends with .md."
+            return
+        }
+        commitTreeMoveTo(newPath)
+    }
+
+    /**
+     * Moves the dialog's target into [destinationFolder], keeping the name it has.
+     *
+     * An empty destination is the vault root. The path is composed here and refused only by the
+     * engine when it cannot be made — an occupied destination, a path outside the notes root — so
+     * the dialog's words are always the engine's reasons.
+     */
+    fun commitTreeMove(destinationFolder: String) {
+        val from = moveTarget ?: return
+        val destination = destinationFolder.trim().trim('/')
+        val name = from.substringAfterLast('/')
+        val newPath = if (destination.isEmpty()) name else "$destination/$name"
+        commitTreeMoveTo(newPath)
+    }
+
+    /**
+     * Sends the dialog's move of [moveTarget] to [newPath] and settles the vault behind it.
+     *
+     * A move onto the path it already has is nothing: the dialog closes and no request is sent,
+     * because the engine answers a move like that with counters at zero and nothing touched. The
+     * selection follows the note it was on — to its new path when it moved, or when the folder
+     * holding it did — and the pane re-reads the note and its backlinks there, since the file the
+     * pane was reading has a new path now. The quiet notice counts the links the engine rewrote.
+     */
+    private fun commitTreeMoveTo(newPath: String) {
+        val active = client ?: return
+        val from = moveTarget ?: return
+        if (blocksDraft(from)) {
+            refuseWhileEditing("moving it")
+            return
+        }
+        if (newPath == from) {
+            cancelTreeMove()
+            return
+        }
+        moveError = null
+        moveBusy = true
+        val mine = begin()
+        scope.launch {
+            try {
+                val moved = withContext(Dispatchers.IO) { active.move(from, newPath) }
+                if (!isCurrent(mine)) return@launch
+                settleAfterMutation(
+                    active = active,
+                    mine = mine,
+                    movedFrom = moved.previousPath,
+                    movedTo = moved.path,
+                )
+                if (!isCurrent(mine)) return@launch
+                moving = false
+                moveTarget = null
+                moveRenames = false
+                moveBusy = false
+                moveError = null
+                if (moved.linksUpdated > 0) {
+                    moveNotice = movedNotice(
+                        name = moved.path.substringAfterLast('/'),
+                        linksUpdated = moved.linksUpdated,
+                        updatedNotes = moved.updatedPaths.size,
+                    )
+                }
+                // The graph is the pane's other view of the same note, so its labels follow.
+                if (notePaneMode == NotePaneMode.Graph) loadGraph()
+            } catch (failure: CancellationException) {
+                throw failure
+            } catch (failure: Exception) {
+                if (isCurrent(mine)) {
+                    // The dialog stays open with the engine's own words, so the path is not retyped.
+                    moveError = describe(failure)
+                    moveBusy = false
+                }
+            } finally {
+                end(mine)
+            }
+        }
+    }
+
+    /**
+     * Opens the trash confirmation on [target], the vault-relative path of a note or a folder.
+     *
+     * Nothing is sent until [confirmTrash] says so: the confirmation is the one step between the
+     * click and the OS trash, and cancelling it sends nothing at all.
+     */
+    fun beginTrash(target: String) {
+        if (client == null) return
+        if (blocksDraft(target)) {
+            refuseWhileEditing("trashing it")
+            return
+        }
+        closeQuickSwitcher()
+        closeCommandPalette()
+        cancelCreate()
+        cancelCreateNoteIn()
+        cancelCreateFolderIn()
+        cancelTreeMove()
+        trashError = null
+        trashBusy = false
+        trashTarget = target
+    }
+
+    /**
+     * Sends the confirmed trash of [trashTarget] and settles the vault behind it.
+     *
+     * The engine hands the file to the OS trash — never a permanent deletion, and a refusal leaves
+     * it exactly where it was, with the engine's own words in [trashError] and the confirmation
+     * still on screen. The structure and the listing are refreshed only once the engine has
+     * answered, so a refused trash changes nothing at all; the settlement is the same one every
+     * mutation uses, with the trashed path as what the tabs and the selection have to let go of.
+     */
+    fun confirmTrash() {
+        val active = client ?: return
+        val target = trashTarget ?: return
+        if (blocksDraft(target)) {
+            refuseWhileEditing("trashing it")
+            return
+        }
+        trashError = null
+        trashBusy = true
+        val mine = begin()
+        scope.launch {
+            try {
+                withContext(Dispatchers.IO) { active.trash(target) }
+                if (!isCurrent(mine)) return@launch
+                settleAfterMutation(active, mine, removedPath = target)
+                // The settlement may select a surviving tab, and a selection moves the generation
+                // on — that staleness is about vault-wide state, not about this confirmation,
+                // which has already succeeded. The dialog closes while the confirmation it shows
+                // is still this one; a newer confirmation owns the dialog by then and keeps it.
+                if (trashTarget == target) {
+                    trashTarget = null
+                    trashBusy = false
+                    trashError = null
+                }
+            } catch (failure: CancellationException) {
+                throw failure
+            } catch (failure: Exception) {
+                if (isCurrent(mine)) {
+                    trashError = describe(failure)
+                    trashBusy = false
+                }
+            } finally {
+                end(mine)
+            }
+        }
+    }
+
+    /**
+     * Whether the draft the pane is editing pins [target], so the mutation would take the file the
+     * text belongs to away: the note itself, or a folder that holds it.
+     *
+     * Moving or trashing anything else leaves the draft alone, exactly as closing another note's
+     * tab does; this is the one file a mutation may not take while its text is unsaved.
+     */
+    private fun blocksDraft(target: String): Boolean {
+        val path = editedPath ?: return false
+        return editing && (path == target || path.startsWith("$target/"))
+    }
+
+    /**
+     * Re-reads the vault after a mutation and settles the listing, the structure, the tabs and the
+     * selection from what the engine answered.
+     *
+     * Every explorer mutation reaches here exactly once it has succeeded, so the tree on screen is
+     * always the vault as the engine left it and never an optimistic guess. [movedFrom] and
+     * [movedTo] are the paths a move answered with; [removedPath] is what a trash took. The
+     * selection follows the note it was on: to its new path when the move moved it — the note
+     * itself, or a folder that held it — kept where it was when it survived untouched, and let go
+     * of, with the tab beside it taking over, when the trash took it away.
+     */
+    private suspend fun settleAfterMutation(
+        active: OnyxClient,
+        mine: Int,
+        movedFrom: String? = null,
+        movedTo: String? = null,
+        removedPath: String? = null,
+    ) {
+        val listed = withContext(Dispatchers.IO) { active.list() }
+        if (!isCurrent(mine)) return
+        notes = notesInPaneOrder(listed.notes)
+        vaultEntries = withContext(Dispatchers.IO) { active.tree() }.entries
+        if (!isCurrent(mine)) return
+        val selectedPath = selected?.path ?: return
+        val movedHere = movedFrom != null && movedTo != null &&
+            (selectedPath == movedFrom || selectedPath.startsWith("$movedFrom/"))
+        val targetPath = when {
+            movedFrom != null && movedTo != null && movedHere ->
+                movedTo + selectedPath.removePrefix(movedFrom)
+            else -> selectedPath
+        }
+        val fresh = notes.firstOrNull { it.path == targetPath }
+        if (fresh != null) {
+            selected = fresh
+            refreshTab(selectedPath, fresh)
+            if (removedPath != null) {
+                // A trashed folder takes the tabs of every note under it with it.
+                tabs = tabs.filterNot { it.path.startsWith("$removedPath/") }
+            }
+            if (movedHere) {
+                // The file the pane was reading has a new path now, so the note and its backlinks
+                // are read again where it is.
+                load(active, fresh, mine)
+            }
+            return
+        }
+        // The note the pane was reading is gone — the trash took it, or a folder that held it.
+        // Its tab goes with it, and the tab that was beside it takes over, as closing a tab does.
+        val index = tabs.indexOfFirst { it.path == selectedPath }
+        tabs = tabs.filterNot { tab ->
+            tab.path == selectedPath || (removedPath != null && tab.path.startsWith("$removedPath/"))
+        }
+        val neighbour = tabs.getOrNull(index) ?: tabs.lastOrNull()
+        if (neighbour == null) showNothing() else select(neighbour)
+    }
+
+    /**
+     * The one sentence a move leaves behind: where the file went, and how many links followed it.
+     *
+     * It reports what the engine did — [linksUpdated] `[[...]]` references rewritten in
+     * [updatedNotes] notes — in the same quiet voice the rename notice uses, because the move
+     * already succeeded and the reader only needs to be told what changed around them.
+     */
+    internal fun movedNotice(name: String, linksUpdated: Int, updatedNotes: Int): String {
+        val base = "Moved $name."
+        if (linksUpdated <= 0) return base
+        val links = if (linksUpdated == 1) "1 link" else "$linksUpdated links"
+        val notes = when (updatedNotes) {
+            1 -> "1 note"
+            else -> "$updatedNotes notes"
+        }
+        return "$base Updated $links in $notes."
+    }
+
     /** Opens the quick switcher, unless there is no vault or a draft is pinned to the pane. */
     fun openQuickSwitcher() {
         if (client == null) return
         if (refuseWhileEditing("opening the quick switcher")) return
+        closeCommandPalette()
         quickSwitcherOpen = true
         updateQuickSwitcherQuery("")
     }
@@ -1925,9 +3121,91 @@ class OnyxDesktopState(
         if (target != null) select(target)
     }
 
+    /**
+     * Opens the command palette, unless there is no vault.
+     *
+     * Unlike the quick switcher, the palette opens while a draft is on purpose: its editor commands
+     * — saving, cancelling, the format toggles — are exactly what the user needs mid-edit. Opening
+     * it puts the quick switcher away, as every other keyboard owner does.
+     */
+    fun openCommandPalette() {
+        if (client == null) return
+        closeQuickSwitcher()
+        commandPaletteOpen = true
+        updateCommandPaletteQuery("")
+    }
+
+    /** Closes the command palette and forgets its query and highlight. */
+    fun closeCommandPalette() {
+        if (!commandPaletteOpen && commandPaletteQuery.isEmpty()) return
+        commandPaletteOpen = false
+        commandPaletteQuery = ""
+        commandPaletteSelection = 0
+    }
+
+    /** Replaces the palette's query; a new query restarts the highlight at the first command. */
+    fun updateCommandPaletteQuery(text: String) {
+        if (!commandPaletteOpen) return
+        commandPaletteQuery = text
+        commandPaletteSelection = 0
+    }
+
+    /** Moves the palette's highlight [delta] rows over the visible list, wrapping at either end. */
+    fun moveCommandPaletteSelection(delta: Int) {
+        val count = commandPaletteResults().size
+        if (count == 0) return
+        commandPaletteSelection = ((commandPaletteSelection + delta) % count + count) % count
+    }
+
+    /** Runs the command the palette highlights and closes the palette, whatever the command does. */
+    fun runCommandPaletteSelection() {
+        val command = commandPaletteResults().getOrNull(commandPaletteSelection) ?: run {
+            closeCommandPalette()
+            return
+        }
+        closeCommandPalette()
+        command.run()
+    }
+
     /** The note [link] points at, when the `[[...]]` destination names a note of this vault. */
     fun resolve(link: String): NoteRef? =
         notes.firstOrNull { it.title.equals(link, ignoreCase = true) }
+
+    /**
+     * What an embed `![[target]]` written in this vault names, by the engine's own stem rules, or
+     * `null` when nothing in the vault answers to it — the state the embed draws as missing.
+     *
+     * It reads the same two answers the explorer draws with, the structure and the listing, so an
+     * embed never resolves to something the tree does not show and the other way round.
+     */
+    fun resolveEmbed(target: String): EmbedTarget? = resolveEmbedTarget(vaultEntries, notes, target)
+
+    /**
+     * The body of the note at [path], without its frontmatter, read for a transclusion to render.
+     *
+     * Read off the UI thread like every engine query. A closed vault, a note the engine cannot read,
+     * or a refused request is an answer of `null`, which the embed draws as missing rather than an
+     * error: a note that cannot be read is a note the page cannot show, not a broken window.
+     */
+    suspend fun embedNoteBody(path: String): String? {
+        val active = client ?: return null
+        return try {
+            withContext(Dispatchers.IO) { active.show(path) }.let { noteBody(it.source) }
+        } catch (failure: CancellationException) {
+            throw failure
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    /**
+     * Reports [message] in the vault screen's banner, for an action the screen's own controls ran
+     * that did not go through one of the state's queries — opening a file with the system handler
+     * and being told the host cannot, for instance.
+     */
+    internal fun report(message: String) {
+        if (message.isNotBlank()) error = message
+    }
 
     /**
      * Closes the engine process and makes the window unusable for further queries.
@@ -2050,6 +3328,23 @@ class OnyxDesktopState(
         editedPath = null
         draft = ""
         seededDraft = ""
+        draftSelection = 0..0
+    }
+
+    /**
+     * Applies one editor [format] command to the draft — one text mutation and the caret or
+     * selection it leaves behind.
+     *
+     * The command is one of the pure toggles (`com.dallay.onyx`'s editor format layer), so the
+     * state itself decides nothing about Markdown: it only carries the draft and the selection in,
+     * and out. A command while the editor is closed does nothing, because there is no draft to
+     * stand in.
+     */
+    fun applyEditorFormat(format: EditorFormat) {
+        if (!editing) return
+        val edit = format(draft, draftSelection)
+        draft = edit.text
+        draftSelection = edit.selection
     }
 
     private fun begin(): Int {

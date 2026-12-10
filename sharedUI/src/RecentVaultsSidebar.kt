@@ -673,7 +673,7 @@ private fun RenameVaultDialog(
  * user built over months must never be read as a delete.
  */
 @Composable
-private fun RemoveVaultDialog(
+internal fun RemoveVaultDialog(
     vault: RecentVault,
     onDismiss: () -> Unit,
     onRemove: () -> Unit,

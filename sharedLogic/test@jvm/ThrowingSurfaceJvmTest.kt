@@ -58,13 +58,21 @@ class ThrowingSurfaceJvmTest {
             "show",
             "setBody",
             "setProperty",
+            "setProperties",
             "removeProperty",
             "create",
             "rename",
             "delete",
+            "tree",
+            "newNote",
+            "newFolder",
+            "move",
+            "trash",
             "graph",
             "backlinks",
             "shared",
+            "snapshots",
+            "restoreSnapshot",
         )
     }
 }

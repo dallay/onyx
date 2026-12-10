@@ -140,10 +140,104 @@ data class DeleteResult(
     override val warnings: List<String> = emptyList(),
 ) : WithWarnings
 
+/** `tree`: `{entries, warnings}`, and each entry is `{kind, path}` with `folder` or `note` as kind. */
+@Serializable
+data class TreeResult(
+    val entries: List<TreeEntry>,
+    override val warnings: List<String> = emptyList(),
+) : WithWarnings
+
+/**
+ * One entry of the vault structure the `tree` command answers with: `{kind, path}`.
+ *
+ * [kind] is the engine's own wire word — `folder`, `note` or `file` (a non-Markdown attachment) —
+ * a folder can be empty, and every path is relative to the notes root. The kind stays a string so
+ * a payload from an engine that grows another kind still decodes.
+ */
+@Serializable
+data class TreeEntry(
+    val kind: String,
+    /** The path relative to the notes root, with `/` as the separator. */
+    val path: String,
+)
+
+/** `new-folder`: `{path, warnings}`, with the path relative to the notes root. */
+@Serializable
+data class NewFolderResult(
+    val path: String,
+    override val warnings: List<String> = emptyList(),
+) : WithWarnings
+
+/**
+ * `move`: `{path, previous_path, links_updated, updated_paths, warnings}`.
+ *
+ * [path] is where the entry sits now and [previousPath] is where it was, which is the path an open
+ * tab still holds. [linksUpdated] counts the `[[...]]` references the engine rewrote so they kept
+ * resolving to what moved, and [updatedPaths] lists the notes it rewrote, with the paths they have
+ * now — a note inside the moved subtree appears where it arrived.
+ */
+@Serializable
+data class MoveResult(
+    val path: String,
+    @SerialName("previous_path")
+    val previousPath: String,
+    @SerialName("links_updated")
+    val linksUpdated: Int = 0,
+    @SerialName("updated_paths")
+    val updatedPaths: List<String> = emptyList(),
+    override val warnings: List<String> = emptyList(),
+) : WithWarnings
+
+/**
+ * `trash`: `{path, trashed, warnings}`.
+ *
+ * The entry is never deleted: it goes to the OS trash, so [trashed] is the absolute path where the
+ * system put it, and [path] is where it was. On a platform without an OS trash the request is
+ * refused and the file stays exactly where it was.
+ */
+@Serializable
+data class TrashResult(
+    val path: String,
+    val trashed: String,
+    override val warnings: List<String> = emptyList(),
+) : WithWarnings
+
 /** `backlinks`: `{backlinks, warnings}`. */
 @Serializable
 data class BacklinksResult(
     val backlinks: List<Backlink>,
+    override val warnings: List<String> = emptyList(),
+) : WithWarnings
+
+/**
+ * One entry of a note's recovery history, exactly as the engine serializes it: `{index, timestamp,
+ * op}`.
+ *
+ * [index] is the position in the history with `0` the newest — the position a restore names — and
+ * [op] is the operation that produced the snapshot (`set-body`, `restore-snapshot`, `new-note`,
+ * `move`, `rename`, `delete`, `trash`), which is what the browser shows the entry was.
+ */
+@Serializable
+data class SnapshotEntry(
+    /** The position in the history, `0` the newest. */
+    val index: Int,
+    /** When the snapshot was taken, as the engine stamps it (`2026-07-13T10:15:30.123Z`). */
+    val timestamp: String,
+    /** The operation that produced the snapshot. */
+    val op: String,
+)
+
+/**
+ * `snapshots`: `{path, snapshots, warnings}`, newest first — index `0` is the newest.
+ *
+ * A note without snapshots answers an empty list, not an error: a history that has not begun is
+ * the truth about the note, not a failure to read it.
+ */
+@Serializable
+data class SnapshotsResult(
+    /** The path the note answers by, relative to the notes root. */
+    val path: String,
+    val snapshots: List<SnapshotEntry>,
     override val warnings: List<String> = emptyList(),
 ) : WithWarnings
 

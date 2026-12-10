@@ -1,9 +1,10 @@
 use clap::{Parser, Subcommand, ValueEnum};
 use onyx_cli::layout::{DEFAULT_MAX_ITERATIONS, DEFAULT_SEED, DEFAULT_TOLERANCE};
 use onyx_cli::{
-    Direction as FilterDirection, Edge, Frontmatter, Graph, LayoutOptions, Note, Query, Relation,
-    Result, Selection, Session, Vault, broken_links_note, create_note_at, delete_payload,
-    layout_payload, notes_path, payload, rename_payload, select, set_body, vault_graph_payload,
+    Direction as FilterDirection, Edge, Frontmatter, Graph, LayoutOptions, Note, PropertyOp, Query,
+    Relation, Result, Selection, Session, TreeKind, Vault, broken_links_note, create_note_at,
+    created_payload, delete_payload, layout_payload, move_payload, notes_path, payload,
+    rename_payload, select, snapshots_payload, tree_payload, vault_graph_payload,
 };
 use serde::Serialize;
 use std::io::{BufRead, Read, Write};
@@ -56,10 +57,41 @@ enum Action {
     },
     /// Replace a note body read from stdin, preserving its frontmatter byte for byte.
     SetBody { note: String },
+    /// Set, remove and rename frontmatter keys in one write, keeping the body untouched.
+    SetProperties {
+        note: String,
+        /// Keys to set, as `KEY=VALUE`, where VALUE is JSON when it parses as JSON and a
+        /// literal string otherwise; lists are arrays of JSON scalars.
+        #[arg(long = "set", value_name = "KEY=VALUE")]
+        set: Vec<String>,
+        /// Keys to remove.
+        #[arg(long, value_name = "KEY")]
+        remove: Vec<String>,
+        /// Keys to rename, as `OLD=NEW`, keeping the value each old key holds.
+        #[arg(long, value_name = "OLD=NEW")]
+        rename: Vec<String>,
+    },
     /// Change a note's title: its file takes the new name and the notes that link here follow.
     Rename { note: String, title: String },
     /// Move a note to <vault>/.trash, keeping the file's bytes; never deletes it permanently.
     Delete { note: String },
+    /// Print the vault structure: every folder, Markdown note and attachment,
+    /// recursively, sorted by path.
+    Tree,
+    /// Create an empty Markdown note at a vault-relative path, creating its folders on the way.
+    NewNote { path: String },
+    /// Create a folder at a vault-relative path, refusing when something is already there.
+    NewFolder { path: String },
+    /// Move a note or a folder — with its subtree — to a new vault-relative path.
+    Move { path: String, new_path: String },
+    /// Send a note or folder to the OS trash; on platforms without one it is refused.
+    Trash { path: String },
+    /// List a note's recovery snapshots: the content every vault write replaced,
+    /// newest first.
+    Snapshots { note: String },
+    /// Restore a snapshot of a note by its index in `snapshots` (0 is the newest),
+    /// keeping a snapshot of the content it replaces.
+    RestoreSnapshot { note: String, index: usize },
     /// List notes, optionally filtering by type.
     List {
         #[arg(long = "type")]
@@ -180,6 +212,25 @@ fn run(cli: Cli) -> Result<()> {
             return rename_at(&workspace, &notes_root, note, title, json);
         }
         Action::Delete { note } => return delete_at(&workspace, &notes_root, note, json),
+        Action::Tree => return tree_at(&workspace, &notes_root, json),
+        Action::NewNote { path } => return new_note_at(&workspace, &notes_root, path, json),
+        Action::NewFolder { path } => return new_folder_at(&workspace, &notes_root, path, json),
+        Action::Move { path, new_path } => {
+            return move_at(&workspace, &notes_root, path, new_path, json);
+        }
+        Action::Trash { path } => return trash_at(&workspace, &notes_root, path, json),
+        Action::Snapshots { note } => return snapshots_at(&workspace, &notes_root, note, json),
+        Action::RestoreSnapshot { note, index } => {
+            return restore_snapshot_at(&workspace, &notes_root, note, *index, json);
+        }
+        Action::SetProperties {
+            note,
+            set,
+            remove,
+            rename,
+        } => {
+            return set_properties_at(&workspace, &notes_root, note, &set, &remove, &rename, json);
+        }
         _ => {}
     }
 
@@ -192,18 +243,31 @@ fn run(cli: Cli) -> Result<()> {
 
     match command {
         Action::SetBody { note } => {
-            let index = graph.resolve(&note)?;
-            let relative = graph.notes[index].relative_path.clone();
+            let mut vault = Vault::at(&workspace, &notes_root);
+            vault.refresh()?;
+            let index = vault.graph().resolve(note.as_str())?;
+            let relative = vault.graph().notes[index].relative_path.clone();
             let mut body = String::new();
             std::io::stdin().read_to_string(&mut body)?;
-            set_body(&notes_path(&workspace, &notes_root).join(&relative), &body)?;
+            vault.write_body(&relative, &body)?;
             println!("{relative}");
             return Ok(());
         }
         Action::Edit { note, editor } => {
             return edit(&workspace, &notes_root, &graph, &note, editor);
         }
-        Action::New { .. } | Action::Serve | Action::Rename { .. } | Action::Delete { .. } => {
+        Action::New { .. }
+        | Action::Serve
+        | Action::Rename { .. }
+        | Action::Delete { .. }
+        | Action::Tree { .. }
+        | Action::NewNote { .. }
+        | Action::NewFolder { .. }
+        | Action::Move { .. }
+        | Action::Trash { .. }
+        | Action::Snapshots { .. }
+        | Action::RestoreSnapshot { .. }
+        | Action::SetProperties { .. } => {
             unreachable!()
         }
         Action::Show { note } => run_query(&graph, Query::Show { note }, json),
@@ -340,6 +404,228 @@ fn delete_at(workspace: &Path, notes_root: &Path, note: &str, json: bool) -> Res
     }
     println!("{}", trashed.trashed);
     Ok(())
+}
+
+/// Print the vault structure, one line per folder and note, in the sorted order the JSON publishes.
+fn tree_at(workspace: &Path, notes_root: &Path, json: bool) -> Result<()> {
+    let mut vault = Vault::at(workspace, notes_root);
+    let listing = vault.tree()?;
+    if json {
+        return emit(&tree_payload(&listing, vault.graph().warnings.as_slice()));
+    }
+    for warning in vault.graph().warnings.clone() {
+        eprintln!("Warning: {warning}");
+    }
+    for entry in &listing.entries {
+        let kind = match entry.kind {
+            TreeKind::Folder => "folder",
+            TreeKind::Note => "note",
+            TreeKind::File => "file",
+        };
+        println!("{kind}  {}", entry.path);
+    }
+    Ok(())
+}
+
+/// Create an empty note at a vault-relative path and print the path the note has now.
+fn new_note_at(workspace: &Path, notes_root: &Path, path: &str, json: bool) -> Result<()> {
+    let mut vault = Vault::at(workspace, notes_root);
+    let created = vault.new_note(path)?;
+    if json {
+        let index = vault
+            .graph()
+            .notes
+            .iter()
+            .position(|note| note.relative_path == created.path)
+            .ok_or_else(|| format!("the new note {} is missing from the vault", created.path))?;
+        let note = &vault.graph().notes[index];
+        return emit(&payload(vault.graph(), Selection::Show(note)));
+    }
+    println!("{}", created.path);
+    Ok(())
+}
+
+/// Create a folder at a vault-relative path and print the path the folder has now.
+fn new_folder_at(workspace: &Path, notes_root: &Path, path: &str, json: bool) -> Result<()> {
+    let mut vault = Vault::at(workspace, notes_root);
+    let created = vault.new_folder(path)?;
+    if json {
+        return emit(&created_payload(
+            &created,
+            vault.graph().warnings.as_slice(),
+        ));
+    }
+    println!("{}", created.path);
+    Ok(())
+}
+
+/// Move a note or a folder and print the path it has now, with the count of references
+/// that were rewritten so they still resolve to what moved.
+fn move_at(
+    workspace: &Path,
+    notes_root: &Path,
+    path: &str,
+    new_path: &str,
+    json: bool,
+) -> Result<()> {
+    let mut vault = Vault::at(workspace, notes_root);
+    let moved = vault.move_path(path, new_path)?;
+    if json {
+        return emit(&move_payload(&moved, vault.graph().warnings.as_slice()));
+    }
+    println!("{}", moved.path);
+    if moved.links_updated > 0 {
+        let notes = moved.updated_paths.len();
+        println!(
+            "Updated {} link{} in {} note{}.",
+            moved.links_updated,
+            if moved.links_updated == 1 { "" } else { "s" },
+            notes,
+            if notes == 1 { "" } else { "s" },
+        );
+    }
+    Ok(())
+}
+
+/// Send a note or folder to the OS trash and print where it landed, absolute, because it
+/// left the vault.
+fn trash_at(workspace: &Path, notes_root: &Path, path: &str, json: bool) -> Result<()> {
+    let mut vault = Vault::at(workspace, notes_root);
+    let trashed = vault.trash_path(path)?;
+    if json {
+        return emit(&delete_payload(vault.graph(), &trashed));
+    }
+    println!("{}", trashed.trashed);
+    Ok(())
+}
+
+/// List a note's recovery snapshots, newest first, one line per snapshot.
+fn snapshots_at(workspace: &Path, notes_root: &Path, note: &str, json: bool) -> Result<()> {
+    let mut vault = Vault::at(workspace, notes_root);
+    let listing = vault.snapshots(note)?;
+    if json {
+        return emit(&snapshots_payload(
+            &listing,
+            vault.graph().warnings.as_slice(),
+        ));
+    }
+    if listing.snapshots.is_empty() {
+        println!("No snapshots.");
+        return Ok(());
+    }
+    for snapshot in &listing.snapshots {
+        println!(
+            "{}  {}  {}",
+            snapshot.index, snapshot.timestamp, snapshot.op
+        );
+    }
+    Ok(())
+}
+
+/// Restore one snapshot of a note and print the path the note has now; with `--json`
+/// the payload is the note in the same shape `show` produces.
+fn restore_snapshot_at(
+    workspace: &Path,
+    notes_root: &Path,
+    note: &str,
+    index: usize,
+    json: bool,
+) -> Result<()> {
+    let mut vault = Vault::at(workspace, notes_root);
+    let restored = vault.restore_snapshot(note, index)?;
+    if json {
+        let position = vault
+            .graph()
+            .notes
+            .iter()
+            .position(|note| note.relative_path == restored.path)
+            .ok_or_else(|| format!("the note {} is missing from the vault", restored.path))?;
+        return emit(&payload(
+            vault.graph(),
+            Selection::Show(&vault.graph().notes[position]),
+        ));
+    }
+    println!("{}", restored.path);
+    Ok(())
+}
+
+/// Set, remove and rename several frontmatter keys of a note in one atomic write, and print
+/// the path the note has now.
+///
+/// With `--json` the payload is the same one the protocol publishes: the note in the same shape
+/// `show` produces, with the complete frontmatter it now holds.
+fn set_properties_at(
+    workspace: &Path,
+    notes_root: &Path,
+    note: &str,
+    set: &[String],
+    remove: &[String],
+    rename: &[String],
+    json: bool,
+) -> Result<()> {
+    let ops = cli_property_ops(set, remove, rename)?;
+    let mut vault = Vault::at(workspace, notes_root);
+    vault.refresh()?;
+    let relative = {
+        let graph = vault.graph();
+        let index = graph.resolve(note)?;
+        graph.notes[index].relative_path.clone()
+    };
+    vault.write_properties(&relative, &ops)?;
+    let index = vault
+        .graph()
+        .notes
+        .iter()
+        .position(|note| note.relative_path == relative)
+        .ok_or_else(|| format!("the note {relative} is missing from the vault"))?;
+    if json {
+        return emit(&payload(
+            vault.graph(),
+            Selection::Show(&vault.graph().notes[index]),
+        ));
+    }
+    println!("{relative}");
+    Ok(())
+}
+
+/// The operations the command line asks for, in the order they are applied: the sets first,
+/// then the removals, then the renames.
+fn cli_property_ops(
+    set: &[String],
+    remove: &[String],
+    rename: &[String],
+) -> Result<Vec<PropertyOp>> {
+    let mut ops = Vec::new();
+    for spec in set {
+        let Some((key, value)) = spec.split_once('=') else {
+            return Err(format!("expected KEY=VALUE for --set, got {spec:?}").into());
+        };
+        ops.push(PropertyOp::Set {
+            key: key.to_owned(),
+            value: cli_property_value(value),
+        });
+    }
+    for key in remove {
+        ops.push(PropertyOp::Remove { key: key.clone() });
+    }
+    for spec in rename {
+        let Some((from, to)) = spec.split_once('=') else {
+            return Err(format!("expected OLD=NEW for --rename, got {spec:?}").into());
+        };
+        ops.push(PropertyOp::Rename {
+            from: from.to_owned(),
+            to: to.to_owned(),
+        });
+    }
+    Ok(ops)
+}
+
+/// The value a `--set` carries: JSON when the text parses as one JSON value, a literal string
+/// otherwise. Nothing is guessed beyond that rule, so `7` is a number, `true` a boolean, a JSON
+/// array a list — and a value that would be read back as something else can always be written
+/// quoted, as `code="7"`.
+fn cli_property_value(text: &str) -> serde_json::Value {
+    serde_json::from_str(text).unwrap_or_else(|_| serde_json::Value::String(text.to_owned()))
 }
 
 fn edit(

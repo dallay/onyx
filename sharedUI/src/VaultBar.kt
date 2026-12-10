@@ -35,6 +35,17 @@ private val SWITCHER_MENU_ANCHOR_Y = 26.dp
 /** How wide the path at the bottom of the menu may grow before it wraps instead. */
 private val SWITCHER_MENU_PATH_WIDTH = 360.dp
 
+/** The small caption a section of the menu carries, so its rows read as one group. */
+@Composable
+private fun MenuCaption(text: String) {
+    Text(
+        text = text,
+        modifier = Modifier.padding(horizontal = Onyx.space.lg, vertical = Onyx.space.xs),
+        style = Onyx.type.caption,
+        color = Onyx.colors.textTertiary,
+    )
+}
+
 /**
  * The bar above the three panes: which vault is open, how much is in it, and the way to leave it.
  *
@@ -90,6 +101,12 @@ internal fun VaultBar(state: OnyxDesktopState) {
             }
         }
         VaultSwitcher(state = state, vault = vault, name = name)
+        // The command palette in the place the vault's other global actions sit: one glyph beside
+        // the vault menu, so the palette is reachable without its chord too — on a touch screen
+        // there is no `Mod+P`, and the palette is how its commands are discovered.
+        OnyxGlyphButton(description = "Command palette", onClick = state::openCommandPalette) { tint ->
+            CommandPaletteGlyph(size = 14.dp, color = tint)
+        }
     }
 }
 
@@ -118,17 +135,19 @@ private fun VaultSwitcher(
     vault: Path,
     name: String,
 ) {
-    var expanded by remember { mutableStateOf(false) }
+    // The menu's open state belongs to the window, not to this button: the command palette's
+    // `Switch vault` command opens the same menu, so the two routes are one surface.
+    val expanded = state.vaultMenuOpen
     Box {
         OnyxGlyphButton(
             description = "Vault menu for $name",
-            onClick = { expanded = true },
+            onClick = state::openVaultMenu,
         ) { tint -> DisclosureGlyph(size = 12.dp, expanded = true, color = tint) }
         VaultMenu(
             state = state,
             vault = vault,
             expanded = expanded,
-            onDismiss = { expanded = false },
+            onDismiss = state::closeVaultMenu,
         )
     }
 }
@@ -168,6 +187,37 @@ private fun VaultMenu(
             onClick = {
                 onDismiss()
                 state.closeVault()
+            },
+            colors = item,
+        )
+        // The vault switcher, as a section of the same menu: every vault the launcher remembers,
+        // the one open marked, and a click moving to it. A switch is an open of another vault,
+        // so it runs through [OnyxDesktopState.openVaultAt] — with its draft refusal, its
+        // availability check and its recents reorder — and a failure keeps the current vault
+        // open with the error surfaced in the banner.
+        MenuCaption("Switch vault")
+        state.recentVaults.forEach { entry ->
+            val current = entry.path == vault
+            DropdownMenuItem(
+                text = { Text(entry.name, style = Onyx.type.body) },
+                onClick = {
+                    onDismiss()
+                    state.openVaultAt(entry.path)
+                },
+                enabled = !current && !state.busy && !state.editing,
+                trailingIcon = if (current) {
+                    { Text("Current", style = Onyx.type.caption, color = colors.textTertiary) }
+                } else {
+                    null
+                },
+                colors = item,
+            )
+        }
+        DropdownMenuItem(
+            text = { Text("Manage vaults…", style = Onyx.type.body) },
+            onClick = {
+                onDismiss()
+                state.beginManageVaults()
             },
             colors = item,
         )

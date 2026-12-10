@@ -7,12 +7,33 @@ import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.add
+import kotlinx.serialization.json.addJsonObject
 import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.put
 import kotlinx.serialization.json.putJsonArray
+
+/**
+ * One operation of a `set-properties` batch, exactly as the protocol names them: a key set to a
+ * value, a key removed, or a key renamed to another name.
+ *
+ * The engine applies the operations of one batch **in order**, in a single atomic write, and a
+ * refusal in the middle writes nothing (see `engine/README.md`, "Editar varias propiedades a la
+ * vez"). A [Set] carries the JSON type it is sent — a string, a number, a boolean or a list of
+ * those — which is the type the frontmatter ends up holding.
+ */
+sealed interface PropertyOperation {
+    /** Writes [key] with [value], appending it to the block when the note does not have it. */
+    data class Set(val key: String, val value: JsonElement) : PropertyOperation
+
+    /** Takes [key]'s entry out of the block; removing a key the note does not have is a no-op. */
+    data class Remove(val key: String) : PropertyOperation
+
+    /** Puts [from]'s entry under [to], keeping the value's bytes exactly as they were. */
+    data class Rename(val from: String, val to: String) : PropertyOperation
+}
 
 /**
  * Synchronous client for the `onyx serve` process: the queries a desktop UI needs from a warm
@@ -160,6 +181,51 @@ class OnyxClient(private val transport: EngineTransport) : AutoCloseable {
         }
 
     /**
+     * Applies a batch of frontmatter operations to [note] in one atomic write and returns the note
+     * as it now reads.
+     *
+     * The engine edits the block as text over the span of each named entry, so the keys the batch
+     * does not name — modelled or not — keep their order, their comments and their spelling, and
+     * the body survives byte for byte. The operations are applied in the order given: a later one
+     * sees the result of the earlier ones, so a set followed by a rename of the same key chains in
+     * one batch.
+     *
+     * The answer is the same payload [show] returns, read from the file that was just written, so
+     * the caller shows what landed instead of guessing it. A batch that changes nothing answers as
+     * success without rewriting the file.
+     *
+     * @throws EngineRequestException when any operation is refused — an empty or invalid key, the
+     *   `id` key, a rename of a key the note does not have or onto a name it already has, a value
+     *   of an unsupported type — or the rewritten block would not read back; nothing is written in
+     *   any of those cases.
+     */
+    @Throws(EngineException::class)
+    fun setProperties(note: String, ops: List<PropertyOperation>): ShowResult = call("set-properties", buildJsonObject {
+        put("note", note)
+        putJsonArray("ops") {
+            ops.forEach { op ->
+                addJsonObject {
+                    when (op) {
+                        is PropertyOperation.Set -> {
+                            put("set", op.key)
+                            put("value", op.value)
+                        }
+
+                        is PropertyOperation.Remove -> put("remove", op.key)
+
+                        is PropertyOperation.Rename -> {
+                            put("rename", op.from)
+                            put("to", op.to)
+                        }
+                    }
+                }
+            }
+        }
+    }) { result ->
+        json.decodeFromJsonElement(ShowResult.serializer(), result)
+    }
+
+    /**
      * Creates a note with [title], an optional [type], optional [tags] and an optional [body].
      *
      * The engine writes the file through the same path its `new` command uses: named after the
@@ -229,6 +295,95 @@ class OnyxClient(private val transport: EngineTransport) : AutoCloseable {
     }
 
     /**
+     * The structure of the whole vault: every folder — empty ones included — and every file, as the
+     * file explorer draws it.
+     *
+     * A Markdown file is a `note` entry, a folder a `folder` entry, and any other file an attachment
+     * published as a `file` entry, all of them relative to the notes root and sorted by path. The
+     * hidden entries, the in-vault `.trash` and the symbolic links never appear, exactly as the
+     * indexer sees the vault; an attachment is not a note, so it never enters the graph or the
+     * listing.
+     *
+     * The kind stays a string on the payload type, so an engine that grows another kind still
+     * decodes: a kind a build does not know is simply not drawn.
+     */
+    @Throws(EngineException::class)
+    fun tree(): TreeResult = call("tree", buildJsonObject {}) { result ->
+        json.decodeFromJsonElement(TreeResult.serializer(), result)
+    }
+
+    /**
+     * Creates an empty note at [path] — creating the folders it needs on the way — and answers with
+     * the file as it now reads, in the same shape [show] returns.
+     *
+     * Nothing is invented for it: the note has no title and no frontmatter, so its title is the
+     * name of the file. A path a file or a folder already occupies is refused, and nothing is ever
+     * overwritten.
+     *
+     * @throws EngineRequestException when the path does not end in `.md`, climbs out of the notes
+     *   root, holds a hidden or control component, or is already occupied; nothing is written.
+     */
+    @Throws(EngineException::class)
+    fun newNote(path: String): ShowResult = call("new-note", buildJsonObject {
+        put("path", path)
+    }) { result ->
+        json.decodeFromJsonElement(ShowResult.serializer(), result)
+    }
+
+    /**
+     * Creates the folder at [path], creating the folders above it too.
+     *
+     * @throws EngineRequestException when the path climbs out of the notes root, holds a hidden or
+     *   control component, or a file or a folder already occupies it; nothing is written.
+     */
+    @Throws(EngineException::class)
+    fun newFolder(path: String): NewFolderResult = call("new-folder", buildJsonObject {
+        put("path", path)
+    }) { result ->
+        json.decodeFromJsonElement(NewFolderResult.serializer(), result)
+    }
+
+    /**
+     * Moves the note or folder at [path] — with everything under it — to [newPath], the way
+     * Obsidian's `fileManager.renameFile` does: every `[[wikilink]]` that resolved to a moved note
+     * is rewritten in the note that wrote it, and every other byte of every file touched stays
+     * exactly as it was.
+     *
+     * The answer says where the entry sits now ([MoveResult.path]), where it was
+     * ([MoveResult.previousPath] — the path an open tab still holds), how many references were
+     * rewritten ([MoveResult.linksUpdated]) and in which notes ([MoveResult.updatedPaths]).
+     *
+     * @throws EngineRequestException when the source does not exist, the destination is already
+     *   occupied or lies outside the notes root, or the move cannot be made; the source stays
+     *   where it was in that case.
+     */
+    @Throws(EngineException::class)
+    fun move(path: String, newPath: String): MoveResult = call("move", buildJsonObject {
+        put("path", path)
+        put("new_path", newPath)
+    }) { result ->
+        json.decodeFromJsonElement(MoveResult.serializer(), result)
+    }
+
+    /**
+     * Sends the note or folder at [path] to the OS trash, never a permanent deletion.
+     *
+     * On macOS the file goes to the trash in-process; on a platform without a system trash the
+     * request is refused and the file stays exactly where it was — Onyx never deletes a note
+     * permanently. The answer says where the entry was and the absolute path where the trash
+     * left it.
+     *
+     * @throws EngineRequestException when the path does not exist or lies outside the notes root;
+     *   nothing is moved in that case.
+     */
+    @Throws(EngineException::class)
+    fun trash(path: String): TrashResult = call("trash", buildJsonObject {
+        put("path", path)
+    }) { result ->
+        json.decodeFromJsonElement(TrashResult.serializer(), result)
+    }
+
+    /**
      * Directed relationships, optionally focused on [note].
      *
      * [note] is optional because the engine accepts it, but an unfiltered graph serializes the
@@ -256,6 +411,47 @@ class OnyxClient(private val transport: EngineTransport) : AutoCloseable {
         put("note", note)
     }) { result ->
         json.decodeFromJsonElement(BacklinksResult.serializer(), result)
+    }
+
+    /**
+     * The recovery-snapshot history of [note], newest first: the content every vault write
+     * replaced, one entry per snapshot.
+     *
+     * The engine keeps the store in the vault itself (`<vault>/.onyx/snapshots/<note-path>/`),
+     * so the history survives wherever the vault is synchronized. A note without snapshots
+     * answers an empty list, not an error, and [index] in each entry is the position a
+     * [restoreSnapshot] names — `0` the newest.
+     *
+     * @throws EngineRequestException when the note does not exist; nothing is read.
+     */
+    @Throws(EngineException::class)
+    fun snapshots(note: String): SnapshotsResult = call("snapshots", buildJsonObject {
+        put("note", note)
+    }) { result ->
+        json.decodeFromJsonElement(SnapshotsResult.serializer(), result)
+    }
+
+    /**
+     * Restores the snapshot at [index] of [note] and returns the note as it now reads.
+     *
+     * The engine rewrites the **whole** file with the snapshot's bytes — frontmatter included —
+     * which is what makes this different from [setBody], that keeps the frontmatter the note has
+     * now: a snapshot holds the full content the note had when it was taken, and restoring it
+     * gives back exactly those bytes, whatever frontmatter the note has gained or lost since.
+     * The restore goes through the normal write path, so the content it replaces is saved first
+     * as one more snapshot (`op: "restore-snapshot"`) and the restore can always be undone.
+     *
+     * The answer is the same payload [show] returns, read from the file that was just written.
+     *
+     * @throws EngineRequestException when the note does not exist or no snapshot sits at
+     *   [index]; the file is untouched in those cases.
+     */
+    @Throws(EngineException::class)
+    fun restoreSnapshot(note: String, index: Int): ShowResult = call("restore-snapshot", buildJsonObject {
+        put("note", note)
+        put("index", index)
+    }) { result ->
+        json.decodeFromJsonElement(ShowResult.serializer(), result)
     }
 
     /** The outgoing targets [left] and [right] have in common. */

@@ -5,6 +5,7 @@ pub use layout::{LayoutOptions, LayoutReport, layout};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::error::Error;
 use std::fs;
@@ -551,6 +552,20 @@ impl Vault {
             }
             changed.push(new_path.clone());
         }
+        // Snapshot the content the rename is about to replace: the note itself at the
+        // path its file has now — after the move, if the file moved, because that is
+        // where a client will look for the note's history — and every note whose
+        // references are about to change, each with the bytes it still holds.
+        let mut affected: BTreeSet<String> = BTreeSet::new();
+        if ours.is_some() || moved {
+            affected.insert(new_path.clone());
+        }
+        for (path, _) in &others {
+            affected.insert(path.clone());
+        }
+        for path in &affected {
+            self.snapshot(path, "rename")?;
+        }
         if let Some(source) = &ours {
             if let Err(error) = write_atomically(&root.join(&new_path), source) {
                 return Err(stop_rename(
@@ -634,13 +649,519 @@ impl Vault {
             let index = graph.resolve(reference)?;
             graph.notes[index].relative_path.clone()
         };
+        // Snapshot the note before its file leaves the notes root: the content is read
+        // while it is still in place, and the snapshot is written once the move answers.
+        // A delete that is refused writes nothing, because nothing left the vault.
+        let content = fs::read_to_string(self.root.join(&path))?;
         let trashed = trash(self.workspace(), self.notes_root(), &path)?;
+        write_snapshot(self.workspace(), &path, &content, "delete")?;
         self.invalidate(&path);
         self.refresh()?;
         Ok(Trashed {
             path,
             trashed: trashed.trashed,
         })
+    }
+
+    /// Read the vault structure: every folder, Markdown note and attachment under the
+    /// notes root, recursively, as a flat list of vault-relative paths sorted by path.
+    ///
+    /// Folders come ahead of their contents only because `/` sorts before any character
+    /// a name after it can start with; the order is the sort itself, never the walk, so
+    /// two trees over the same vault always answer the same list. Hidden entries —
+    /// everything that begins with a dot, the `.trash` included — are not part of the
+    /// structure, exactly as the indexer sees the vault. Every Markdown file is a note;
+    /// every other file is an attachment, whatever its extension — or when it has none —
+    /// and a symlink is neither listed nor followed. An empty folder is part of the
+    /// structure: it is a folder a client can put a note into.
+    pub fn tree(&mut self) -> Result<TreeListing> {
+        self.refresh()?;
+        let root = self.root.clone();
+        let mut entries: Vec<TreeEntry> = Vec::new();
+        let mut pending = vec![root.clone()];
+        while let Some(directory) = pending.pop() {
+            for entry in fs::read_dir(&directory)? {
+                let entry = entry?;
+                if entry.file_name().to_string_lossy().starts_with('.') {
+                    continue;
+                }
+                let file_type = entry.file_type()?;
+                let path = entry.path();
+                let relative = path
+                    .strip_prefix(&root)?
+                    .components()
+                    .map(|part| part.as_os_str().to_string_lossy().into_owned())
+                    .collect::<Vec<_>>()
+                    .join("/");
+                if file_type.is_dir() {
+                    entries.push(TreeEntry {
+                        kind: TreeKind::Folder,
+                        path: relative,
+                    });
+                    pending.push(path);
+                } else if file_type.is_file() {
+                    let markdown = path
+                        .extension()
+                        .and_then(|extension| extension.to_str())
+                        .is_some_and(|extension| extension.eq_ignore_ascii_case("md"));
+                    entries.push(TreeEntry {
+                        kind: if markdown {
+                            TreeKind::Note
+                        } else {
+                            TreeKind::File
+                        },
+                        path: relative,
+                    });
+                }
+            }
+        }
+        entries.sort_by(|left, right| {
+            left.path
+                .cmp(&right.path)
+                .then_with(|| left.kind.cmp(&right.kind))
+        });
+        Ok(TreeListing { entries })
+    }
+
+    /// Create an empty Markdown note at [path], creating the folders it needs on the way.
+    ///
+    /// A path something already occupies is refused: nothing is ever overwritten. A path
+    /// that climbs out of the notes root, that holds a hidden component or that does not
+    /// end in `.md` is refused before anything is written, so a note the indexer would
+    /// never read back is never created. The note is an empty file: no byte of content,
+    /// no title and no frontmatter are invented for it.
+    pub fn new_note(&mut self, path: &str) -> Result<Created> {
+        let relative = note_relative_path(path)?;
+        let target = self.root.join(&relative);
+        match target.symlink_metadata() {
+            Ok(_) => return Err(format!("A file already exists at {path:?}").into()),
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => return Err(error.into()),
+            Err(_) => {}
+        }
+        let parent = target
+            .parent()
+            .ok_or("note path has no parent directory")?
+            .to_path_buf();
+        fs::create_dir_all(&parent)?;
+        // The note is written as a synced temporary file that only lands when the name
+        // is still free, the same write a create makes: either it is on disk whole or a
+        // refusal arrives instead.
+        let temporary = NamedTempFile::new_in(&parent)?;
+        temporary.as_file().sync_all()?;
+        match temporary.persist_noclobber(&target) {
+            Ok(_) => {}
+            Err(error) if error.error.kind() == std::io::ErrorKind::AlreadyExists => {
+                return Err(format!("A file already exists at {path:?}").into());
+            }
+            Err(error) => return Err(error.error.into()),
+        }
+        self.invalidate(&relative);
+        self.refresh()?;
+        // The new note is snapshotted in the state it was born in: the empty state.
+        // There is no previous content to preserve — nothing was overwritten — so
+        // this first snapshot is the note's own creation record.
+        self.snapshot(&relative, "new-note")?;
+        Ok(Created { path: relative })
+    }
+
+    /// Create the folder [path] names, creating the folders above it on the way.
+    ///
+    /// A path a file or a folder already occupies is refused, and the file that occupies
+    /// it is left exactly as it was. Nothing is indexed by a folder on its own, so the
+    /// graph does not need to be rebuilt for one.
+    pub fn new_folder(&mut self, path: &str) -> Result<Created> {
+        let components = vault_path_components(path)?;
+        let target = self.root.join(&components.iter().collect::<PathBuf>());
+        match target.symlink_metadata() {
+            Ok(_) => return Err(format!("A file or folder already exists at {path:?}").into()),
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => return Err(error.into()),
+            Err(_) => {}
+        }
+        fs::create_dir_all(&target)?;
+        Ok(Created {
+            path: components.join("/"),
+        })
+    }
+
+    /// Move a note or a folder — with everything under it — to a new vault-relative path.
+    ///
+    /// The move is one rename of the filesystem, so the bytes of every file that moves
+    /// are exactly what they were, frontmatter included. A destination anything already
+    /// occupies is refused, and so is a destination outside the notes root; a move that
+    /// cannot be made leaves the source exactly where it was. A move onto the path the
+    /// entry already has is answered as a success without touching anything.
+    ///
+    /// Every `[[wikilink]]` that resolved to a note the move relocated is rewritten in
+    /// the note that holds it, so the links keep pointing at the note after the change —
+    /// the same text edit a rename makes: only the name inside the brackets changes, the
+    /// code fences and the inline code are skipped, and every other byte of the
+    /// referencing note, frontmatter included, stays exactly as it was. A reference that
+    /// still names its note without a rewrite — one spelling the title, or the stem of a
+    /// file that keeps its name — is left alone, and so is one that pointed somewhere
+    /// else, or nowhere.
+    pub fn move_path(&mut self, path: &str, new_path: &str) -> Result<Moved> {
+        let previous_components = vault_path_components(path)?;
+        let new_components = vault_path_components(new_path)?;
+        let previous_relative = previous_components.join("/");
+        let new_relative = new_components.join("/");
+        if previous_relative == new_relative {
+            self.refresh()?;
+            return Ok(Moved {
+                path: new_relative,
+                previous_path: previous_relative,
+                links_updated: 0,
+                updated_paths: Vec::new(),
+            });
+        }
+        let source = self
+            .root
+            .join(&previous_components.iter().collect::<PathBuf>());
+        let destination = self.root.join(&new_components.iter().collect::<PathBuf>());
+        match fs::symlink_metadata(&source) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Err(format!("{path:?} does not exist in the vault").into());
+            }
+            Err(error) => return Err(error.into()),
+            Ok(_) => {}
+        }
+        match fs::symlink_metadata(&destination) {
+            Ok(_) => {
+                return Err(format!(
+                    "Cannot move {path:?} to {new_path:?}: the destination already exists"
+                )
+                .into());
+            }
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => return Err(error.into()),
+            Err(_) => {}
+        }
+        self.refresh()?;
+
+        // Everything the rewrites need before anything moves: which notes the subtree
+        // carries, and the new text of every note whose references point at one of them.
+        let (pending, links_updated, moved_paths) = {
+            let graph = self.graph();
+            let moved: BTreeSet<usize> = graph
+                .notes
+                .iter()
+                .enumerate()
+                .filter(|(_, note)| {
+                    note.relative_path == previous_relative
+                        || note
+                            .relative_path
+                            .starts_with(&format!("{previous_relative}/"))
+                })
+                .map(|(index, _)| index)
+                .collect();
+            // Where each moved note lands: the entry itself, or the same tail below the
+            // new folder the subtree is moving to.
+            let path_after = |relative: &str| {
+                if relative == previous_relative {
+                    new_relative.clone()
+                } else {
+                    format!("{new_relative}{}", &relative[previous_relative.len()..])
+                }
+            };
+            // The graph the vault answers with after the move, the subtree's notes at
+            // their new paths and every other note where it is. A reference that still
+            // names its note there — one spelling the title, or the stem of a file that
+            // keeps its name — needs no rewrite at all.
+            let mut hypothetical = graph.notes.clone();
+            for index in &moved {
+                hypothetical[*index].relative_path =
+                    path_after(&hypothetical[*index].relative_path);
+            }
+            let after = Graph::build(hypothetical.clone(), Vec::new());
+            let updated = Cell::new(0usize);
+            let mut pending: Vec<(String, String)> = Vec::new();
+            for (position, note) in graph.notes.iter().enumerate() {
+                if let Some(rewritten) = rewrite_references(&note.source, |name| {
+                    let Ok(index) = graph.resolve_body_link(name) else {
+                        return None;
+                    };
+                    if !moved.contains(&index) {
+                        // It pointed somewhere else, or nowhere: this move did not name it.
+                        return None;
+                    }
+                    if after
+                        .resolve_body_link(name)
+                        .is_ok_and(|found| found == index)
+                    {
+                        // It still names the note from where it now sits: no byte changes.
+                        return None;
+                    }
+                    let renamed = reference_after_move(
+                        name,
+                        &graph.notes[index].relative_path,
+                        &hypothetical[index].relative_path,
+                    )?;
+                    updated.set(updated.get() + 1);
+                    Some(renamed)
+                }) {
+                    // A note inside the subtree is rewritten where it arrived at, not
+                    // where it was: the move already carried it there.
+                    let path = if moved.contains(&position) {
+                        path_after(&note.relative_path)
+                    } else {
+                        note.relative_path.clone()
+                    };
+                    pending.push((path, rewritten));
+                }
+            }
+            let moved_paths: Vec<String> = moved
+                .iter()
+                .map(|&index| hypothetical[index].relative_path.clone())
+                .collect();
+            (pending, updated.into_inner(), moved_paths)
+        };
+
+        if let Some(parent) = destination.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        // A rename, never a copy: the bytes are not rewritten, and a failed move leaves
+        // them where they were instead of half-way through a copy.
+        fs::rename(&source, &destination)?;
+
+        // Snapshot, before any rewrite changes a byte: every note the move relocated,
+        // keyed to the path it arrived at, and every note whose references are about to
+        // be rewritten, keyed to its own — each affected note once, even when it is in
+        // both groups, because a rewrite never changes the content it snapshots.
+        let mut affected: BTreeSet<String> = BTreeSet::new();
+        for path in moved_paths
+            .iter()
+            .chain(pending.iter().map(|(path, _)| path))
+        {
+            affected.insert(path.clone());
+        }
+        for path in &affected {
+            self.snapshot(path, "move")?;
+        }
+
+        // The subtree is where the move put it. Now the references that pointed at it: a
+        // failure from here on names what changed and what did not.
+        let root = self.root.clone();
+        let mut changed: Vec<String> = Vec::new();
+        for (position, (path, rewritten)) in pending.iter().enumerate() {
+            if let Err(error) = write_atomically(&root.join(path), rewritten) {
+                let untouched = pending[position..]
+                    .iter()
+                    .map(|(path, _)| path.clone())
+                    .collect::<Vec<_>>();
+                return Err(stop_move(
+                    &error.to_string(),
+                    &previous_relative,
+                    &new_relative,
+                    &changed,
+                    &untouched,
+                ));
+            }
+            changed.push(path.clone());
+        }
+        changed.sort();
+
+        self.invalidate_subtree(&previous_relative);
+        self.invalidate_subtree(&new_relative);
+        self.refresh()?;
+        Ok(Moved {
+            path: new_relative,
+            previous_path: previous_relative,
+            links_updated,
+            updated_paths: changed,
+        })
+    }
+
+    /// Send a note or a folder — with everything under it — to the operating system's
+    /// trash, and answer where it landed.
+    ///
+    /// On macOS the file is trashed in process, through `NSFileManager
+    /// trashItemAtURL:resultingURL:error:`. On a platform without an OS trash the request
+    /// is refused and the file stays exactly where it was: Onyx never deletes a note
+    /// permanently, not even by accident.
+    pub fn trash_path(&mut self, path: &str) -> Result<Trashed> {
+        let components = vault_path_components(path)?;
+        let relative = components.join("/");
+        let target = self.root.join(&components.iter().collect::<PathBuf>());
+        match fs::symlink_metadata(&target) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Err(format!("{path:?} does not exist in the vault").into());
+            }
+            Err(error) => return Err(error.into()),
+            Ok(_) => {}
+        }
+        self.refresh()?;
+        // Snapshot every note the trash is about to take: the entry itself and, when it
+        // is a folder, every note under it. The content is read while the files are
+        // still in the vault, and the snapshots are written once the OS trash answers,
+        // so a refused trash — no OS trash — snapshots nothing, because nothing left.
+        let contents: Vec<(String, String)> = {
+            let graph = self.graph();
+            let prefix = format!("{relative}/");
+            graph
+                .notes
+                .iter()
+                .filter(|note| {
+                    note.relative_path == relative || note.relative_path.starts_with(&prefix)
+                })
+                .map(|note| {
+                    fs::read_to_string(self.root.join(&note.relative_path))
+                        .map(|content| (note.relative_path.clone(), content))
+                        .map_err(Box::<dyn Error>::from)
+                })
+                .collect::<Result<Vec<_>>>()?
+        };
+        let trashed = os_trash(&target)
+            .map_err(|cause| format!("Cannot move {path:?} to the OS trash: {cause}"))?;
+        for (note, content) in &contents {
+            write_snapshot(self.workspace(), note, content, "trash")?;
+        }
+        self.invalidate_subtree(&relative);
+        self.refresh()?;
+        Ok(Trashed {
+            path: relative,
+            trashed,
+        })
+    }
+
+    /// Append one snapshot of the note at [relative], recording [op] as the origin.
+    ///
+    /// The snapshot holds the content the note has now — the content the operation is
+    /// about to replace — read from the note's own file, so a snapshot can never
+    /// describe anything the vault would not have served a moment before.
+    fn snapshot(&self, relative: &str, op: &str) -> Result<()> {
+        let content = fs::read_to_string(self.root.join(relative))?;
+        write_snapshot(&self.workspace, relative, &content, op)
+    }
+
+    /// Replace the body of the note at [relative], snapshotting the content it
+    /// replaces first, and settle the vault on the file that was written.
+    pub fn write_body(&mut self, relative: &str, body: &str) -> Result<()> {
+        self.snapshot(relative, "set-body")?;
+        set_body(&self.root.join(relative), body)?;
+        self.invalidate(relative);
+        self.refresh()
+    }
+
+    /// Set or remove one frontmatter key of the note at [relative], snapshotting the
+    /// content it replaces first.
+    ///
+    /// A rewrite that changes nothing is neither written nor snapshotted, exactly as
+    /// the property write leaves the file — its modification time included — untouched.
+    pub fn write_property(
+        &mut self,
+        relative: &str,
+        key: &str,
+        value: Option<&Value>,
+    ) -> Result<()> {
+        let path = self.root.join(relative);
+        let original = fs::read_to_string(&path)?;
+        let rewritten = set_property_source(&original, key, value)?;
+        if rewritten != original {
+            self.snapshot(relative, "set-property")?;
+            write_atomically(&path, &rewritten)?;
+            self.invalidate(relative);
+        }
+        self.refresh()
+    }
+
+    /// Apply a batch of frontmatter operations to the note at [relative], snapshotting
+    /// the content it replaces first.
+    ///
+    /// A batch that changes nothing is neither written nor snapshotted.
+    pub fn write_properties(&mut self, relative: &str, ops: &[PropertyOp]) -> Result<()> {
+        let path = self.root.join(relative);
+        let original = fs::read_to_string(&path)?;
+        let rewritten = set_properties_source(&original, ops)?;
+        if rewritten == original {
+            self.refresh()?;
+            return Ok(());
+        }
+        self.snapshot(relative, "set-properties")?;
+        write_atomically(&path, &rewritten)?;
+        self.invalidate(relative);
+        self.refresh()
+    }
+
+    /// The snapshots the store keeps for one note, newest first.
+    ///
+    /// Each entry carries its index — 0 is the newest, the position
+    /// [`Vault::restore_snapshot`] restores — the instant it was taken, and the
+    /// operation that produced it.
+    pub fn snapshots(&mut self, reference: &str) -> Result<SnapshotListing> {
+        self.refresh()?;
+        let relative = {
+            let graph = self.graph();
+            let index = graph.resolve(reference)?;
+            graph.notes[index].relative_path.clone()
+        };
+        let directory = snapshot_dir(&self.workspace, &relative);
+        let mut snapshots = Vec::new();
+        for (index, name) in snapshot_names(&directory)?.iter().rev().enumerate() {
+            let (stamp, op) = snapshot_of_name(name)
+                .unwrap_or_else(|| unreachable!("snapshot_names only lists readable names"));
+            snapshots.push(SnapshotInfo {
+                index,
+                timestamp: snapshot_timestamp(stamp),
+                op,
+            });
+        }
+        Ok(SnapshotListing {
+            path: relative,
+            snapshots,
+        })
+    }
+
+    /// Restore one snapshot of a note by its index in [`Vault::snapshots`], 0 being the
+    /// newest, and answer the path the note has now.
+    ///
+    /// The restore goes through the normal write path: the content it replaces is
+    /// snapshotted first, exactly like a body edit. Unlike set-body, which preserves
+    /// the frontmatter the note has now, the whole file is rewritten with the
+    /// snapshot's bytes — frontmatter included, because a snapshot holds the full
+    /// content the note had when it was taken.
+    pub fn restore_snapshot(&mut self, reference: &str, index: usize) -> Result<Restored> {
+        self.refresh()?;
+        let relative = {
+            let graph = self.graph();
+            let resolved = graph.resolve(reference)?;
+            graph.notes[resolved].relative_path.clone()
+        };
+        let directory = snapshot_dir(&self.workspace, &relative);
+        let names = snapshot_names(&directory)?;
+        let name = names
+            .iter()
+            .rev()
+            .nth(index)
+            .ok_or_else(|| {
+                format!(
+                    "No snapshot {index} for {relative:?}: the note has {} snapshots",
+                    names.len()
+                )
+            })?
+            .clone();
+        let content = fs::read_to_string(directory.join(&name))?;
+        self.snapshot(&relative, "restore-snapshot")?;
+        write_atomically(&self.root.join(&relative), &content)?;
+        self.invalidate(&relative);
+        self.refresh()?;
+        Ok(Restored { path: relative })
+    }
+
+    /// Drop every cached note under [root], the path itself included, so the next
+    /// `refresh` re-reads the subtree a move or a trash just disturbed.
+    ///
+    /// The walk finds a note that left its old path and the one it arrived at, but the
+    /// stat stamps it kept for both would still look valid, so they are dropped instead
+    /// of trusted.
+    fn invalidate_subtree(&mut self, root: &str) {
+        let prefix = format!("{root}/");
+        let keys: Vec<String> = self
+            .cache
+            .keys()
+            .filter(|key| key.as_str() == root || key.starts_with(&prefix))
+            .cloned()
+            .collect();
+        for key in keys {
+            self.invalidate(&key);
+        }
     }
 }
 
@@ -732,6 +1253,59 @@ fn stop_rename(
     .into()
 }
 
+/// The name a reference to the note at [previous_path] takes so it names the same note
+/// at [new_path], and `None` when it does not name it by something that moved.
+///
+/// The reference keeps the shape it was written in: a full path becomes the new full
+/// path, a path without its `.md` becomes the new one without it, and a bare stem becomes
+/// the new stem. A name that matches none of the three — a title, say, which a move does
+/// not change — has no reason to be rewritten, and a reference whose text the move does
+/// not change answers `None` so an untouched note is never rewritten.
+fn reference_after_move(name: &str, previous_path: &str, new_path: &str) -> Option<String> {
+    let key = normalize(name);
+    let candidate = if key == normalize(previous_path) {
+        new_path.to_owned()
+    } else if key == normalize(&without_extension(previous_path)) {
+        without_extension(new_path)
+    } else if key == normalize(&stem_of(previous_path)) {
+        stem_of(new_path)
+    } else {
+        return None;
+    };
+    (candidate != name).then_some(candidate)
+}
+
+/// A relative path without its extension: `langs/kotlin.md` is `langs/kotlin`.
+fn without_extension(relative_path: &str) -> String {
+    Path::new(relative_path)
+        .with_extension("")
+        .to_string_lossy()
+        .into_owned()
+}
+
+/// The failure of a write half-way through a move, naming every file on both sides of it.
+fn stop_move(
+    cause: &str,
+    previous_path: &str,
+    new_path: &str,
+    changed: &[String],
+    untouched: &[String],
+) -> Box<dyn Error> {
+    let describe = |paths: &[String]| {
+        if paths.is_empty() {
+            "none".to_owned()
+        } else {
+            paths.join(", ")
+        }
+    };
+    format!(
+        "Move stopped: {cause}. The entry is {new_path} (was {previous_path}). Changed: {}; not changed: {}",
+        describe(changed),
+        describe(untouched)
+    )
+    .into()
+}
+
 /// What [`Vault::delete`] moved, and where it landed.
 pub struct Trashed {
     /// The path the note had, relative to the notes root.
@@ -740,9 +1314,182 @@ pub struct Trashed {
     pub trashed: String,
 }
 
+/// What [`Vault::new_note`] and [`Vault::new_folder`] created, relative to the notes root.
+pub struct Created {
+    /// The path the new entry has, with `/` as the separator.
+    pub path: String,
+}
+
+/// What [`Vault::move_path`] moved.
+pub struct Moved {
+    /// The path the entry has now, relative to the notes root.
+    pub path: String,
+    /// The path it had before, relative to the notes root.
+    pub previous_path: String,
+    /// How many `[[wikilink]]` references were rewritten so they still resolve to the
+    /// notes the move relocated.
+    pub links_updated: usize,
+    /// The paths — relative to the notes root — of the notes whose references were
+    /// rewritten, sorted. A note inside the moved subtree appears at the path it has now.
+    pub updated_paths: Vec<String>,
+}
+
+/// Whether one tree entry is a folder, a Markdown note or an attachment.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub enum TreeKind {
+    Folder,
+    Note,
+    File,
+}
+
+/// One entry of the vault structure: what it is and its vault-relative path.
+pub struct TreeEntry {
+    pub kind: TreeKind,
+    pub path: String,
+}
+
+/// The vault structure one [`Vault::tree`] answer lists.
+pub struct TreeListing {
+    pub entries: Vec<TreeEntry>,
+}
+
 /// The one directory deletions write to: `<vault>/.trash`, which the indexer skips because it is a
 /// dot-directory.
 pub const TRASH_DIRECTORY: &str = ".trash";
+
+/// The hidden directory inside the vault that holds the file-recovery snapshots:
+/// `<vault>/.onyx/snapshots`, a dot-directory the indexer never reads. Like the trash,
+/// it lives in the vault rather than in the notes root, so it survives wherever the
+/// vault is synced and is never listed, searched or indexed as notes.
+pub const SNAPSHOTS_DIRECTORY: &str = ".onyx/snapshots";
+
+/// The most snapshots kept for one note. Every write beyond this prunes the oldest
+/// snapshot of that note first, so the store grows only to this bound.
+pub const MAX_SNAPSHOTS_PER_NOTE: usize = 50;
+
+/// Send the file or folder at [target] to the operating system's trash, answering where it
+/// landed, or the cause the OS gave for the refusal.
+fn os_trash(target: &Path) -> std::result::Result<String, String> {
+    #[cfg(target_os = "macos")]
+    {
+        macos_trash::trash(target)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = target;
+        Err("this platform has no OS trash, and Onyx never deletes a note permanently".to_owned())
+    }
+}
+
+/// The one place Onyx talks to the macOS trash: `NSFileManager
+/// trashItemAtURL:resultingURL:error:`, in process, over libobjc, with no dependency.
+///
+/// Each selector is answered through `objc_msgSend` with the signature that selector
+/// answers; the file never changes its bytes, so nothing here can delete or rewrite a
+/// note — the framework only moves the file out of the vault.
+#[cfg(target_os = "macos")]
+mod macos_trash {
+    use std::ffi::{CStr, CString};
+    use std::os::raw::c_char;
+    use std::os::unix::ffi::OsStrExt;
+    use std::path::Path;
+
+    type Id = *mut std::ffi::c_void;
+    type Sel = *const std::ffi::c_void;
+
+    // Foundation is linked in so the classes below are registered before the first lookup.
+    #[link(name = "Foundation", kind = "framework")]
+    unsafe extern "C" {}
+
+    #[link(name = "objc")]
+    // objc_msgSend is variadic in the C headers, so every typed wrapper below "clashes"
+    // with it by design: spelling the signature each selector answers is how variadic
+    // Objective-C methods are called safely from Rust.
+    #[allow(clashing_extern_declarations)]
+    unsafe extern "C" {
+        fn objc_getClass(name: *const c_char) -> Id;
+        fn sel_registerName(name: *const c_char) -> Sel;
+
+        // objc_msgSend is one symbol for every signature; each wrapper below spells the
+        // types the selector it carries answers.
+        #[link_name = "objc_msgSend"]
+        fn send_class_message(receiver: Id, sel: Sel) -> Id;
+        #[link_name = "objc_msgSend"]
+        fn send_object_message(receiver: Id, sel: Sel, objc: Id) -> Id;
+        #[link_name = "objc_msgSend"]
+        fn send_string_message(receiver: Id, sel: Sel, objc: *const c_char) -> Id;
+        #[link_name = "objc_msgSend"]
+        fn read_string_message(receiver: Id, sel: Sel) -> *const c_char;
+        #[link_name = "objc_msgSend"]
+        fn send_trash_message(
+            receiver: Id,
+            sel: Sel,
+            objc: Id,
+            resulting: *mut Id,
+            error: *mut Id,
+        ) -> bool;
+    }
+
+    /// The class [name] answers with, or the panic that says the framework is not loaded.
+    fn class(name: &str) -> Id {
+        let name = CString::new(name).expect("class names hold no NUL");
+        let class = unsafe { objc_getClass(name.as_ptr()) };
+        assert!(
+            !class.is_null(),
+            "{name:?} must be registered: Foundation is linked in"
+        );
+        class
+    }
+
+    fn selector(name: &str) -> Sel {
+        let name = CString::new(name).expect("selector names hold no NUL");
+        unsafe { sel_registerName(name.as_ptr()) }
+    }
+
+    /// The UTF-8 text of one NSString, for the descriptions the framework answers with.
+    fn utf8(native: Id) -> String {
+        unsafe { CStr::from_ptr(read_string_message(native, selector("UTF8String"))) }
+            .to_string_lossy()
+            .into_owned()
+    }
+
+    /// Trash [path], answering the absolute path the file or folder landed at.
+    pub(super) fn trash(path: &Path) -> std::result::Result<String, String> {
+        let bytes = CString::new(path.as_os_str().as_bytes())
+            .map_err(|_| "the path holds a NUL byte".to_owned())?;
+        unsafe {
+            let native = send_string_message(
+                class("NSString"),
+                selector("stringWithUTF8String:"),
+                bytes.as_ptr(),
+            );
+            let url = send_object_message(class("NSURL"), selector("fileURLWithPath:"), native);
+            let manager = send_class_message(class("NSFileManager"), selector("defaultManager"));
+            let mut resulting: Id = std::ptr::null_mut();
+            let mut error: Id = std::ptr::null_mut();
+            if send_trash_message(
+                manager,
+                selector("trashItemAtURL:resultingItemURL:error:"),
+                url,
+                &mut resulting,
+                &mut error,
+            ) {
+                let trashed = if resulting.is_null() {
+                    String::new()
+                } else {
+                    utf8(send_class_message(resulting, selector("path")))
+                };
+                return Ok(trashed);
+            }
+            let description = if error.is_null() {
+                "the system gave no reason".to_owned()
+            } else {
+                utf8(send_class_message(error, selector("localizedDescription")))
+            };
+            Err(description)
+        }
+    }
+}
 
 /// Move the note at [relative] inside the vault's [root] to `<vault>/.trash/<stamp>-<relative>`.
 ///
@@ -810,6 +1557,174 @@ fn note_below(root: &Path, relative: &str) -> Result<PathBuf> {
         return Err(format!("{relative:?} is not a path inside the notes root").into());
     }
     Ok(candidate)
+}
+
+/// The directory the snapshots of the note at [relative] live in: one directory per
+/// note, mirroring the note's own relative path under `<vault>/.onyx/snapshots`.
+fn snapshot_dir(workspace: &Path, relative: &str) -> PathBuf {
+    workspace.join(SNAPSHOTS_DIRECTORY).join(relative)
+}
+
+/// One snapshot's sidecar manifest: the note the content belongs to, the instant it
+/// was taken, and the operation that produced it.
+#[derive(Serialize)]
+struct SnapshotManifest<'a> {
+    path: &'a str,
+    timestamp: String,
+    op: &'a str,
+}
+
+/// Append one snapshot of [content], keyed to the note at [relative], recording [op]
+/// as the operation that produced it.
+///
+/// A snapshot is two files in the note's own directory: `<stamp>-<op>.md` holds the
+/// full note content — frontmatter included — exactly as it was, and the same name
+/// with `.json` holds the manifest. The stamp is epoch milliseconds, zero-padded and
+/// moved forward one millisecond at a time until the name is free, so file names sort
+/// in exactly the order the snapshots were taken. Nothing here is ever rewritten: a
+/// snapshot is appended, and pruning removes whole snapshots, oldest first.
+fn write_snapshot(workspace: &Path, relative: &str, content: &str, op: &str) -> Result<()> {
+    let directory = snapshot_dir(workspace, relative);
+    fs::create_dir_all(&directory)?;
+    let stamp = next_snapshot_stamp(&directory, op);
+    let base = format!("{stamp:015}-{op}");
+    fs::write(directory.join(format!("{base}.md")), content)?;
+    let manifest = SnapshotManifest {
+        path: relative,
+        timestamp: snapshot_timestamp(stamp),
+        op,
+    };
+    fs::write(
+        directory.join(format!("{base}.json")),
+        serde_json::to_string(&manifest)?,
+    )?;
+    prune_snapshots(&directory)
+}
+
+/// The next free snapshot stamp in [directory] for [op]: epoch milliseconds, moved
+/// forward one millisecond at a time until the name is free, so two snapshots taken
+/// within the same millisecond never collide.
+fn next_snapshot_stamp(directory: &Path, op: &str) -> u64 {
+    let mut stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|since| since.as_millis() as u64)
+        .unwrap_or(0);
+    while directory.join(format!("{stamp:015}-{op}.md")).exists() {
+        stamp += 1;
+    }
+    stamp
+}
+
+/// The UTC instant [stamp] (epoch milliseconds) names, as `YYYY-MM-DDTHH:MM:SS.mmmZ`.
+fn snapshot_timestamp(stamp: u64) -> String {
+    let seconds = (stamp / 1_000) as i64;
+    let (year, month, day) = civil_date(seconds / 86_400);
+    let remaining = seconds % 86_400;
+    format!(
+        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}.{:03}Z",
+        remaining / 3_600,
+        remaining % 3_600 / 60,
+        remaining % 60,
+        stamp % 1_000
+    )
+}
+
+/// The snapshot content files of [directory], oldest first, or an empty list when the
+/// note has none. Only names this store could have written are listed, so a file a
+/// user dropped into the directory is never read back as a snapshot.
+fn snapshot_names(directory: &Path) -> Result<Vec<String>> {
+    let mut names = Vec::new();
+    match fs::read_dir(directory) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(names),
+        Err(error) => return Err(error.into()),
+        Ok(entries) => {
+            for entry in entries {
+                let entry = entry?;
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if snapshot_of_name(&name).is_some() {
+                    names.push(name);
+                }
+            }
+        }
+    }
+    names.sort();
+    Ok(names)
+}
+
+/// The `(stamp, op)` a snapshot file's name carries, or `None` when the name is not
+/// one of this store's: a zero-padded stamp, a dash and the operation that produced it.
+fn snapshot_of_name(name: &str) -> Option<(u64, String)> {
+    let stem = name.strip_suffix(".md")?;
+    let (stamp, op) = stem.split_once('-')?;
+    let stamp = stamp.parse::<u64>().ok()?;
+    Some((stamp, op.to_owned()))
+}
+
+/// Keep at most [`MAX_SNAPSHOTS_PER_NOTE`] snapshots in [directory], pruning the
+/// oldest ones, each with its manifest.
+fn prune_snapshots(directory: &Path) -> Result<()> {
+    let mut names = snapshot_names(directory)?;
+    while names.len() > MAX_SNAPSHOTS_PER_NOTE {
+        let oldest = names.remove(0);
+        fs::remove_file(directory.join(&oldest))?;
+        let manifest = directory.join(format!("{}.json", &oldest[..oldest.len() - 3]));
+        match fs::remove_file(&manifest) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+            Ok(_) => {}
+        }
+    }
+    Ok(())
+}
+
+/// The components [path] names under the notes root, refused when it holds none, when one
+/// is empty, climbs out with `.` or `..`, hides under a dot, or carries a control character.
+///
+/// The indexer skips every entry whose name begins with a dot, so an entry written into a
+/// hidden component would be a file the vault writes and can never read again: the same
+/// rule that refuses a title beginning with a dot refuses a component here.
+fn vault_path_components(path: &str) -> Result<Vec<String>> {
+    if path.is_empty() {
+        return Err("A vault path cannot be empty".into());
+    }
+    let mut components = Vec::new();
+    for component in path.split('/') {
+        if component.is_empty() {
+            return Err(format!("A vault path cannot hold an empty component: {path:?}").into());
+        }
+        if component == "." || component == ".." {
+            return Err(format!(
+                "A vault path cannot climb out of the notes root with . or ..: {path:?}"
+            )
+            .into());
+        }
+        if component.starts_with('.') {
+            return Err(format!(
+                "A vault path cannot hold a hidden component, which the notes root does not index: {path:?}"
+            )
+            .into());
+        }
+        if component.chars().any(char::is_control) {
+            return Err(format!("A vault path cannot hold a control character: {path:?}").into());
+        }
+        components.push(component.to_owned());
+    }
+    Ok(components)
+}
+
+/// The path under the notes root that [path] names for a note, refused when any component
+/// is empty, climbs out, hides under a dot, or when the last one does not name a Markdown file.
+fn note_relative_path(path: &str) -> Result<String> {
+    let components = vault_path_components(path)?;
+    let file = components.last().unwrap();
+    if !file.to_lowercase().ends_with(".md") {
+        return Err(format!("A note path needs an .md extension: {path:?}").into());
+    }
+    let stem = &file[..file.len() - 3];
+    if stem.trim().is_empty() {
+        return Err(format!("A note path needs a name before the extension: {path:?}").into());
+    }
+    Ok(components.join("/"))
 }
 
 /// [path] made absolute against the current directory, with `.` and `..` collapsed lexically.
@@ -1139,20 +2054,6 @@ pub fn set_body(note_path: &Path, body: &str) -> Result<()> {
     write_atomically(note_path, &rewritten)
 }
 
-/// Set, or remove, one frontmatter key of an existing note, preserving every other byte of the
-/// file.
-///
-/// A rewrite that changes nothing is not written at all, so removing a key the note does not have
-/// leaves the file — its modification time included — exactly as it was.
-pub fn set_property(note_path: &Path, key: &str, value: Option<&Value>) -> Result<()> {
-    let original = fs::read_to_string(note_path)?;
-    let rewritten = set_property_source(&original, key, value)?;
-    if rewritten == original {
-        return Ok(());
-    }
-    write_atomically(note_path, &rewritten)
-}
-
 /// [original] with the frontmatter key [key] set to [value], or removed when [value] is `None`.
 ///
 /// The block is edited as text over the span of that one entry, never rebuilt from the model: the
@@ -1319,6 +2220,315 @@ impl Serialize for PropertyEntry<'_> {
             scalar => scalar.serialize(serializer),
         }
     }
+}
+
+/// One operation of a `set-properties` request: set a key, remove a key, or rename a key.
+///
+/// A rename keeps the value the key holds: it is the same entry written under a new name,
+/// never a set of the new key followed by an empty old one. Keys the engine does not model
+/// are ordinary text in the block and take these operations exactly like the modelled ones.
+#[derive(Debug)]
+pub enum PropertyOp {
+    Set { key: String, value: Value },
+    Remove { key: String },
+    Rename { from: String, to: String },
+}
+
+/// Set, remove and rename several frontmatter keys of an existing note in one atomic write,
+/// preserving every other byte of the file.
+///
+/// Every operation is validated before any text is edited and the whole batch is verified
+/// before the file is written, so a request that cannot be honoured touches nothing. A batch
+/// that changes nothing — every operation a no-op — is answered as a success without writing.
+/// Set, remove and rename several frontmatter keys of an existing note in one atomic write,
+/// preserving every other byte of the file.
+///
+/// Every operation is validated before any text is edited and the whole batch is verified
+/// before the file is written, so a request that cannot be honoured touches nothing. A batch
+/// that changes nothing — every operation a no-op — is answered as a success without writing.
+pub fn set_properties_source(original: &str, ops: &[PropertyOp]) -> Result<String> {
+    // Every operation is validated and rendered before any text is touched, so a request
+    // with one bad operation is refused whole.
+    let prepared = ops
+        .iter()
+        .map(prepare_property_op)
+        .collect::<std::result::Result<Vec<_>, Box<dyn Error>>>()?;
+    let rewritten = match split_frontmatter(original)? {
+        Some(split) => {
+            let block = &original[split.yaml.0..split.yaml.1];
+            let line_ending = if block.contains("\r\n") { "\r\n" } else { "\n" };
+            let mut edited = block.to_owned();
+            for op in &prepared {
+                edited = apply_block_op(&edited, op, line_ending)?;
+            }
+            let mut whole = String::with_capacity(original.len() + edited.len());
+            whole.push_str(&original[..split.yaml.0]);
+            whole.push_str(&edited);
+            whole.push_str(&original[split.yaml.1..]);
+            whole
+        }
+        None => {
+            let line_ending = if original.contains("\r\n") {
+                "\r\n"
+            } else {
+                "\n"
+            };
+            let mut block = String::new();
+            for op in &prepared {
+                match op {
+                    PreparedOp::Set { entry, .. } => {
+                        block.push_str(&entry.replace('\n', line_ending));
+                        block.push_str(line_ending);
+                    }
+                    PreparedOp::Remove { .. } => {
+                        // A block the note never had holds nothing to remove.
+                    }
+                    PreparedOp::Rename { from, .. } => {
+                        return Err(
+                            format!("Cannot rename {from:?}: the note has no such key").into()
+                        );
+                    }
+                }
+            }
+            if block.is_empty() {
+                return Ok(original.to_owned());
+            }
+            // A byte-order mark belongs at the very start of the file, so the new block is
+            // written after it rather than in front of it.
+            let (bom, text) = match original.strip_prefix('\u{feff}') {
+                Some(text) => ("\u{feff}", text),
+                None => ("", original),
+            };
+            format!("{bom}---{line_ending}{block}---{line_ending}{line_ending}{text}")
+        }
+    };
+    ensure_properties_landed(&rewritten, ops, &prepared)?;
+    Ok(rewritten)
+}
+
+/// One [`PropertyOp`] with its key validated and its text rendered, ready to edit the block.
+enum PreparedOp {
+    Set {
+        key: String,
+        entry: String,
+    },
+    Remove {
+        key: String,
+    },
+    Rename {
+        from: String,
+        to: String,
+        key_text: String,
+    },
+}
+
+fn prepare_property_op(op: &PropertyOp) -> Result<PreparedOp> {
+    match op {
+        PropertyOp::Set { key, value } => {
+            let key = property_key(key)?;
+            Ok(PreparedOp::Set {
+                key: key.clone(),
+                entry: block_property_entry(&key, value)?,
+            })
+        }
+        PropertyOp::Remove { key } => Ok(PreparedOp::Remove {
+            key: property_key(key)?,
+        }),
+        PropertyOp::Rename { from, to } => {
+            let from = property_key(from)?;
+            let to = property_key(to)?;
+            Ok(PreparedOp::Rename {
+                from,
+                to: to.clone(),
+                key_text: rendered_property_key(&to)?,
+            })
+        }
+    }
+}
+
+/// The YAML text of one frontmatter entry in the style `set-properties` writes, without its
+/// final line ending: a scalar after `key: `, or a block list — `key:` and one `  - item` line
+/// per item — the way Obsidian writes lists.
+///
+/// Each item and each scalar is serialized by the same library the engine reads YAML with, so a
+/// value that would otherwise be read back as something else — a number, a boolean, a null, a
+/// YAML 1.1 date — is written quoted. That is the whole rule for what a value becomes: the JSON
+/// type the request sent is the YAML type the file holds, and nothing is guessed from what the
+/// text looks like. The one exception is an empty list, written in flow style — `key: []` —
+/// because a block list with no items is what YAML reads back as a null.
+fn block_property_entry(key: &str, value: &Value) -> Result<String> {
+    if !is_property_value(value) {
+        return Err(format!(
+            "A property value must be a string, a number, a boolean or a list of those: {value:?} is none of them"
+        )
+        .into());
+    }
+    let key_text = rendered_property_key(key)?;
+    match value {
+        Value::Array(items) if !items.is_empty() => {
+            let mut entry = format!("{key_text}:\n");
+            for item in items {
+                let rendered = rendered_scalar(item)?;
+                let mut lines = rendered.split('\n');
+                entry.push_str(&format!("  - {}\n", lines.next().unwrap_or_default()));
+                // A multi-line item — a block scalar the serializer chose — keeps its body
+                // two columns deeper, where it belongs under the `- ` that carries it.
+                for line in lines {
+                    entry.push_str(&format!("  {line}\n"));
+                }
+            }
+            Ok(entry.trim_end_matches('\n').to_owned())
+        }
+        Value::Array(_) => Ok(format!("{key_text}: []")),
+        scalar => {
+            let rendered = rendered_scalar(scalar)?;
+            Ok(format!("{key_text}: {rendered}"))
+        }
+    }
+}
+
+/// The YAML text the serializer writes for one scalar value, without its final line ending.
+fn rendered_scalar(value: &Value) -> Result<String> {
+    let mut probe = BTreeMap::new();
+    probe.insert("k", PropertyEntry(value));
+    let yaml = serde_saphyr::to_string(&probe)?;
+    yaml.strip_prefix("k: ")
+        .map(|rest| rest.trim_end_matches('\n').to_owned())
+        .ok_or_else(|| "a property value could not be serialized".into())
+}
+
+/// The key [key] as an entry line writes it: plain when the block can carry it so, quoted when
+/// only a quoted key reads back as [key].
+fn rendered_property_key(key: &str) -> Result<String> {
+    let mut probe = BTreeMap::new();
+    probe.insert(key, "");
+    let yaml = serde_saphyr::to_string(&probe)?;
+    let line = yaml.trim_end_matches('\n');
+    line.strip_suffix(": \"\"")
+        .map(str::to_owned)
+        .ok_or_else(|| {
+            let message = format!(
+                "A property key cannot be written: {key:?} is not a key the block can hold"
+            );
+            message.into()
+        })
+}
+
+/// The byte index, within [line], of the colon that ends its top-level key, quoted or not.
+fn property_key_colon(line: &str) -> Option<usize> {
+    let bytes = line.as_bytes();
+    let quoted_end = |start: usize, quote: u8| -> Option<usize> {
+        let mut index = start;
+        while index < bytes.len() {
+            match bytes[index] {
+                b'\\' => index += 2,
+                byte if byte == quote => {
+                    return line[index + 1..].find(':').map(|colon| index + 1 + colon);
+                }
+                _ => index += 1,
+            }
+        }
+        None
+    };
+    match bytes.first() {
+        Some(b'"') => quoted_end(1, b'"'),
+        Some(b'\'') => quoted_end(1, b'\''),
+        _ => line.find(':'),
+    }
+}
+
+/// Apply one prepared operation to [block], in the line ending the block was written with.
+fn apply_block_op(block: &str, op: &PreparedOp, line_ending: &str) -> Result<String> {
+    match op {
+        PreparedOp::Set { key, entry } => Ok(set_block_entry(
+            block,
+            key,
+            &entry.replace('\n', line_ending),
+            line_ending,
+        )),
+        PreparedOp::Remove { key } => Ok(remove_block_entry(block, key)),
+        PreparedOp::Rename { from, to, key_text } => {
+            let Some(span) = entry_span(block, from) else {
+                return Err(format!("Cannot rename {from:?}: the note has no such key").into());
+            };
+            if entry_span(block, to).is_some() {
+                return Err(format!(
+                    "Cannot rename {from:?} to {to:?}: the note already has a {to:?} key"
+                )
+                .into());
+            }
+            // Only the key text of the entry's first line changes: the value bytes, the
+            // quoting and the line ending it was written with stay exactly as they were.
+            let line_end = block[span.start..]
+                .find('\n')
+                .map(|index| span.start + index + 1)
+                .unwrap_or(span.end);
+            let line = &block[span.start..line_end];
+            let colon = property_key_colon(line).ok_or_else(|| {
+                format!("Cannot rename {from:?}: the entry line cannot carry {to:?} as its key")
+            })?;
+            let mut renamed = String::with_capacity(block.len() + key_text.len());
+            renamed.push_str(&block[..span.start]);
+            renamed.push_str(key_text);
+            renamed.push_str(&line[colon..]);
+            renamed.push_str(&block[line_end..]);
+            Ok(renamed)
+        }
+    }
+}
+
+/// Refuse [source] unless its frontmatter block reads back with every operation applied: each
+/// set key holding its value, each removed key gone, and each renamed key absent under its old
+/// name and present under the new one.
+///
+/// This is the guard that lets the batch be a text edit: whatever the block does with the text
+/// that was written — a flow mapping that swallowed it, a value quoted into something else — is
+/// caught here, before the file is touched.
+fn ensure_properties_landed(
+    source: &str,
+    ops: &[PropertyOp],
+    prepared: &[PreparedOp],
+) -> Result<()> {
+    let landed = match split_frontmatter(source)? {
+        Some(split) => {
+            let yaml = source[split.yaml.0..split.yaml.1].replace("\r\n", "\n");
+            serde_saphyr::from_str::<Option<BTreeMap<String, Value>>>(&yaml)
+                .map_err(|error| {
+                    format!(
+                        "Properties cannot be written here: this note's frontmatter block cannot carry them: {error}"
+                    )
+                })?
+                .unwrap_or_default()
+        }
+        None => BTreeMap::new(),
+    };
+    let refuse = |key: &str| {
+        format!(
+            "A property cannot be written here: this note's frontmatter block cannot carry {key:?} unchanged"
+        )
+    };
+    for (op, prepared) in ops.iter().zip(prepared) {
+        match (op, prepared) {
+            (PropertyOp::Set { value, .. }, PreparedOp::Set { key, .. }) => {
+                if landed.get(key.as_str()) != Some(value) {
+                    return Err(refuse(key).into());
+                }
+            }
+            (PropertyOp::Remove { .. }, PreparedOp::Remove { key }) => {
+                if landed.contains_key(key.as_str()) {
+                    return Err(refuse(key).into());
+                }
+            }
+            (PropertyOp::Rename { .. }, PreparedOp::Rename { from, to, .. }) => {
+                if landed.contains_key(from.as_str()) || !landed.contains_key(to.as_str()) {
+                    return Err(refuse(to).into());
+                }
+            }
+            // Both vectors are built from the same operations, in the same order.
+            _ => unreachable!("prepared operations must match the operations they came from"),
+        }
+    }
+    Ok(())
 }
 
 /// Replace the `title` of an existing note, preserving every other byte of the file.
@@ -1735,6 +2945,102 @@ pub fn delete_payload<'a>(graph: &'a Graph, trashed: &'a Trashed) -> Payload<'a>
     })
 }
 
+/// The payload of a `tree`: the vault structure flat, folders, Markdown notes and
+/// attachments sorted by path.
+pub fn tree_payload<'a>(listing: &'a TreeListing, warnings: &'a [String]) -> Payload<'a> {
+    Payload::Tree(TreeResponse {
+        entries: listing
+            .entries
+            .iter()
+            .map(|entry| TreeEntryJson {
+                kind: match entry.kind {
+                    TreeKind::Folder => "folder",
+                    TreeKind::Note => "note",
+                    TreeKind::File => "file",
+                },
+                path: &entry.path,
+            })
+            .collect(),
+        warnings,
+    })
+}
+
+/// One entry of a `snapshots` answer: its index, the instant it was taken, and the
+/// operation that produced it.
+#[derive(Serialize)]
+pub struct SnapshotJson {
+    index: usize,
+    timestamp: String,
+    op: String,
+}
+
+/// The answer to `snapshots`: one note's recovery history, newest first.
+#[derive(Serialize)]
+pub struct SnapshotsResponse<'a> {
+    /// The path the note answers by, relative to the notes root.
+    path: &'a str,
+    snapshots: Vec<SnapshotJson>,
+    warnings: &'a [String],
+}
+
+/// One snapshot of a [`Vault::snapshots`] listing, as the vault answers it.
+pub struct SnapshotInfo {
+    pub index: usize,
+    pub timestamp: String,
+    pub op: String,
+}
+
+/// What a [`Vault::snapshots`] query answers.
+pub struct SnapshotListing {
+    /// The path the note answers by, relative to the notes root.
+    pub path: String,
+    /// The snapshots, newest first, each with its index, instant and operation.
+    pub snapshots: Vec<SnapshotInfo>,
+}
+
+/// What [`Vault::restore_snapshot`] restored.
+pub struct Restored {
+    /// The path the note has now, relative to the notes root.
+    pub path: String,
+}
+
+/// The payload of a `snapshots` query: the note's recovery history, newest first.
+pub fn snapshots_payload<'a>(listing: &'a SnapshotListing, warnings: &'a [String]) -> Payload<'a> {
+    Payload::Snapshots(SnapshotsResponse {
+        path: &listing.path,
+        snapshots: listing
+            .snapshots
+            .iter()
+            .map(|snapshot| SnapshotJson {
+                index: snapshot.index,
+                timestamp: snapshot.timestamp.clone(),
+                op: snapshot.op.clone(),
+            })
+            .collect(),
+        warnings,
+    })
+}
+
+/// The payload of a `new-note` or a `new-folder`: what was created, relative to the notes root.
+pub fn created_payload<'a>(created: &'a Created, warnings: &'a [String]) -> Payload<'a> {
+    Payload::Created(CreatedResponse {
+        path: &created.path,
+        warnings,
+    })
+}
+
+/// The payload of a `move`: where the entry went, where it was, and the references that
+/// followed it.
+pub fn move_payload<'a>(moved: &'a Moved, warnings: &'a [String]) -> Payload<'a> {
+    Payload::Moved(MoveResponse {
+        path: &moved.path,
+        previous_path: &moved.previous_path,
+        links_updated: moved.links_updated,
+        updated_paths: &moved.updated_paths,
+        warnings,
+    })
+}
+
 /// The one sentence about the links a rename left behind, so no surface has to phrase it twice.
 pub fn broken_links_note(count: usize) -> String {
     if count == 1 {
@@ -1987,11 +3293,48 @@ pub struct RenameResponse<'a> {
     warnings: &'a [String],
 }
 
-/// The answer to `delete`: what moved, and where it landed, relative to the vault.
+/// The answer to `delete` (and to `trash`): what moved, and where it landed.
+///
+/// For `delete` the `trashed` path is relative to the vault; for `trash` it is the
+/// absolute path where the OS trash put the file, because that file left the vault.
 #[derive(Serialize)]
 pub struct DeleteResponse<'a> {
     path: &'a str,
     trashed: &'a str,
+    warnings: &'a [String],
+}
+
+/// One entry of a `tree` answer: what it is and its vault-relative path.
+#[derive(Serialize)]
+pub struct TreeEntryJson<'a> {
+    kind: &'a str,
+    path: &'a str,
+}
+
+/// The answer to `tree`: the vault structure, flat and sorted.
+#[derive(Serialize)]
+pub struct TreeResponse<'a> {
+    entries: Vec<TreeEntryJson<'a>>,
+    warnings: &'a [String],
+}
+
+/// The answer to `new-note` and `new-folder`: what was created, relative to the notes root.
+#[derive(Serialize)]
+pub struct CreatedResponse<'a> {
+    path: &'a str,
+    warnings: &'a [String],
+}
+
+/// The answer to `move`: where the entry went, where it was, and the references that
+/// followed it.
+#[derive(Serialize)]
+pub struct MoveResponse<'a> {
+    path: &'a str,
+    previous_path: &'a str,
+    /// How many `[[wikilink]]` references were rewritten so they still resolve.
+    links_updated: usize,
+    /// The paths of the notes whose references were rewritten, sorted.
+    updated_paths: &'a [String],
     warnings: &'a [String],
 }
 
@@ -2071,6 +3414,10 @@ pub enum Payload<'a> {
     Backlinks(BacklinksResponse<'a>),
     Rename(RenameResponse<'a>),
     Delete(DeleteResponse<'a>),
+    Tree(TreeResponse<'a>),
+    Created(CreatedResponse<'a>),
+    Moved(MoveResponse<'a>),
+    Snapshots(SnapshotsResponse<'a>),
     VaultGraph(VaultGraphResponse<'a>),
     Layout(LayoutResponse),
 }
@@ -2233,9 +3580,17 @@ fn answer(vault: &mut Vault, request: &Value, id: &Value) -> Result<String> {
     match request.get("cmd").and_then(Value::as_str) {
         Some("set-body") => return write_body(vault, request, id),
         Some("set-property") => return write_property(vault, request, id),
+        Some("set-properties") => return write_properties(vault, request, id),
         Some("create") => return create(vault, request, id),
         Some("rename") => return rename(vault, request, id),
         Some("delete") => return delete(vault, request, id),
+        Some("tree") => return tree_line(vault, id),
+        Some("new-note") => return new_note_line(vault, request, id),
+        Some("new-folder") => return new_folder_line(vault, request, id),
+        Some("move") => return move_line(vault, request, id),
+        Some("trash") => return trash_line(vault, request, id),
+        Some("snapshots") => return snapshots_line(vault, request, id),
+        Some("restore-snapshot") => return restore_snapshot_line(vault, request, id),
         Some("graph-all") => return vault_graph_line(vault, id),
         Some("layout") => return layout_line(vault, request, id),
         _ => {}
@@ -2262,9 +3617,7 @@ fn write_body(vault: &mut Vault, request: &Value, id: &Value) -> Result<String> 
         let index = graph.resolve(&note)?;
         graph.notes[index].relative_path.clone()
     };
-    set_body(&vault.root().join(&relative), &body)?;
-    vault.invalidate(&relative);
-    vault.refresh()?;
+    vault.write_body(&relative, &body)?;
     let index = vault.graph().resolve(&note)?;
     show_line(vault.graph(), &vault.graph().notes[index], id)
 }
@@ -2283,9 +3636,7 @@ fn write_property(vault: &mut Vault, request: &Value, id: &Value) -> Result<Stri
         let index = graph.resolve(&note)?;
         graph.notes[index].relative_path.clone()
     };
-    set_property(&vault.root().join(&relative), &key, value.as_ref())?;
-    vault.invalidate(&relative);
-    vault.refresh()?;
+    vault.write_property(&relative, &key, value.as_ref())?;
     let index = vault
         .graph()
         .notes
@@ -2293,6 +3644,93 @@ fn write_property(vault: &mut Vault, request: &Value, id: &Value) -> Result<Stri
         .position(|note| note.relative_path == relative)
         .ok_or_else(|| format!("the note {relative} is missing from the vault"))?;
     show_line(vault.graph(), &vault.graph().notes[index], id)
+}
+
+/// Set, remove and rename several frontmatter keys in one atomic write and answer with the note
+/// as it now reads, in the same shape `show` produces, so a properties panel needs no follow-up
+/// request after a save.
+///
+/// The note is found by the path it had before the edit, because the edit may itself have changed
+/// the `title` the vault knows it by. Nothing is written unless every operation can be honoured:
+/// the batch is validated, applied over the block as text and verified before the file changes.
+fn write_properties(vault: &mut Vault, request: &Value, id: &Value) -> Result<String> {
+    let note = required(request, "set-properties", "note")?;
+    let ops = property_ops(request)?;
+    let relative = {
+        let graph = vault.graph();
+        let index = graph.resolve(&note)?;
+        graph.notes[index].relative_path.clone()
+    };
+    vault.write_properties(&relative, &ops)?;
+    let index = vault
+        .graph()
+        .notes
+        .iter()
+        .position(|note| note.relative_path == relative)
+        .ok_or_else(|| format!("the note {relative} is missing from the vault"))?;
+    show_line(vault.graph(), &vault.graph().notes[index], id)
+}
+
+/// The operations a `set-properties` request carries, in the order the client sent them.
+fn property_ops(request: &Value) -> Result<Vec<PropertyOp>> {
+    let Some(ops) = request.get("ops") else {
+        return Err("a set-properties request needs an \"ops\" array of operations".into());
+    };
+    let Value::Array(ops) = ops else {
+        return Err("\"ops\" must be an array of operations".into());
+    };
+    ops.iter().map(property_op).collect()
+}
+
+/// One operation of a `set-properties` request: an object naming exactly one of `set`, `remove`
+/// or `rename`, with the value to set or the new name beside it.
+fn property_op(value: &Value) -> Result<PropertyOp> {
+    let object = value
+        .as_object()
+        .ok_or("each set-properties operation must be a JSON object")?;
+    let named = ["set", "remove", "rename"]
+        .into_iter()
+        .filter(|kind| object.contains_key(*kind))
+        .count();
+    if named != 1 {
+        return Err(
+            "a set-properties operation must name exactly one of \"set\", \"remove\" or \"rename\""
+                .into(),
+        );
+    }
+    if let Some(set) = object.get("set") {
+        let key = set.as_str().ok_or("\"set\" must be a string key")?;
+        let value = object
+            .get("value")
+            .ok_or("a \"set\" operation needs a \"value\"")?;
+        if !is_property_value(value) {
+            return Err(
+                "A property value must be a string, a number, a boolean or a list of those".into(),
+            );
+        }
+        return Ok(PropertyOp::Set {
+            key: key.to_owned(),
+            value: value.clone(),
+        });
+    }
+    if let Some(remove) = object.get("remove") {
+        let key = remove.as_str().ok_or("\"remove\" must be a string key")?;
+        return Ok(PropertyOp::Remove {
+            key: key.to_owned(),
+        });
+    }
+    let from = object
+        .get("rename")
+        .and_then(Value::as_str)
+        .ok_or("\"rename\" must be a string key")?;
+    let to = object
+        .get("to")
+        .and_then(Value::as_str)
+        .ok_or("a \"rename\" operation needs a string \"to\"")?;
+    Ok(PropertyOp::Rename {
+        from: from.to_owned(),
+        to: to.to_owned(),
+    })
 }
 
 /// The value a `set-property` request sets, or `None` when it removes the key.
@@ -2399,6 +3837,87 @@ fn delete(vault: &mut Vault, request: &Value, id: &Value) -> Result<String> {
         error: None,
     };
     Ok(serde_json::to_string(&response)?)
+}
+
+/// Answer with the vault structure, the same payload `--json tree` publishes.
+fn tree_line(vault: &mut Vault, id: &Value) -> Result<String> {
+    let listing = vault.tree()?;
+    line_with_payload(id, tree_payload(&listing, &vault.graph().warnings))
+}
+
+/// Create an empty Markdown note at the requested path and answer with it in the `show`
+/// shape, so a client needs no follow-up request after it creates.
+fn new_note_line(vault: &mut Vault, request: &Value, id: &Value) -> Result<String> {
+    let path = required(request, "new-note", "path")?;
+    let created = vault.new_note(&path)?;
+    note_line_after(vault, &created.path, id)
+}
+
+/// Create the folder at the requested path and answer with what was created.
+fn new_folder_line(vault: &mut Vault, request: &Value, id: &Value) -> Result<String> {
+    let path = required(request, "new-folder", "path")?;
+    let created = vault.new_folder(&path)?;
+    line_with_payload(id, created_payload(&created, &vault.graph().warnings))
+}
+
+/// Move the entry at the requested path and answer with where it went and where it was.
+fn move_line(vault: &mut Vault, request: &Value, id: &Value) -> Result<String> {
+    let path = required(request, "move", "path")?;
+    let new_path = required(request, "move", "new_path")?;
+    let moved = vault.move_path(&path, &new_path)?;
+    line_with_payload(id, move_payload(&moved, &vault.graph().warnings))
+}
+
+/// Send the entry at the requested path to the OS trash and answer where it landed.
+fn trash_line(vault: &mut Vault, request: &Value, id: &Value) -> Result<String> {
+    let path = required(request, "trash", "path")?;
+    let trashed = vault.trash_path(&path)?;
+    // The same shape `delete` answers with: what moved and where it landed, with the
+    // landing spot absolute, because an OS-trashed file left the vault.
+    line_with_payload(id, delete_payload(vault.graph(), &trashed))
+}
+
+/// Answer with one note's recovery snapshots, newest first.
+fn snapshots_line(vault: &mut Vault, request: &Value, id: &Value) -> Result<String> {
+    let note = required(request, "snapshots", "note")?;
+    let listing = vault.snapshots(&note)?;
+    line_with_payload(id, snapshots_payload(&listing, &vault.graph().warnings))
+}
+
+/// Restore one snapshot of a note and answer with the note as it now reads, in the
+/// same shape `show` produces, so a client needs no follow-up request after restoring.
+fn restore_snapshot_line(vault: &mut Vault, request: &Value, id: &Value) -> Result<String> {
+    let note = required(request, "restore-snapshot", "note")?;
+    let index = request
+        .get("index")
+        .and_then(Value::as_u64)
+        .ok_or("a restore-snapshot request needs a non-negative integer \"index\"")?
+        as usize;
+    let restored = vault.restore_snapshot(&note, index)?;
+    note_line_after(vault, &restored.path, id)
+}
+
+/// One successful response line carrying a payload, so no surface has to rephrase it.
+fn line_with_payload(id: &Value, payload: Payload<'_>) -> Result<String> {
+    let response = ServeResponse {
+        id,
+        ok: true,
+        result: Some(payload),
+        error: None,
+    };
+    Ok(serde_json::to_string(&response)?)
+}
+
+/// The note as it now reads, in the same shape `show` produces, so a client that just
+/// created or moved a note needs no follow-up request.
+fn note_line_after(vault: &mut Vault, relative: &str, id: &Value) -> Result<String> {
+    let index = vault
+        .graph()
+        .notes
+        .iter()
+        .position(|note| note.relative_path == relative)
+        .ok_or_else(|| format!("the note {relative} is missing from the vault"))?;
+    show_line(vault.graph(), &vault.graph().notes[index], id)
 }
 
 /// One successful response carrying a note, in the same shape `show` produces.
@@ -2870,5 +4389,36 @@ Proyecto SaaS renovado.
             "notes/new-name.md"
         );
         assert_eq!(reference_after_rename("a/b/old.md", "n"), "a/b/n.md");
+    }
+
+    #[test]
+    fn a_moved_reference_keeps_the_shape_it_was_written_in() {
+        assert_eq!(
+            reference_after_move("langs/kotlin", "langs/kotlin.md", "languages/kotlin.md").unwrap(),
+            "languages/kotlin"
+        );
+        assert_eq!(
+            reference_after_move("langs/kotlin.md", "langs/kotlin.md", "languages/kotlin.md")
+                .unwrap(),
+            "languages/kotlin.md"
+        );
+        // A bare stem follows the stem, wherever the note went.
+        assert_eq!(
+            reference_after_move("kotlin", "langs/kotlin.md", "languages/kotlin-jvm.md").unwrap(),
+            "kotlin-jvm"
+        );
+        // A name the move did not change — the title, or the same stem on a folder move —
+        // has nothing to rewrite.
+        assert_eq!(
+            reference_after_move("kotlin", "langs/kotlin.md", "languages/kotlin.md"),
+            None
+        );
+        // A name that never named the note by a path or a stem is not touched. Matching is
+        // the normalized one the graph itself resolves with, so `Kotlin` names the stem
+        // `kotlin` exactly as `[[Kotlin]]` resolves today.
+        assert_eq!(
+            reference_after_move("spring", "langs/kotlin.md", "languages/kotlin.md"),
+            None
+        );
     }
 }

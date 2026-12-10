@@ -1,3 +1,4 @@
+use serde_json::{Value, json};
 use std::fs;
 use std::path::Path;
 use std::process::{Command, Output};
@@ -10,6 +11,28 @@ fn run(workspace: &Path, args: &[&str]) -> Output {
         .args(args)
         .output()
         .unwrap()
+}
+
+/// Run one command with [stdin] as its standard input.
+fn run_with_stdin(workspace: &Path, args: &[&str], stdin: &str) -> Output {
+    use std::io::Write as _;
+    use std::process::Stdio;
+    let mut child = Command::new(env!("CARGO_BIN_EXE_onyx"))
+        .arg("--workspace")
+        .arg(workspace)
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(stdin.as_bytes())
+        .unwrap();
+    child.wait_with_output().unwrap()
 }
 
 fn successful(output: Output) -> String {
@@ -676,5 +699,399 @@ fn rename_names_the_file_after_the_title_and_rewrites_the_links_to_it() {
         fs::read_to_string(root.join("Kotlin VM.md"))
             .unwrap()
             .contains("title: Kotlin VM")
+    );
+}
+
+/// Una nota con un comentario dentro del bloque y valores con su ortografia propia,
+/// para probar que `set-properties` solo toca las lineas de las claves que edita.
+const PROPERTIES_NOTE: &str = "---
+id: alpine
+title: Alpine
+status: 'active'
+# Un comentario dentro del bloque.
+tags: [draft]
+---
+
+Cuerpo.
+";
+
+#[test]
+fn set_properties_edits_properties_from_the_command_line() {
+    let workspace = tempdir().unwrap();
+    let root = workspace.path();
+    fs::write(root.join("note.md"), PROPERTIES_NOTE).unwrap();
+
+    let written = successful(run(
+        root,
+        &[
+            "set-properties",
+            "Alpine",
+            "--set",
+            "weight=7",
+            "--set",
+            "draft=true",
+            "--set",
+            "areas=[\"perfiles\",\"a: b\"]",
+            "--remove",
+            "tags",
+            "--rename",
+            "status=period",
+        ],
+    ));
+    assert_eq!(written.trim(), "note.md", "{written}");
+    assert_eq!(
+        fs::read_to_string(root.join("note.md")).unwrap(),
+        "---
+id: alpine
+title: Alpine
+period: 'active'
+# Un comentario dentro del bloque.
+weight: 7
+draft: true
+areas:
+  - perfiles
+  - \"a: b\"
+---
+
+Cuerpo.
+",
+        "sets run first and append, then the removal, then the rename in place; the comment, the body and the value bytes stay"
+    );
+
+    // Con --json publica la misma forma que show, igual que el protocolo.
+    fs::write(root.join("note.md"), PROPERTIES_NOTE).unwrap();
+    let payload: Value = serde_json::from_str(&successful(run(
+        root,
+        &["--json", "set-properties", "Alpine", "--set", "state=done"],
+    )))
+    .unwrap();
+    assert_eq!(payload["path"], "note.md", "{payload}");
+    assert_eq!(payload["frontmatter"]["state"], "done");
+    assert_eq!(payload["frontmatter"]["status"], "active");
+    assert_eq!(payload["title"], "Alpine");
+    assert_eq!(payload["warnings"], json!([]));
+}
+
+#[test]
+fn set_properties_refuses_a_bad_operation_and_leaves_the_file_alone() {
+    let workspace = tempdir().unwrap();
+    let root = workspace.path();
+    fs::write(root.join("note.md"), PROPERTIES_NOTE).unwrap();
+
+    let cases: [&[&str]; 5] = [
+        // Renombrar sobre una clave que ya existe.
+        &["set-properties", "Alpine", "--rename", "status=tags"],
+        // Un objeto no es un valor de propiedad.
+        &["set-properties", "Alpine", "--set", "meta={\"a\":1}"],
+        // La identidad del vault no se toca desde las propiedades.
+        &["set-properties", "Alpine", "--remove", "id"],
+        &["set-properties", "Alpine", "--rename", "status"],
+        &["set-properties", "Alpine", "--set", "novalue"],
+    ];
+    for args in cases {
+        let output = run(root, args);
+        assert!(
+            !output.status.success(),
+            "{args:?} must be refused: {}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+        assert!(
+            !String::from_utf8_lossy(&output.stderr).is_empty(),
+            "{args:?} must say why"
+        );
+    }
+
+    assert_eq!(
+        fs::read_to_string(root.join("note.md")).unwrap(),
+        PROPERTIES_NOTE,
+        "no refused request may touch the file"
+    );
+
+    // Una nota que no existe también se rechaza.
+    let missing = run(root, &["set-properties", "Missing", "--set", "a=x"]);
+    assert!(!missing.status.success());
+    assert!(String::from_utf8_lossy(&missing.stderr).contains("not found"));
+}
+
+fn tree_vault() -> tempfile::TempDir {
+    let workspace = tempfile::tempdir().unwrap();
+    let root = workspace.path();
+    fs::write(
+        root.join("kotlin.md"),
+        "---\nid: kotlin\ntitle: Kotlin\n---\n\nLenguaje.\n",
+    )
+    .unwrap();
+    fs::create_dir_all(root.join("projects/2024")).unwrap();
+    fs::create_dir_all(root.join("projects/empty")).unwrap();
+    fs::write(
+        root.join("projects/2024/plan.md"),
+        "---\ntitle: Plan\n---\n\nCuerpo.\n",
+    )
+    .unwrap();
+    fs::write(root.join("projects/notas.txt"), "No es una nota.\n").unwrap();
+    workspace
+}
+
+#[test]
+fn tree_prints_the_vault_structure_and_matches_the_json_payload() {
+    let workspace = tree_vault();
+    let root = workspace.path();
+    assert_eq!(
+        successful(run(root, &["tree"])),
+        "note  kotlin.md\
+         \nfolder  projects\
+         \nfolder  projects/2024\
+         \nnote  projects/2024/plan.md\
+         \nfolder  projects/empty\
+         \nfile  projects/notas.txt\
+         \n"
+    );
+
+    let payload: serde_json::Value =
+        serde_json::from_str(&successful(run(root, &["--json", "tree"]))).unwrap();
+    assert_eq!(
+        payload["entries"],
+        serde_json::json!([
+            {"kind": "note", "path": "kotlin.md"},
+            {"kind": "folder", "path": "projects"},
+            {"kind": "folder", "path": "projects/2024"},
+            {"kind": "note", "path": "projects/2024/plan.md"},
+            {"kind": "folder", "path": "projects/empty"},
+            {"kind": "file", "path": "projects/notas.txt"},
+        ])
+    );
+}
+
+#[test]
+fn new_note_creates_parents_and_new_folder_creates_folders_refusing_collisions() {
+    let workspace = tempdir().unwrap();
+    let root = workspace.path();
+
+    let created = successful(run(root, &["new-note", "projects/ideas/hoy.md"]));
+    assert_eq!(created.trim(), "projects/ideas/hoy.md");
+    let path = root.join("projects/ideas/hoy.md");
+    assert!(path.is_file());
+    assert_eq!(fs::read(&path).unwrap().len(), 0, "the note is empty");
+
+    // The same path is refused, and the empty note is untouched.
+    let again = run(root, &["new-note", "projects/ideas/hoy.md"]);
+    assert!(!again.status.success());
+    assert!(
+        String::from_utf8_lossy(&again.stderr).contains("already exists"),
+        "{}",
+        String::from_utf8_lossy(&again.stderr)
+    );
+    assert_eq!(fs::read(&path).unwrap().len(), 0);
+
+    let folder = successful(run(root, &["new-folder", "projects/archive/2025"]));
+    assert_eq!(folder.trim(), "projects/archive/2025");
+    assert!(root.join("projects/archive/2025").is_dir());
+
+    let same = run(root, &["new-folder", "projects/archive/2025"]);
+    assert!(!same.status.success());
+    assert!(String::from_utf8_lossy(&same.stderr).contains("already exists"));
+
+    // A path a note occupies is not a folder.
+    let occupied = run(root, &["new-folder", "projects/ideas/hoy.md"]);
+    assert!(!occupied.status.success());
+    assert_eq!(fs::read(&path).unwrap().len(), 0);
+}
+
+#[test]
+fn move_moves_notes_and_folders_refusing_collisions_and_keeping_the_rest_intact() {
+    let workspace = tempdir().unwrap();
+    let root = workspace.path();
+    let body = "---\nid: kotlin\ntitle: Kotlin\nstatus: active\n---\n\nLenguaje.\n";
+    fs::write(root.join("kotlin.md"), body).unwrap();
+    let cortex = "---\ntitle: Cortex\n---\n\nUsa [[Kotlin]].\n";
+    fs::write(root.join("cortex.md"), cortex).unwrap();
+    fs::create_dir_all(root.join("projects/2024")).unwrap();
+    let plan = "---\ntitle: Plan\n---\n\nCuerpo.\n";
+    fs::write(root.join("projects/2024/plan.md"), plan).unwrap();
+
+    let note = successful(run(root, &["move", "kotlin.md", "languages/kotlin.md"]));
+    assert_eq!(note.trim(), "languages/kotlin.md");
+    assert!(!root.join("kotlin.md").exists());
+    assert_eq!(
+        fs::read_to_string(root.join("languages/kotlin.md")).unwrap(),
+        body
+    );
+    // A note the move did not touch keeps every byte, frontmatter included.
+    assert_eq!(fs::read_to_string(root.join("cortex.md")).unwrap(), cortex);
+
+    let folder = successful(run(root, &["move", "projects/2024", "archive"]));
+    assert_eq!(folder.trim(), "archive");
+    assert_eq!(
+        fs::read_to_string(root.join("archive/plan.md")).unwrap(),
+        plan
+    );
+    assert!(!root.join("projects/2024").exists());
+
+    let collision = run(root, &["move", "cortex.md", "languages/kotlin.md"]);
+    assert!(!collision.status.success());
+    assert!(
+        String::from_utf8_lossy(&collision.stderr).contains("already exists"),
+        "{}",
+        String::from_utf8_lossy(&collision.stderr)
+    );
+    assert_eq!(
+        fs::read_to_string(root.join("languages/kotlin.md")).unwrap(),
+        body
+    );
+
+    let escape = run(root, &["move", "cortex.md", "../outside.md"]);
+    assert!(!escape.status.success());
+    assert_eq!(fs::read_to_string(root.join("cortex.md")).unwrap(), cortex);
+
+    let missing = run(root, &["move", "missing.md", "archive/x.md"]);
+    assert!(!missing.status.success());
+
+    // The engine sees the vault as it now stands.
+    assert_eq!(successful(run(root, &["show", "languages/kotlin"])), body);
+}
+
+#[test]
+fn move_rewrites_wikilinks_that_resolved_to_the_moved_note_and_reports_the_count() {
+    let workspace = tempdir().unwrap();
+    let root = workspace.path();
+    fs::create_dir_all(root.join("langs")).unwrap();
+    fs::write(
+        root.join("langs/kotlin.md"),
+        "---\ntitle: Kotlin\n---\n\nLenguaje.\n",
+    )
+    .unwrap();
+    let cortex =
+        "---\ntitle: Cortex\n---\n\nUsa [[langs/kotlin]] y [[langs/kotlin|el lenguaje]].\n";
+    fs::write(root.join("cortex.md"), cortex).unwrap();
+
+    let note = successful(run(
+        root,
+        &["move", "langs/kotlin.md", "languages/kotlin.md"],
+    ));
+    assert_eq!(
+        note, "languages/kotlin.md\nUpdated 2 links in 1 note.\n",
+        "the move reports how many links followed it"
+    );
+    assert_eq!(
+        fs::read_to_string(root.join("cortex.md")).unwrap(),
+        "---\ntitle: Cortex\n---\n\nUsa [[languages/kotlin]] y [[languages/kotlin|el lenguaje]].\n"
+    );
+
+    // The JSON payload carries the same count and the notes it rewrote.
+    fs::create_dir_all(root.join("notes")).unwrap();
+    fs::write(
+        root.join("notes/spring.md"),
+        "---\ntitle: Spring\n---\n\nFramework.\n",
+    )
+    .unwrap();
+    let reader = "---\ntitle: Lector\n---\n\nLee [[notes/spring]].\n";
+    fs::write(root.join("reader.md"), reader).unwrap();
+    let json = successful(run(
+        root,
+        &["--json", "move", "notes/spring.md", "frameworks/spring.md"],
+    ));
+    let payload: Value = serde_json::from_str(&json).unwrap();
+    assert_eq!(payload["path"], "frameworks/spring.md", "{payload}");
+    assert_eq!(payload["previous_path"], "notes/spring.md");
+    assert_eq!(payload["links_updated"], 1, "{payload}");
+    assert_eq!(payload["updated_paths"], json!(["reader.md"]));
+    assert_eq!(
+        fs::read_to_string(root.join("reader.md")).unwrap(),
+        "---\ntitle: Lector\n---\n\nLee [[frameworks/spring]].\n"
+    );
+}
+
+#[test]
+fn trash_sends_to_the_os_trash_where_one_exists_and_never_deletes() {
+    let workspace = tempdir().unwrap();
+    let root = workspace.path();
+    let body = "---\nid: alpine\ntitle: Alpine\nstatus: active\n---\n\nCuerpo.\n";
+    fs::write(root.join("alpine.md"), body).unwrap();
+
+    let output = run(root, &["trash", "alpine.md"]);
+    if cfg!(target_os = "macos") {
+        let landed = successful(output);
+        assert!(!root.join("alpine.md").exists(), "the note left the vault");
+        assert!(
+            Path::new(landed.trim()).is_file(),
+            "the OS trash reports where the file landed: {landed}"
+        );
+        assert_eq!(
+            successful(run(root, &["check"])).trim(),
+            "0 notes, 0 relationships."
+        );
+    } else {
+        assert!(!output.status.success());
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains("trash"), "{stderr}");
+        assert!(stderr.contains("never deletes"), "{stderr}");
+        assert_eq!(
+            fs::read_to_string(root.join("alpine.md")).unwrap(),
+            body,
+            "without an OS trash the file stays where it was"
+        );
+    }
+}
+
+#[test]
+fn snapshots_and_restore_snapshot_round_trip_through_the_cli() {
+    let workspace = tempdir().unwrap();
+    let root = workspace.path();
+    let original = "---\ntitle: A\n---\n\nuno\n";
+    fs::write(root.join("a.md"), original).unwrap();
+
+    // A body edit takes one snapshot of the content it replaced.
+    let saved = run_with_stdin(root, &["set-body", "a.md"], "dos\n");
+    successful(saved);
+    let listed: Value =
+        serde_json::from_str(&successful(run(root, &["snapshots", "a.md", "--json"]))).unwrap();
+    assert_eq!(listed["path"], "a.md", "{listed}");
+    let snapshots = listed["snapshots"].as_array().unwrap();
+    assert_eq!(snapshots.len(), 1, "{listed}");
+    assert_eq!(snapshots[0]["op"], "set-body", "{listed}");
+    assert_eq!(snapshots[0]["index"], 0, "{listed}");
+
+    // The text output is one line per snapshot, newest first.
+    let text = successful(run(root, &["snapshots", "a.md"]));
+    assert_eq!(text.lines().count(), 1, "{text}");
+    assert!(text.contains("set-body"), "{text}");
+
+    // Restoring rewrites the whole file with the snapshot's bytes.
+    let restored = successful(run(root, &["restore-snapshot", "a.md", "0"]));
+    assert_eq!(restored.trim(), "a.md");
+    assert_eq!(fs::read_to_string(root.join("a.md")).unwrap(), original);
+
+    // The restore itself took a snapshot of what it replaced.
+    let listed: Value =
+        serde_json::from_str(&successful(run(root, &["snapshots", "a.md", "--json"]))).unwrap();
+    assert_eq!(listed["snapshots"].as_array().unwrap().len(), 2, "{listed}");
+    assert_eq!(listed["snapshots"][0]["op"], "restore-snapshot", "{listed}");
+
+    // An index without a snapshot fails and the file stays as it is.
+    let missing = run(root, &["restore-snapshot", "a.md", "9"]);
+    assert!(!missing.status.success());
+    let stderr = String::from_utf8_lossy(&missing.stderr);
+    assert!(stderr.contains("snapshot"), "{stderr}");
+    assert_eq!(fs::read_to_string(root.join("a.md")).unwrap(), original);
+}
+
+#[test]
+fn the_hidden_snapshots_directory_is_refused_by_the_cli_too() {
+    let workspace = tempdir().unwrap();
+    let root = workspace.path();
+    fs::write(root.join("a.md"), "---\ntitle: A\n---\n\nuno\n").unwrap();
+    successful(run_with_stdin(root, &["set-body", "a.md"], "dos\n"));
+
+    let output = run(root, &["trash", ".onyx/snapshots"]);
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("hidden"), "{stderr}");
+    // Nothing was touched: the store still holds the snapshot it had.
+    let store = root.join(".onyx").join("snapshots").join("a.md");
+    assert!(store.is_dir(), "the store survives a refused trash");
+    assert_eq!(
+        fs::read_dir(&store).unwrap().count(),
+        2,
+        "content + manifest"
     );
 }

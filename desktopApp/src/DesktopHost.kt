@@ -12,13 +12,18 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.toComposeImageBitmap
 import androidx.compose.ui.unit.DpOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.awt.ComposeWindow
 import java.awt.Desktop
 import java.awt.Frame
+import java.awt.image.BufferedImage
 import java.net.URI
+import java.nio.file.Files
 import java.nio.file.Path
+import javax.imageio.ImageIO
 
 /** How far a tooltip sits below the pointer, so it never covers what it describes. */
 private val TOOLTIP_OFFSET = DpOffset(0.dp, 20.dp)
@@ -102,6 +107,69 @@ class DesktopHostServices(
     }
 
     /**
+     * The desktop's answer: `java.awt.Desktop` hands the file to whatever the OS opens it with.
+     *
+     * The checks that can fail visibly happen here, so the embed card gets a sentence to show when
+     * this machine cannot open files — a headless box, or a path that is not a file any more — and
+     * the opening itself goes to a daemon thread, because `Desktop.open` can wait on the platform
+     * while an application launches and an embed card must not hold a frame for it.
+     */
+    override fun openExternally(path: Path): String? = when {
+        !Desktop.isDesktopSupported() ->
+            "This machine cannot open files with another app."
+
+        !Files.isRegularFile(path) ->
+            "There is no file at $path to open."
+
+        else -> {
+            Thread {
+                try {
+                    Desktop.getDesktop().open(path.toFile())
+                } catch (_: Exception) {
+                    // The OS refused the handler: the click opened nothing, which a quiet failure
+                    // with no vault-side effect is the honest report for.
+                }
+            }.apply { isDaemon = true }.start()
+            null
+        }
+    }
+
+    /**
+     * The desktop's answer: ImageIO reads the file subsampled to the width it will be shown at.
+     *
+     * The dimensions come from the header, so the step of the subsampling is chosen before any
+     * pixel exists, and the read allocates roughly (width ÷ step) × (height ÷ step) — a huge
+     * picture never becomes a bitmap at its full resolution on its way to a note pane.
+     */
+    override fun decodeImage(path: Path, maxWidthPx: Int): ImageBitmap? {
+        if (maxWidthPx <= 0) return null
+        return try {
+            ImageIO.createImageInputStream(path.toFile()).use { input ->
+                val readers = ImageIO.getImageReaders(input)
+                if (!readers.hasNext()) return null
+                val reader = readers.next()
+                try {
+                    reader.input = input
+                    val width = reader.getWidth(0)
+                    val height = reader.getHeight(0)
+                    if (width <= 0 || height <= 0) return null
+                    val parameter = reader.defaultReadParam
+                    val step = maxOf(1, (width + maxWidthPx - 1) / maxWidthPx)
+                    if (step > 1) {
+                        parameter.setSourceSubsampling(step, step, 0, 0)
+                    }
+                    val image = reader.read(0, parameter)
+                    image?.toComposeBitmap()
+                } finally {
+                    reader.dispose()
+                }
+            }
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    /**
      * A hover surface, which is the one thing a desktop pointer has and a touch screen has not.
      *
      * The delay is short enough to feel like part of the row rather than a separate interaction, and
@@ -139,3 +207,6 @@ class DesktopHostServices(
  */
 fun desktopHostServices(window: ComposeWindow? = null): DesktopHostServices =
     DesktopHostServices(window = window, engineNotice = engineBinaryNotice())
+
+/** The decoded image as the bitmap Compose draws, without a second copy of the pixels. */
+private fun BufferedImage.toComposeBitmap(): ImageBitmap = toComposeImageBitmap()
