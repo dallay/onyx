@@ -103,7 +103,7 @@ impl Note {
     }
 }
 
-#[derive(Debug, Eq, Ord, PartialEq, PartialOrd)]
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub struct Edge {
     pub source: usize,
     pub predicate: String,
@@ -115,6 +115,7 @@ pub struct Graph {
     pub notes: Vec<Note>,
     pub edges: BTreeSet<Edge>,
     pub warnings: Vec<String>,
+    pub attachments: Vec<String>,
     ids: BTreeMap<String, BTreeSet<usize>>,
     references: BTreeMap<String, BTreeSet<usize>>,
 }
@@ -133,11 +134,12 @@ impl Graph {
         Ok(vault.graph)
     }
 
-    fn build(notes: Vec<Note>, warnings: Vec<String>) -> Self {
+    fn build(notes: Vec<Note>, warnings: Vec<String>, attachments: Vec<String>) -> Self {
         let mut graph = Self {
             notes,
             edges: BTreeSet::new(),
             warnings,
+            attachments,
             ids: BTreeMap::new(),
             references: BTreeMap::new(),
         };
@@ -206,6 +208,7 @@ impl Graph {
                             target,
                         });
                     }
+                    Err(_) if self.attachment_index(name).is_some() => {}
                     Err(error) => self
                         .warnings
                         .push(format!("{}: {error}", note.relative_path)),
@@ -250,6 +253,34 @@ impl Graph {
                 Err(format!("Ambiguous note {name:?}: {}", self.paths(matches)).into())
             }
             None => Err(format!("Note not found: {name:?}").into()),
+        }
+    }
+
+    fn attachment_index(&self, name: &str) -> Option<usize> {
+        let target = normalize(link_name(name));
+        if target.is_empty() {
+            return None;
+        }
+        let matches: Vec<usize> = self
+            .attachments
+            .iter()
+            .enumerate()
+            .filter(|(_, path)| {
+                normalize(path) == target
+                    || Path::new(path)
+                        .with_extension("")
+                        .to_str()
+                        .is_some_and(|path| normalize(path) == target)
+                    || Path::new(path)
+                        .file_stem()
+                        .and_then(|stem| stem.to_str())
+                        .is_some_and(|stem| normalize(stem) == target)
+            })
+            .map(|(index, _)| index)
+            .collect();
+        match matches.as_slice() {
+            [index] => Some(*index),
+            _ => None,
         }
     }
 
@@ -371,6 +402,7 @@ impl Vault {
     pub fn refresh(&mut self) -> Result<()> {
         let root = self.root.clone();
         let mut order: Vec<String> = Vec::new();
+        let mut attachments: Vec<String> = Vec::new();
         let mut warnings: Vec<String> = Vec::new();
         // A write the vault itself made moves the graph on even when the walk finds nothing new:
         // a note that was moved away leaves no changed stamp behind.
@@ -390,10 +422,7 @@ impl Vault {
                 for entry in entries {
                     let entry = entry?;
                     let path = entry.path();
-                    let extension = path.extension().and_then(|value| value.to_str());
-                    if !entry.file_type().is_file()
-                        || !extension.is_some_and(|ext| ext.eq_ignore_ascii_case("md"))
-                    {
+                    if !entry.file_type().is_file() {
                         continue;
                     }
 
@@ -407,6 +436,14 @@ impl Vault {
                         continue;
                     };
                     let relative = relative.join("/");
+                    let markdown = path
+                        .extension()
+                        .and_then(|value| value.to_str())
+                        .is_some_and(|extension| extension.eq_ignore_ascii_case("md"));
+                    if !markdown {
+                        attachments.push(relative);
+                        continue;
+                    }
 
                     let metadata = entry.metadata().ok();
                     let modified = metadata
@@ -446,6 +483,9 @@ impl Vault {
             }
         }
 
+        if attachments != self.graph.attachments {
+            changed = true;
+        }
         // Every path in `order` is a cache key, so equal lengths mean equal key sets.
         if self.cache.len() > order.len() {
             let live: BTreeSet<&str> = order.iter().map(String::as_str).collect();
@@ -465,7 +505,7 @@ impl Vault {
             }
         }
         self.warnings = warnings.clone();
-        self.graph = Graph::build(notes, warnings);
+        self.graph = Graph::build(notes, warnings, attachments);
         Ok(())
     }
 
@@ -870,7 +910,11 @@ impl Vault {
                 hypothetical[*index].relative_path =
                     path_after(&hypothetical[*index].relative_path);
             }
-            let after = Graph::build(hypothetical.clone(), Vec::new());
+            let after = Graph::build(
+                hypothetical.clone(),
+                Vec::new(),
+                self.graph.attachments.clone(),
+            );
             let updated = Cell::new(0usize);
             let mut pending: Vec<(String, String)> = Vec::new();
             for (position, note) in graph.notes.iter().enumerate() {
@@ -3338,27 +3382,32 @@ pub struct MoveResponse<'a> {
     warnings: &'a [String],
 }
 
-/// One note of a whole-vault picture: where it sits in the node list, its path, its title and its
-/// kind — and nothing else, because those are the four things the drawing reads.
+/// One node of a whole-vault picture, with the note type and tags needed to filter it.
 #[derive(Serialize)]
-pub struct VaultNode<'a> {
+pub struct VaultNode {
     index: usize,
-    path: &'a str,
-    title: &'a str,
-    kind: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    id: Option<String>,
+    path: String,
+    title: String,
+    kind: String,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    tags: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    node_type: Option<&'static str>,
 }
 
-/// The whole vault as one picture: a flat node list, a predicate dictionary and index triples.
+/// The whole vault as one picture: a flat graph-node list, a predicate dictionary and index triples.
 ///
-/// No note is repeated. A filtered `graph` answers `{source, predicate, target}` with both notes
+/// No graph node is repeated. A filtered `graph` answers `{source, predicate, target}` with both nodes
 /// spelled out on every edge, which over a real vault is tens of megabytes of the same titles,
 /// kinds, paths and tags written once per relationship. Here a relationship is three integers and a
-/// note is written once, which is what makes the whole vault reachable from a client at all.
+/// node is written once, which is what makes the whole vault reachable from a client at all.
 #[derive(Serialize)]
 pub struct VaultGraphResponse<'a> {
-    nodes: Vec<VaultNode<'a>>,
+    nodes: Vec<VaultNode>,
     /// Every distinct predicate the relationships name, once each, in the order they first appear.
-    predicates: Vec<&'a str>,
+    predicates: Vec<String>,
     /// One triple per relationship: `[source, target, predicate]`, the ends by their slot in
     /// [Self::nodes] and the predicate by its slot in [Self::predicates].
     edges: Vec<[usize; 3]>,
@@ -3422,33 +3471,168 @@ pub enum Payload<'a> {
     Layout(LayoutResponse),
 }
 
-/// The whole graph compactly: the node list in graph order, the predicates, and the triples.
+/// The whole graph compactly: the graph-node list in graph order, the predicates, and the triples.
 ///
-/// The node order is the graph's own — the notes root walked in file-name order — so the index in a
-/// triple means the same thing on both sides of the protocol and the picture is the same one every
-/// time it is read.
+/// The node order is stable: notes first, then attachments, tags and unresolved references. Each
+/// index in a triple means the same thing on both sides of the protocol.
 pub fn vault_graph_payload(graph: &Graph) -> Payload<'_> {
-    let nodes = graph
+    let mut nodes: Vec<VaultNode> = graph
         .notes
         .iter()
         .enumerate()
         .map(|(index, note)| VaultNode {
             index,
-            path: &note.relative_path,
-            title: &note.title,
-            kind: &note.kind,
+            id: None,
+            path: note.relative_path.clone(),
+            title: note.title.clone(),
+            kind: note.kind.clone(),
+            tags: note.metadata.tags.clone(),
+            node_type: None,
         })
         .collect();
-    let mut slots: BTreeMap<&str, usize> = BTreeMap::new();
-    let mut predicates: Vec<&str> = Vec::new();
-    let mut edges = Vec::with_capacity(graph.edges.len());
-    for edge in &graph.edges {
-        let slot = match slots.get(edge.predicate.as_str()) {
+    let mut node_ids: BTreeSet<String> = nodes.iter().map(|node| node.path.clone()).collect();
+    for path in &graph.attachments {
+        nodes.push(VaultNode {
+            index: nodes.len(),
+            id: Some(unique_graph_node_id(
+                format!("attachment:{path}"),
+                &mut node_ids,
+            )),
+            path: path.clone(),
+            title: Path::new(path)
+                .file_stem()
+                .and_then(|stem| stem.to_str())
+                .unwrap_or(path)
+                .to_owned(),
+            kind: "Attachment".to_owned(),
+            tags: Vec::new(),
+            node_type: Some("attachment"),
+        });
+    }
+    let mut tag_names = BTreeMap::new();
+    for note in &graph.notes {
+        for tag in &note.metadata.tags {
+            let tag = tag.trim().trim_start_matches('#').trim();
+            if !tag.is_empty() {
+                tag_names
+                    .entry(normalize(tag))
+                    .or_insert_with(|| tag.to_owned());
+            }
+        }
+    }
+    let mut tag_slots = BTreeMap::new();
+    for (key, tag) in tag_names {
+        let index = nodes.len();
+        tag_slots.insert(key, index);
+        nodes.push(VaultNode {
+            index,
+            id: Some(unique_graph_node_id(format!("tag:{tag}"), &mut node_ids)),
+            path: format!("tag:{tag}"),
+            title: tag.clone(),
+            kind: "Tag".to_owned(),
+            tags: vec![tag],
+            node_type: Some("tag"),
+        });
+    }
+    let mut unresolved_names = BTreeMap::new();
+    for note in &graph.notes {
+        for name in &note.links {
+            if graph.resolve_body_link(name).is_err() && graph.attachment_index(name).is_none() {
+                let target = link_name(name).trim();
+                if !target.is_empty() {
+                    unresolved_names
+                        .entry(normalize(target))
+                        .or_insert_with(|| target.to_owned());
+                }
+            }
+        }
+        for relation in &note.metadata.relations {
+            let target = relation.target.trim();
+            if !relation.predicate.trim().is_empty()
+                && !target.is_empty()
+                && graph.resolve(target).is_err()
+            {
+                unresolved_names
+                    .entry(normalize(target))
+                    .or_insert_with(|| target.to_owned());
+            }
+        }
+    }
+    let mut unresolved_slots = BTreeMap::new();
+    for (key, target) in unresolved_names {
+        let index = nodes.len();
+        unresolved_slots.insert(key, index);
+        nodes.push(VaultNode {
+            index,
+            id: Some(unique_graph_node_id(
+                format!("unresolved:{target}"),
+                &mut node_ids,
+            )),
+            path: format!("unresolved:{target}"),
+            title: target,
+            kind: "Unresolved".to_owned(),
+            tags: Vec::new(),
+            node_type: Some("unresolved"),
+        });
+    }
+
+    let mut relationships = graph.edges.clone();
+    for (source, note) in graph.notes.iter().enumerate() {
+        for tag in &note.metadata.tags {
+            let tag = tag.trim().trim_start_matches('#').trim();
+            if let Some(&target) = tag_slots.get(&normalize(tag)) {
+                relationships.insert(Edge {
+                    source,
+                    predicate: "TAG".to_owned(),
+                    target,
+                });
+            }
+        }
+        for name in &note.links {
+            if graph.resolve_body_link(name).is_ok() {
+                continue;
+            }
+            let target = if let Some(attachment) = graph.attachment_index(name) {
+                graph.notes.len() + attachment
+            } else {
+                let key = normalize(link_name(name));
+                let Some(&target) = unresolved_slots.get(&key) else {
+                    continue;
+                };
+                target
+            };
+            relationships.insert(Edge {
+                source,
+                predicate: "LINKS".to_owned(),
+                target,
+            });
+        }
+        for relation in &note.metadata.relations {
+            if graph.resolve(&relation.target).is_ok() || relation.predicate.trim().is_empty() {
+                continue;
+            }
+            let key = normalize(relation.target.trim());
+            let Some(&target) = unresolved_slots.get(&key) else {
+                continue;
+            };
+            relationships.insert(Edge {
+                source,
+                predicate: relation.predicate.trim().to_uppercase(),
+                target,
+            });
+        }
+    }
+
+    let mut slots: BTreeMap<String, usize> = BTreeMap::new();
+    let mut predicates: Vec<String> = Vec::new();
+    let mut edges = Vec::with_capacity(relationships.len());
+    for edge in relationships {
+        let slot = match slots.get(&edge.predicate) {
             Some(slot) => *slot,
             None => {
                 let slot = predicates.len();
-                slots.insert(edge.predicate.as_str(), slot);
-                predicates.push(edge.predicate.as_str());
+                slots.insert(edge.predicate.clone(), slot);
+                predicates.push(edge.predicate);
                 slot
             }
         };
@@ -3460,6 +3644,20 @@ pub fn vault_graph_payload(graph: &Graph) -> Payload<'_> {
         edges,
         warnings: &graph.warnings,
     })
+}
+
+fn unique_graph_node_id(preferred: String, used: &mut BTreeSet<String>) -> String {
+    if used.insert(preferred.clone()) {
+        return preferred;
+    }
+    let mut suffix = 2usize;
+    loop {
+        let candidate = format!("{preferred}#{suffix}");
+        if used.insert(candidate.clone()) {
+            return candidate;
+        }
+        suffix += 1;
+    }
 }
 
 /// Lay the whole vault out and report it, measuring only the simulation.
@@ -4130,6 +4328,7 @@ mod tests {
         note(dir.path(), "kotlin.md", source);
         let graph = Graph::build(
             vec![Note::parse("kotlin.md".into(), source.into()).unwrap()],
+            Vec::new(),
             Vec::new(),
         );
 

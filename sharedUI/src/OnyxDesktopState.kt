@@ -19,7 +19,9 @@ import com.dallay.onyx.engine.SnapshotEntry
 import com.dallay.onyx.engine.TreeEntry
 import com.dallay.onyx.engine.notesInPaneOrder
 import com.dallay.onyx.graphmodel.LocalNoteGraph
+import com.dallay.onyx.graphmodel.WholeVaultFilters
 import com.dallay.onyx.graphmodel.WholeVaultPicture
+import com.dallay.onyx.graphmodel.VaultGraph
 import com.dallay.onyx.graphmodel.fittedPositions
 import com.dallay.onyx.graphmodel.localNoteGraph
 import com.dallay.onyx.graphmodel.wholeVaultPicture
@@ -543,6 +545,14 @@ class OnyxDesktopState(
      */
     var wholeVault by mutableStateOf<WholeVaultPicture?>(null)
         private set
+
+    /** The options that project the cached whole-vault source into [wholeVault]. */
+    var wholeVaultFilters by mutableStateOf(WholeVaultFilters())
+        private set
+
+    /** The full graph and its fitted note positions, retained so filters never need another query. */
+    private var wholeVaultSource: VaultGraph? = null
+    private var wholeVaultPositions = FloatArray(0)
 
     /** Why the whole-vault picture could not be drawn, already described for a human. */
     var wholeVaultError by mutableStateOf<String?>(null)
@@ -1346,6 +1356,15 @@ class OnyxDesktopState(
         loadWholeVault()
     }
 
+    /** Rebuilds the whole-vault picture from its cached source with [filters]. */
+    fun updateWholeVaultFilters(filters: WholeVaultFilters) {
+        if (wholeVaultFilters == filters) return
+        wholeVaultFilters = filters
+        wholeVaultSource?.let { source ->
+            wholeVault = wholeVaultPicture(source, wholeVaultPositions, filters = filters)
+        }
+    }
+
     /**
      * Reads the whole vault compactly and lays it out in chunks, publishing each step.
      *
@@ -1379,17 +1398,17 @@ class OnyxDesktopState(
                 val graph = withContext(Dispatchers.IO) { answered.graph() }
                 if (mine != wholeVaultGeneration) return@launch
                 val vaultGraph = graph.toVaultGraph()
+                wholeVaultSource = vaultGraph
+                wholeVaultPositions = FloatArray(0)
                 wholeVaultProgress = WholeVaultProgress(
                     reading = true,
-                    notes = graph.nodes.size,
+                    notes = graph.noteCount,
                     edges = graph.edges.size,
                     done = 0,
                     total = WHOLE_VAULT_LAYOUT_BUDGET,
                 )
-                // The notes are on screen before the simulation has said where they go: every note in
-                // the middle of the frame, which is a picture that becomes the layout instead of a
-                // pane that stays empty until the engine answers.
-                wholeVault = wholeVaultPicture(vaultGraph, FloatArray(0))
+                // The nodes are visible before the simulation has positioned its notes.
+                wholeVault = wholeVaultPicture(vaultGraph, wholeVaultPositions, filters = wholeVaultFilters)
                 var points = FloatArray(0)
                 var offset = 0
                 var converged = false
@@ -1407,10 +1426,11 @@ class OnyxDesktopState(
                     points = answer.points.toFloatArray()
                     offset = answer.offset
                     converged = answer.converged
-                    wholeVault = wholeVaultPicture(vaultGraph, fittedPositions(points))
+                    wholeVaultPositions = fittedPositions(points)
+                    wholeVault = wholeVaultPicture(vaultGraph, wholeVaultPositions, filters = wholeVaultFilters)
                     wholeVaultProgress = WholeVaultProgress(
                         reading = false,
-                        notes = graph.nodes.size,
+                        notes = graph.noteCount,
                         edges = graph.edges.size,
                         done = offset,
                         total = WHOLE_VAULT_LAYOUT_BUDGET,
@@ -1439,6 +1459,9 @@ class OnyxDesktopState(
     private fun clearWholeVault() {
         wholeVaultGeneration += 1
         wholeVault = null
+        wholeVaultSource = null
+        wholeVaultPositions = FloatArray(0)
+        wholeVaultFilters = WholeVaultFilters()
         wholeVaultError = null
         wholeVaultProgress = null
     }

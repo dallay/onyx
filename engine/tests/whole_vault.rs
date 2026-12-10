@@ -1,7 +1,7 @@
 //! The whole vault as one picture: the compact payload and the force layout behind it.
 //!
 //! Two things are asserted here that a screenshot cannot: that the payload a client reads carries
-//! every note once and every relationship as three numbers, which is what makes a whole vault
+//! every graph node once and every relationship as three numbers, which is what makes a whole vault
 //! readable at all; and that the layout is a function of its seed and its vault, stops by itself,
 //! and says whether it settled or used its budget.
 
@@ -121,13 +121,26 @@ fn the_compact_payload_names_every_note_once_and_every_relationship_as_three_num
     for (index, node) in nodes.iter().enumerate() {
         assert_eq!(node["index"].as_u64().unwrap() as usize, index);
         let note = &graph.notes[index];
+        assert_eq!(
+            node["id"]
+                .as_str()
+                .unwrap_or(node["path"].as_str().unwrap()),
+            note.relative_path
+        );
         assert_eq!(node["path"].as_str().unwrap(), note.relative_path);
         assert_eq!(node["title"].as_str().unwrap(), note.title);
         assert_eq!(node["kind"].as_str().unwrap(), note.kind);
+        assert_eq!(node["node_type"].as_str().unwrap_or("note"), "note");
+        assert_eq!(
+            node.get("tags")
+                .and_then(Value::as_array)
+                .map_or(0, Vec::len),
+            note.metadata.tags.len()
+        );
         assert_eq!(
             node.as_object().unwrap().len(),
-            4,
-            "a node carries exactly index, path, title and kind: {node}"
+            if note.metadata.tags.is_empty() { 4 } else { 5 },
+            "a note carries only its required fields and nonempty tags: {node}"
         );
     }
 
@@ -142,6 +155,64 @@ fn the_compact_payload_names_every_note_once_and_every_relationship_as_three_num
         assert_eq!(target, expected.target);
         assert_eq!(predicates[predicate].as_str().unwrap(), expected.predicate);
     }
+}
+
+#[test]
+fn the_compact_payload_publishes_attachments_tags_and_unresolved_links_as_graph_nodes() {
+    let dir = tempdir().unwrap();
+    fs::write(
+        dir.path().join("alpha.md"),
+        "---\ntags:\n  - research\n---\n\n[[Beta]] ![[assets/photo]] [[Missing]]\n",
+    )
+    .unwrap();
+    fs::write(dir.path().join("Beta.md"), "A linked note.\n").unwrap();
+    fs::create_dir(dir.path().join("assets")).unwrap();
+    fs::write(
+        dir.path().join("assets/photo.png"),
+        b"not an image, only a fixture",
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("tag:research"),
+        b"an attachment with a tag-like path",
+    )
+    .unwrap();
+
+    let answer = json(run(dir.path(), &["--json", "graph-all"]));
+    let nodes = answer["nodes"].as_array().unwrap();
+    let edges = answer["edges"].as_array().unwrap();
+    let node_of_type = |node_type: &str| {
+        nodes
+            .iter()
+            .find(|node| node["node_type"] == node_type)
+            .unwrap_or_else(|| panic!("the graph has no {node_type} node: {nodes:?}"))
+    };
+
+    assert_eq!(6, nodes.len());
+    assert_eq!("assets/photo.png", node_of_type("attachment")["path"]);
+    assert_eq!("research", node_of_type("tag")["title"]);
+    assert_eq!("Missing", node_of_type("unresolved")["title"]);
+    assert_eq!("tag:research", node_of_type("tag")["id"]);
+    let colliding_attachment = nodes
+        .iter()
+        .find(|node| node["node_type"] == "attachment" && node["path"] == "tag:research")
+        .unwrap();
+    assert_ne!(node_of_type("tag")["id"], colliding_attachment["id"]);
+    let ids: std::collections::BTreeSet<_> = nodes
+        .iter()
+        .map(|node| {
+            node["id"]
+                .as_str()
+                .unwrap_or(node["path"].as_str().unwrap())
+        })
+        .collect();
+    assert_eq!(nodes.len(), ids.len());
+    assert_eq!(4, edges.len());
+    assert!(
+        edges
+            .iter()
+            .all(|edge| edge.as_array().is_some_and(|triple| triple.len() == 3))
+    );
 }
 
 #[test]
