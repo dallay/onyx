@@ -762,13 +762,7 @@ Cuerpo.
     fs::write(root.join("note.md"), PROPERTIES_NOTE).unwrap();
     let payload: Value = serde_json::from_str(&successful(run(
         root,
-        &[
-            "--json",
-            "set-properties",
-            "Alpine",
-            "--set",
-            "state=done",
-        ],
+        &["--json", "set-properties", "Alpine", "--set", "state=done"],
     )))
     .unwrap();
     assert_eq!(payload["path"], "note.md", "{payload}");
@@ -883,8 +877,7 @@ fn new_note_creates_parents_and_new_folder_creates_folders_refusing_collisions()
     let again = run(root, &["new-note", "projects/ideas/hoy.md"]);
     assert!(!again.status.success());
     assert!(
-        String::from_utf8_lossy(&again.stderr)
-            .contains("already exists"),
+        String::from_utf8_lossy(&again.stderr).contains("already exists"),
         "{}",
         String::from_utf8_lossy(&again.stderr)
     );
@@ -919,24 +912,32 @@ fn move_moves_notes_and_folders_refusing_collisions_and_keeping_the_rest_intact(
     let note = successful(run(root, &["move", "kotlin.md", "languages/kotlin.md"]));
     assert_eq!(note.trim(), "languages/kotlin.md");
     assert!(!root.join("kotlin.md").exists());
-    assert_eq!(fs::read_to_string(root.join("languages/kotlin.md")).unwrap(), body);
+    assert_eq!(
+        fs::read_to_string(root.join("languages/kotlin.md")).unwrap(),
+        body
+    );
     // A note the move did not touch keeps every byte, frontmatter included.
     assert_eq!(fs::read_to_string(root.join("cortex.md")).unwrap(), cortex);
 
     let folder = successful(run(root, &["move", "projects/2024", "archive"]));
     assert_eq!(folder.trim(), "archive");
-    assert_eq!(fs::read_to_string(root.join("archive/plan.md")).unwrap(), plan);
+    assert_eq!(
+        fs::read_to_string(root.join("archive/plan.md")).unwrap(),
+        plan
+    );
     assert!(!root.join("projects/2024").exists());
 
     let collision = run(root, &["move", "cortex.md", "languages/kotlin.md"]);
     assert!(!collision.status.success());
     assert!(
-        String::from_utf8_lossy(&collision.stderr)
-            .contains("already exists"),
+        String::from_utf8_lossy(&collision.stderr).contains("already exists"),
         "{}",
         String::from_utf8_lossy(&collision.stderr)
     );
-    assert_eq!(fs::read_to_string(root.join("languages/kotlin.md")).unwrap(), body);
+    assert_eq!(
+        fs::read_to_string(root.join("languages/kotlin.md")).unwrap(),
+        body
+    );
 
     let escape = run(root, &["move", "cortex.md", "../outside.md"]);
     assert!(!escape.status.success());
@@ -946,10 +947,7 @@ fn move_moves_notes_and_folders_refusing_collisions_and_keeping_the_rest_intact(
     assert!(!missing.status.success());
 
     // The engine sees the vault as it now stands.
-    assert_eq!(
-        successful(run(root, &["show", "languages/kotlin"])),
-        body
-    );
+    assert_eq!(successful(run(root, &["show", "languages/kotlin"])), body);
 }
 
 #[test]
@@ -962,13 +960,16 @@ fn move_rewrites_wikilinks_that_resolved_to_the_moved_note_and_reports_the_count
         "---\ntitle: Kotlin\n---\n\nLenguaje.\n",
     )
     .unwrap();
-    let cortex = "---\ntitle: Cortex\n---\n\nUsa [[langs/kotlin]] y [[langs/kotlin|el lenguaje]].\n";
+    let cortex =
+        "---\ntitle: Cortex\n---\n\nUsa [[langs/kotlin]] y [[langs/kotlin|el lenguaje]].\n";
     fs::write(root.join("cortex.md"), cortex).unwrap();
 
-    let note = successful(run(root, &["move", "langs/kotlin.md", "languages/kotlin.md"]));
+    let note = successful(run(
+        root,
+        &["move", "langs/kotlin.md", "languages/kotlin.md"],
+    ));
     assert_eq!(
-        note,
-        "languages/kotlin.md\nUpdated 2 links in 1 note.\n",
+        note, "languages/kotlin.md\nUpdated 2 links in 1 note.\n",
         "the move reports how many links followed it"
     );
     assert_eq!(
@@ -985,7 +986,10 @@ fn move_rewrites_wikilinks_that_resolved_to_the_moved_note_and_reports_the_count
     .unwrap();
     let reader = "---\ntitle: Lector\n---\n\nLee [[notes/spring]].\n";
     fs::write(root.join("reader.md"), reader).unwrap();
-    let json = successful(run(root, &["--json", "move", "notes/spring.md", "frameworks/spring.md"]));
+    let json = successful(run(
+        root,
+        &["--json", "move", "notes/spring.md", "frameworks/spring.md"],
+    ));
     let payload: Value = serde_json::from_str(&json).unwrap();
     assert_eq!(payload["path"], "frameworks/spring.md", "{payload}");
     assert_eq!(payload["previous_path"], "notes/spring.md");
@@ -1075,11 +1079,7 @@ fn snapshots_and_restore_snapshot_round_trip_through_the_cli() {
 fn the_hidden_snapshots_directory_is_refused_by_the_cli_too() {
     let workspace = tempdir().unwrap();
     let root = workspace.path();
-    fs::write(
-        root.join("a.md"),
-        "---\ntitle: A\n---\n\nuno\n",
-    )
-    .unwrap();
+    fs::write(root.join("a.md"), "---\ntitle: A\n---\n\nuno\n").unwrap();
     successful(run_with_stdin(root, &["set-body", "a.md"], "dos\n"));
 
     let output = run(root, &["trash", ".onyx/snapshots"]);
@@ -1089,5 +1089,9 @@ fn the_hidden_snapshots_directory_is_refused_by_the_cli_too() {
     // Nothing was touched: the store still holds the snapshot it had.
     let store = root.join(".onyx").join("snapshots").join("a.md");
     assert!(store.is_dir(), "the store survives a refused trash");
-    assert_eq!(fs::read_dir(&store).unwrap().count(), 2, "content + manifest");
+    assert_eq!(
+        fs::read_dir(&store).unwrap().count(),
+        2,
+        "content + manifest"
+    );
 }

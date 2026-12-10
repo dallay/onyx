@@ -245,12 +245,21 @@ Cuerpo con [[Kotlin]].
     );
     // La respuesta es la nota tal como queda, en la misma forma que `show`.
     assert_eq!(response["result"]["source"], json!(expected), "{response}");
-    assert_eq!(response["result"]["frontmatter"]["tags"], json!(["perfiles", "a: b"]));
+    assert_eq!(
+        response["result"]["frontmatter"]["tags"],
+        json!(["perfiles", "a: b"])
+    );
     assert_eq!(response["result"]["frontmatter"]["weight"], json!(7));
-    assert!(response["result"]["frontmatter"]["weight"].is_i64(), "{response}");
+    assert!(
+        response["result"]["frontmatter"]["weight"].is_i64(),
+        "{response}"
+    );
     assert_eq!(response["result"]["frontmatter"]["draft"], json!(false));
     assert_eq!(response["result"]["frontmatter"]["status"], json!("active"));
-    assert_eq!(response["result"]["frontmatter"]["custom"], json!({"nested": true}));
+    assert_eq!(
+        response["result"]["frontmatter"]["custom"],
+        json!({"nested": true})
+    );
 
     let (status, stderr, stray) = server.close();
     assert!(status.success());
@@ -300,9 +309,18 @@ Cuerpo con [[Kotlin]].
         "a rename replaces the key on the entry's own line and keeps the value bytes"
     );
     assert_eq!(response["result"]["frontmatter"]["state"], json!("active"));
-    assert!(response["result"]["frontmatter"].get("status").is_none(), "{response}");
-    assert!(response["result"]["frontmatter"].get("tags").is_none(), "{response}");
-    assert_eq!(response["result"]["frontmatter"]["custom"], json!({"nested": true}));
+    assert!(
+        response["result"]["frontmatter"].get("status").is_none(),
+        "{response}"
+    );
+    assert!(
+        response["result"]["frontmatter"].get("tags").is_none(),
+        "{response}"
+    );
+    assert_eq!(
+        response["result"]["frontmatter"]["custom"],
+        json!({"nested": true})
+    );
 
     // El renombrado conserva los bytes del valor, comillas incluidas.
     let quoted = server.request(json!({
@@ -528,7 +546,14 @@ fn every_command_answers_one_round_trip_with_the_same_payload_as_the_json_cli() 
                     {"remove": "absent"}
                 ],
             }),
-            &["set-properties", "Kotlin", "--set", "status=done", "--remove", "absent"],
+            &[
+                "set-properties",
+                "Kotlin",
+                "--set",
+                "status=done",
+                "--remove",
+                "absent",
+            ],
         ),
     ];
 
@@ -1098,13 +1123,15 @@ fn tree_picks_up_attachments_created_and_deleted_outside_the_vault() {
     assert_eq!(deleted["ok"], true, "{deleted}");
     assert_eq!(
         deleted["result"]["entries"],
-        json!(created["result"]["entries"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .filter(|entry| entry["path"] != "projects/logotipo.png")
-            .cloned()
-            .collect::<Vec<_>>()),
+        json!(
+            created["result"]["entries"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|entry| entry["path"] != "projects/logotipo.png")
+                .cloned()
+                .collect::<Vec<_>>()
+        ),
         "the attachment that left the vault is gone from the tree: {deleted}"
     );
 
@@ -1152,10 +1179,7 @@ fn new_note_creates_parent_folders_and_refuses_to_overwrite() {
     }));
     assert_eq!(again["ok"], false, "{again}");
     assert!(
-        again["error"]
-            .as_str()
-            .unwrap()
-            .contains("already exists"),
+        again["error"].as_str().unwrap().contains("already exists"),
         "{again}"
     );
     assert_eq!(fs::read(&path).unwrap().len(), 0, "{path:?} is untouched");
@@ -1166,10 +1190,7 @@ fn new_note_creates_parent_folders_and_refuses_to_overwrite() {
     }));
     assert_eq!(escape["ok"], false, "{escape}");
     assert!(
-        escape["error"]
-            .as_str()
-            .unwrap()
-            .contains(". or .."),
+        escape["error"].as_str().unwrap().contains(". or .."),
         "{escape}"
     );
 
@@ -1185,10 +1206,7 @@ fn new_note_creates_parent_folders_and_refuses_to_overwrite() {
     }));
     assert_eq!(without_extension["ok"], false, "{without_extension}");
     assert!(
-        without_extension["error"]
-            .as_str()
-            .unwrap()
-            .contains(".md"),
+        without_extension["error"].as_str().unwrap().contains(".md"),
         "{without_extension}"
     );
 
@@ -1222,10 +1240,7 @@ fn new_folder_creates_a_folder_and_refuses_a_duplicate_or_a_file() {
     }));
     assert_eq!(again["ok"], false, "{again}");
     assert!(
-        again["error"]
-            .as_str()
-            .unwrap()
-            .contains("already exists"),
+        again["error"].as_str().unwrap().contains("already exists"),
         "{again}"
     );
 
@@ -1302,10 +1317,7 @@ fn move_renames_notes_and_folder_subtrees_and_refuses_collisions_and_escapes() {
     }));
     assert_eq!(escape["ok"], false, "{escape}");
     assert!(
-        escape["error"]
-            .as_str()
-            .unwrap()
-            .contains(". or .."),
+        escape["error"].as_str().unwrap().contains(". or .."),
         "{escape}"
     );
 
@@ -1373,7 +1385,10 @@ fn move_rewrites_the_wikilinks_that_resolved_to_the_moved_note() {
                      [[languages/kotlin.md]] y [[Kotlin]].\n\n\
                      El nombre también aparece en un ejemplo:\n\n```md\n[[langs/kotlin]]\n```\n\n\
                      Y dentro de código en línea: `[[langs/kotlin]]`.\n";
-    assert_eq!(fs::read_to_string(root.join("cortex.md")).unwrap(), rewritten);
+    assert_eq!(
+        fs::read_to_string(root.join("cortex.md")).unwrap(),
+        rewritten
+    );
 
     // The note that moved keeps its bytes exactly as they were.
     assert_eq!(
@@ -1382,7 +1397,8 @@ fn move_rewrites_the_wikilinks_that_resolved_to_the_moved_note() {
     );
 
     // The references still resolve to the note under its new path.
-    let backlinks = server.request(json!({"id": 2, "cmd": "backlinks", "note": "languages/kotlin"}));
+    let backlinks =
+        server.request(json!({"id": 2, "cmd": "backlinks", "note": "languages/kotlin"}));
     let sources = backlinks["result"]["backlinks"]
         .as_array()
         .unwrap()
@@ -1413,7 +1429,11 @@ fn move_rewrites_the_wikilinks_that_resolved_to_the_moved_note() {
 fn move_of_a_folder_rewrites_the_links_to_every_note_under_it() {
     let workspace = tempdir().unwrap();
     let root = workspace.path();
-    note_file(root, "langs/kotlin.md", "---\ntitle: Kotlin\n---\n\nLenguaje.\n");
+    note_file(
+        root,
+        "langs/kotlin.md",
+        "---\ntitle: Kotlin\n---\n\nLenguaje.\n",
+    );
     note_file(root, "langs/java.md", "---\ntitle: Java\n---\n\nVerboso.\n");
     // A note inside the folder links its siblings by path: it moves with the folder,
     // and its links to them have to keep resolving from the new place.
@@ -1473,7 +1493,11 @@ fn move_of_a_folder_rewrites_the_links_to_every_note_under_it() {
 fn move_rewrites_the_wikilink_inside_relations_too() {
     let workspace = tempdir().unwrap();
     let root = workspace.path();
-    note_file(root, "langs/kotlin.md", "---\ntitle: Kotlin\n---\n\nLenguaje.\n");
+    note_file(
+        root,
+        "langs/kotlin.md",
+        "---\ntitle: Kotlin\n---\n\nLenguaje.\n",
+    );
     let profile = "---\ntitle: Profile\nstatus: active\nrelations:\n  - predicate: USES\n    target: \"[[langs/kotlin]]\"\n---\n\nCuerpo.\n";
     note_file(root, "profile.md", profile);
 
@@ -1514,10 +1538,7 @@ fn trash_sends_to_the_os_trash_where_one_exists_and_never_deletes() {
             !trashed.starts_with(".trash/"),
             "the OS trash is not the vault's own .trash: {trashed}"
         );
-        assert!(
-            !root.join("alpine.md").exists(),
-            "the note left the vault"
-        );
+        assert!(!root.join("alpine.md").exists(), "the note left the vault");
         let check = server.request(json!({"id": 2, "cmd": "check"}));
         assert_eq!(
             check["result"]["notes"], 0,
@@ -1575,10 +1596,7 @@ fn trash_sends_whole_folders_to_the_os_trash_or_refuses_without_deleting() {
         assert_eq!(response["ok"], false, "{response}");
         assert_eq!(
             files_outside_hidden(root),
-            vec![
-                "archive/a.md".to_owned(),
-                "archive/deep/b.md".to_owned(),
-            ],
+            vec!["archive/a.md".to_owned(), "archive/deep/b.md".to_owned(),],
             "without an OS trash nothing is deleted"
         );
     }
@@ -2706,7 +2724,10 @@ fn every_write_takes_a_snapshot_of_the_content_it_replaces_and_none_is_indexed()
         1,
         "the empty state is the note's first snapshot: {new_note_names:?}"
     );
-    assert!(new_note_names[0].ends_with("-new-note.md"), "{new_note_names:?}");
+    assert!(
+        new_note_names[0].ends_with("-new-note.md"),
+        "{new_note_names:?}"
+    );
     assert_eq!(
         snapshot_content(root, "ideas/hoy.md", &new_note_names[0]),
         ""
@@ -2770,7 +2791,10 @@ fn move_and_rename_snapshot_the_moved_note_and_every_note_they_rewrite() {
     let names = snapshot_names_of(root, "languages/kotlin.md");
     assert_eq!(names.len(), 1, "{names:?}");
     assert!(names[0].ends_with("-move.md"), "{names:?}");
-    assert_eq!(snapshot_content(root, "languages/kotlin.md", &names[0]), kotlin);
+    assert_eq!(
+        snapshot_content(root, "languages/kotlin.md", &names[0]),
+        kotlin
+    );
 
     // And so is every note whose references were rewritten, before the rewrite.
     let names = snapshot_names_of(root, "reader.md");
@@ -2787,7 +2811,10 @@ fn move_and_rename_snapshot_the_moved_note_and_every_note_they_rewrite() {
     let names = snapshot_names_of(root, "languages/Kotlin JVM.md");
     assert_eq!(names.len(), 1, "{names:?}");
     assert!(names[0].ends_with("-rename.md"), "{names:?}");
-    assert_eq!(snapshot_content(root, "languages/Kotlin JVM.md", &names[0]), kotlin);
+    assert_eq!(
+        snapshot_content(root, "languages/Kotlin JVM.md", &names[0]),
+        kotlin
+    );
     let names = snapshot_names_of(root, "reader.md");
     assert_eq!(names.len(), 2, "{names:?}");
     assert!(names[1].ends_with("-rename.md"), "{names:?}");
@@ -2799,8 +2826,15 @@ fn move_and_rename_snapshot_the_moved_note_and_every_note_they_rewrite() {
     // Snapshots follow the note's path, so the history is where the note is now.
     let listed = server.request(json!({"id": 3, "cmd": "snapshots", "note": "Kotlin JVM"}));
     assert_eq!(listed["ok"], true, "{listed}");
-    assert_eq!(listed["result"]["path"], "languages/Kotlin JVM.md", "{listed}");
-    assert_eq!(listed["result"]["snapshots"].as_array().unwrap().len(), 1, "{listed}");
+    assert_eq!(
+        listed["result"]["path"], "languages/Kotlin JVM.md",
+        "{listed}"
+    );
+    assert_eq!(
+        listed["result"]["snapshots"].as_array().unwrap().len(),
+        1,
+        "{listed}"
+    );
 
     let (status, stderr, stray) = server.close();
     assert!(status.success());
@@ -2858,7 +2892,11 @@ fn a_folder_the_trash_takes_snapshots_every_note_under_it() {
     let workspace = tempdir().unwrap();
     let root = workspace.path();
     note_file(root, "archive/a.md", "---\ntitle: A\n---\n\nCuerpo A.\n");
-    note_file(root, "archive/deep/b.md", "---\ntitle: B\n---\n\nCuerpo B.\n");
+    note_file(
+        root,
+        "archive/deep/b.md",
+        "---\ntitle: B\n---\n\nCuerpo B.\n",
+    );
     let mut server = Server::open(root);
 
     let response = server.request(json!({"id": 1, "cmd": "trash", "path": "archive"}));
@@ -2921,10 +2959,14 @@ fn snapshots_are_bounded_at_fifty_per_note_and_the_oldest_is_pruned() {
     );
 
     // Restoring the newest snapshot brings back the last write's previous content.
-    let restored = server.request(json!({"id": 57, "cmd": "restore-snapshot", "note": "Kotlin", "index": 0}));
+    let restored =
+        server.request(json!({"id": 57, "cmd": "restore-snapshot", "note": "Kotlin", "index": 0}));
     assert_eq!(restored["ok"], true, "{restored}");
     assert!(
-        restored["result"]["source"].as_str().unwrap().ends_with("Turn 54.\n"),
+        restored["result"]["source"]
+            .as_str()
+            .unwrap()
+            .ends_with("Turn 54.\n"),
         "{restored}"
     );
 
@@ -2945,15 +2987,24 @@ fn snapshots_list_in_reverse_chronological_order_with_index_timestamp_and_op() {
         "id": 2, "cmd": "set-properties", "note": "Kotlin",
         "ops": [{"set": "status", "value": "done"}],
     }));
-    server.request(json!({"id": 3, "cmd": "set-property", "note": "Kotlin", "key": "weight", "value": 7}));
+    server.request(
+        json!({"id": 3, "cmd": "set-property", "note": "Kotlin", "key": "weight", "value": 7}),
+    );
 
     let listed = server.request(json!({"id": 4, "cmd": "snapshots", "note": "Kotlin"}));
     assert_eq!(listed["ok"], true, "{listed}");
     assert_eq!(listed["result"]["path"], "kotlin.md", "{listed}");
     let snapshots = listed["result"]["snapshots"].as_array().unwrap();
     assert_eq!(snapshots.len(), 3, "{listed}");
-    let ops: Vec<&str> = snapshots.iter().map(|s| s["op"].as_str().unwrap()).collect();
-    assert_eq!(ops, vec!["set-property", "set-properties", "set-body"], "{listed}");
+    let ops: Vec<&str> = snapshots
+        .iter()
+        .map(|s| s["op"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        ops,
+        vec!["set-property", "set-properties", "set-body"],
+        "{listed}"
+    );
     let stamps: Vec<&str> = snapshots
         .iter()
         .map(|s| s["timestamp"].as_str().unwrap())
@@ -2993,7 +3044,8 @@ fn restore_snapshot_writes_the_snapshot_bytes_exactly_and_takes_its_own_snapshot
 
     // Restoring the first snapshot rewrites the WHOLE file with the snapshot bytes:
     // unlike set-body, the frontmatter the note has now is not preserved.
-    let restored = server.request(json!({"id": 3, "cmd": "restore-snapshot", "note": "a.md", "index": 1}));
+    let restored =
+        server.request(json!({"id": 3, "cmd": "restore-snapshot", "note": "a.md", "index": 1}));
     assert_eq!(restored["ok"], true, "{restored}");
     assert_eq!(fs::read_to_string(root.join("a.md")).unwrap(), original);
 
@@ -3007,12 +3059,14 @@ fn restore_snapshot_writes_the_snapshot_bytes_exactly_and_takes_its_own_snapshot
     assert_eq!(snapshots[2]["op"], "set-properties", "{listed}");
 
     // Restoring that newest snapshot brings the file back to what the restore replaced.
-    let restored = server.request(json!({"id": 5, "cmd": "restore-snapshot", "note": "a.md", "index": 0}));
+    let restored =
+        server.request(json!({"id": 5, "cmd": "restore-snapshot", "note": "a.md", "index": 0}));
     assert_eq!(restored["ok"], true, "{restored}");
     assert_eq!(fs::read_to_string(root.join("a.md")).unwrap(), with_status);
 
     // An index without a snapshot is refused, and the file stays as it is.
-    let missing = server.request(json!({"id": 6, "cmd": "restore-snapshot", "note": "a.md", "index": 9}));
+    let missing =
+        server.request(json!({"id": 6, "cmd": "restore-snapshot", "note": "a.md", "index": 9}));
     assert_eq!(missing["ok"], false, "{missing}");
     assert_eq!(fs::read_to_string(root.join("a.md")).unwrap(), with_status);
 

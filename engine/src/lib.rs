@@ -705,7 +705,11 @@ impl Vault {
                         .and_then(|extension| extension.to_str())
                         .is_some_and(|extension| extension.eq_ignore_ascii_case("md"));
                     entries.push(TreeEntry {
-                        kind: if markdown { TreeKind::Note } else { TreeKind::File },
+                        kind: if markdown {
+                            TreeKind::Note
+                        } else {
+                            TreeKind::File
+                        },
                         path: relative,
                     });
                 }
@@ -731,9 +735,7 @@ impl Vault {
         let target = self.root.join(&relative);
         match target.symlink_metadata() {
             Ok(_) => return Err(format!("A file already exists at {path:?}").into()),
-            Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
-                return Err(error.into())
-            }
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => return Err(error.into()),
             Err(_) => {}
         }
         let parent = target
@@ -771,12 +773,8 @@ impl Vault {
         let components = vault_path_components(path)?;
         let target = self.root.join(&components.iter().collect::<PathBuf>());
         match target.symlink_metadata() {
-            Ok(_) => {
-                return Err(format!("A file or folder already exists at {path:?}").into())
-            }
-            Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
-                return Err(error.into())
-            }
+            Ok(_) => return Err(format!("A file or folder already exists at {path:?}").into()),
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => return Err(error.into()),
             Err(_) => {}
         }
         fs::create_dir_all(&target)?;
@@ -821,7 +819,7 @@ impl Vault {
         let destination = self.root.join(&new_components.iter().collect::<PathBuf>());
         match fs::symlink_metadata(&source) {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                return Err(format!("{path:?} does not exist in the vault").into())
+                return Err(format!("{path:?} does not exist in the vault").into());
             }
             Err(error) => return Err(error.into()),
             Ok(_) => {}
@@ -831,11 +829,9 @@ impl Vault {
                 return Err(format!(
                     "Cannot move {path:?} to {new_path:?}: the destination already exists"
                 )
-                .into())
+                .into());
             }
-            Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
-                return Err(error.into())
-            }
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => return Err(error.into()),
             Err(_) => {}
         }
         self.refresh()?;
@@ -871,7 +867,8 @@ impl Vault {
             // keeps its name — needs no rewrite at all.
             let mut hypothetical = graph.notes.clone();
             for index in &moved {
-                hypothetical[*index].relative_path = path_after(&hypothetical[*index].relative_path);
+                hypothetical[*index].relative_path =
+                    path_after(&hypothetical[*index].relative_path);
             }
             let after = Graph::build(hypothetical.clone(), Vec::new());
             let updated = Cell::new(0usize);
@@ -985,7 +982,7 @@ impl Vault {
         let target = self.root.join(&components.iter().collect::<PathBuf>());
         match fs::symlink_metadata(&target) {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                return Err(format!("{path:?} does not exist in the vault").into())
+                return Err(format!("{path:?} does not exist in the vault").into());
             }
             Err(error) => return Err(error.into()),
             Ok(_) => {}
@@ -1018,7 +1015,10 @@ impl Vault {
         }
         self.invalidate_subtree(&relative);
         self.refresh()?;
-        Ok(Trashed { path: relative, trashed })
+        Ok(Trashed {
+            path: relative,
+            trashed,
+        })
     }
 
     /// Append one snapshot of the note at [relative], recording [op] as the origin.
@@ -1377,8 +1377,7 @@ fn os_trash(target: &Path) -> std::result::Result<String, String> {
     #[cfg(not(target_os = "macos"))]
     {
         let _ = target;
-        Err("this platform has no OS trash, and Onyx never deletes a note permanently"
-            .to_owned())
+        Err("this platform has no OS trash, and Onyx never deletes a note permanently".to_owned())
     }
 }
 
@@ -1691,9 +1690,7 @@ fn vault_path_components(path: &str) -> Result<Vec<String>> {
     let mut components = Vec::new();
     for component in path.split('/') {
         if component.is_empty() {
-            return Err(
-                format!("A vault path cannot hold an empty component: {path:?}").into(),
-            );
+            return Err(format!("A vault path cannot hold an empty component: {path:?}").into());
         }
         if component == "." || component == ".." {
             return Err(format!(
@@ -1708,9 +1705,7 @@ fn vault_path_components(path: &str) -> Result<Vec<String>> {
             .into());
         }
         if component.chars().any(char::is_control) {
-            return Err(
-                format!("A vault path cannot hold a control character: {path:?}").into(),
-            );
+            return Err(format!("A vault path cannot hold a control character: {path:?}").into());
         }
         components.push(component.to_owned());
     }
@@ -1727,10 +1722,7 @@ fn note_relative_path(path: &str) -> Result<String> {
     }
     let stem = &file[..file.len() - 3];
     if stem.trim().is_empty() {
-        return Err(format!(
-            "A note path needs a name before the extension: {path:?}"
-        )
-        .into());
+        return Err(format!("A note path needs a name before the extension: {path:?}").into());
     }
     Ok(components.join("/"))
 }
@@ -2292,7 +2284,9 @@ pub fn set_properties_source(original: &str, ops: &[PropertyOp]) -> Result<Strin
                         // A block the note never had holds nothing to remove.
                     }
                     PreparedOp::Rename { from, .. } => {
-                        return Err(format!("Cannot rename {from:?}: the note has no such key").into())
+                        return Err(
+                            format!("Cannot rename {from:?}: the note has no such key").into()
+                        );
                     }
                 }
             }
@@ -2314,9 +2308,18 @@ pub fn set_properties_source(original: &str, ops: &[PropertyOp]) -> Result<Strin
 
 /// One [`PropertyOp`] with its key validated and its text rendered, ready to edit the block.
 enum PreparedOp {
-    Set { key: String, entry: String },
-    Remove { key: String },
-    Rename { from: String, to: String, key_text: String },
+    Set {
+        key: String,
+        entry: String,
+    },
+    Remove {
+        key: String,
+    },
+    Rename {
+        from: String,
+        to: String,
+        key_text: String,
+    },
 }
 
 fn prepare_property_op(op: &PropertyOp) -> Result<PreparedOp> {
@@ -2401,10 +2404,14 @@ fn rendered_property_key(key: &str) -> Result<String> {
     probe.insert(key, "");
     let yaml = serde_saphyr::to_string(&probe)?;
     let line = yaml.trim_end_matches('\n');
-    line.strip_suffix(": \"\"").map(str::to_owned).ok_or_else(|| {
-        let message = format!("A property key cannot be written: {key:?} is not a key the block can hold");
-        message.into()
-    })
+    line.strip_suffix(": \"\"")
+        .map(str::to_owned)
+        .ok_or_else(|| {
+            let message = format!(
+                "A property key cannot be written: {key:?} is not a key the block can hold"
+            );
+            message.into()
+        })
 }
 
 /// The byte index, within [line], of the colon that ends its top-level key, quoted or not.
@@ -2440,11 +2447,7 @@ fn apply_block_op(block: &str, op: &PreparedOp, line_ending: &str) -> Result<Str
             line_ending,
         )),
         PreparedOp::Remove { key } => Ok(remove_block_entry(block, key)),
-        PreparedOp::Rename {
-            from,
-            to,
-            key_text,
-        } => {
+        PreparedOp::Rename { from, to, key_text } => {
             let Some(span) = entry_span(block, from) else {
                 return Err(format!("Cannot rename {from:?}: the note has no such key").into());
             };
@@ -2516,10 +2519,7 @@ fn ensure_properties_landed(
                     return Err(refuse(key).into());
                 }
             }
-            (
-                PropertyOp::Rename { .. },
-                PreparedOp::Rename { from, to, .. },
-            ) => {
+            (PropertyOp::Rename { .. }, PreparedOp::Rename { from, to, .. }) => {
                 if landed.contains_key(from.as_str()) || !landed.contains_key(to.as_str()) {
                     return Err(refuse(to).into());
                 }
@@ -3715,7 +3715,9 @@ fn property_op(value: &Value) -> Result<PropertyOp> {
     }
     if let Some(remove) = object.get("remove") {
         let key = remove.as_str().ok_or("\"remove\" must be a string key")?;
-        return Ok(PropertyOp::Remove { key: key.to_owned() });
+        return Ok(PropertyOp::Remove {
+            key: key.to_owned(),
+        });
     }
     let from = object
         .get("rename")
@@ -4392,8 +4394,7 @@ Proyecto SaaS renovado.
     #[test]
     fn a_moved_reference_keeps_the_shape_it_was_written_in() {
         assert_eq!(
-            reference_after_move("langs/kotlin", "langs/kotlin.md", "languages/kotlin.md")
-                .unwrap(),
+            reference_after_move("langs/kotlin", "langs/kotlin.md", "languages/kotlin.md").unwrap(),
             "languages/kotlin"
         );
         assert_eq!(
@@ -4403,8 +4404,7 @@ Proyecto SaaS renovado.
         );
         // A bare stem follows the stem, wherever the note went.
         assert_eq!(
-            reference_after_move("kotlin", "langs/kotlin.md", "languages/kotlin-jvm.md")
-                .unwrap(),
+            reference_after_move("kotlin", "langs/kotlin.md", "languages/kotlin-jvm.md").unwrap(),
             "kotlin-jvm"
         );
         // A name the move did not change — the title, or the same stem on a folder move —

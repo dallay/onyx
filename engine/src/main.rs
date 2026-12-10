@@ -1,10 +1,10 @@
 use clap::{Parser, Subcommand, ValueEnum};
 use onyx_cli::layout::{DEFAULT_MAX_ITERATIONS, DEFAULT_SEED, DEFAULT_TOLERANCE};
 use onyx_cli::{
-    Direction as FilterDirection, Edge, Frontmatter, Graph, LayoutOptions, Note, PropertyOp,
-    Query, Relation, Result, Selection, Session, TreeKind, Vault, broken_links_note,
-    create_note_at, created_payload, delete_payload, layout_payload, move_payload, notes_path,
-    payload, rename_payload, select, snapshots_payload, tree_payload, vault_graph_payload,
+    Direction as FilterDirection, Edge, Frontmatter, Graph, LayoutOptions, Note, PropertyOp, Query,
+    Relation, Result, Selection, Session, TreeKind, Vault, broken_links_note, create_note_at,
+    created_payload, delete_payload, layout_payload, move_payload, notes_path, payload,
+    rename_payload, select, snapshots_payload, tree_payload, vault_graph_payload,
 };
 use serde::Serialize;
 use std::io::{BufRead, Read, Write};
@@ -229,15 +229,7 @@ fn run(cli: Cli) -> Result<()> {
             remove,
             rename,
         } => {
-            return set_properties_at(
-                &workspace,
-                &notes_root,
-                note,
-                &set,
-                &remove,
-                &rename,
-                json,
-            );
+            return set_properties_at(&workspace, &notes_root, note, &set, &remove, &rename, json);
         }
         _ => {}
     }
@@ -264,7 +256,10 @@ fn run(cli: Cli) -> Result<()> {
         Action::Edit { note, editor } => {
             return edit(&workspace, &notes_root, &graph, &note, editor);
         }
-        Action::New { .. } | Action::Serve | Action::Rename { .. } | Action::Delete { .. }
+        Action::New { .. }
+        | Action::Serve
+        | Action::Rename { .. }
+        | Action::Delete { .. }
         | Action::Tree { .. }
         | Action::NewNote { .. }
         | Action::NewFolder { .. }
@@ -455,7 +450,10 @@ fn new_folder_at(workspace: &Path, notes_root: &Path, path: &str, json: bool) ->
     let mut vault = Vault::at(workspace, notes_root);
     let created = vault.new_folder(path)?;
     if json {
-        return emit(&created_payload(&created, vault.graph().warnings.as_slice()));
+        return emit(&created_payload(
+            &created,
+            vault.graph().warnings.as_slice(),
+        ));
     }
     println!("{}", created.path);
     Ok(())
@@ -506,14 +504,20 @@ fn snapshots_at(workspace: &Path, notes_root: &Path, note: &str, json: bool) -> 
     let mut vault = Vault::at(workspace, notes_root);
     let listing = vault.snapshots(note)?;
     if json {
-        return emit(&snapshots_payload(&listing, vault.graph().warnings.as_slice()));
+        return emit(&snapshots_payload(
+            &listing,
+            vault.graph().warnings.as_slice(),
+        ));
     }
     if listing.snapshots.is_empty() {
         println!("No snapshots.");
         return Ok(());
     }
     for snapshot in &listing.snapshots {
-        println!("{}  {}  {}", snapshot.index, snapshot.timestamp, snapshot.op);
+        println!(
+            "{}  {}  {}",
+            snapshot.index, snapshot.timestamp, snapshot.op
+        );
     }
     Ok(())
 }
@@ -575,7 +579,10 @@ fn set_properties_at(
         .position(|note| note.relative_path == relative)
         .ok_or_else(|| format!("the note {relative} is missing from the vault"))?;
     if json {
-        return emit(&payload(vault.graph(), Selection::Show(&vault.graph().notes[index])));
+        return emit(&payload(
+            vault.graph(),
+            Selection::Show(&vault.graph().notes[index]),
+        ));
     }
     println!("{relative}");
     Ok(())
