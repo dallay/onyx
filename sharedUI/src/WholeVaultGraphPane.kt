@@ -1,6 +1,7 @@
 package com.dallay.onyx
 
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -11,21 +12,32 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.material3.Checkbox
 import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.lerp
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.editableText
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.setText
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.unit.dp
-import com.dallay.onyx.engine.NoteRef
 import com.dallay.onyx.graphcanvas.GraphCanvas
 import com.dallay.onyx.graphcanvas.GraphCanvasState
 import com.dallay.onyx.graphcanvas.GraphStyle
 import com.dallay.onyx.graphmodel.GRAPH_ZOOM_STEP
+import com.dallay.onyx.graphmodel.WholeVaultFilters
 import com.dallay.onyx.graphmodel.WHOLE_VAULT_NODE_CAP
 import com.dallay.onyx.graphmodel.WholeVaultPicture
 
@@ -76,19 +88,19 @@ internal const val WHOLE_VAULT_DOT_SCALE: Float = 0.45f
 internal const val WHOLE_VAULT_LABEL_CELL_SCALE: Float = 3f
 
 /**
- * The whole vault as one picture: every note the vault holds, laid out by the engine, drawn by the
- * same canvas the neighbourhood uses.
+ * The whole vault as one picture: notes laid out by the engine, with attached graph nodes drawn by
+ * the same canvas the neighbourhood uses.
  *
  * This is an adapter and nothing else, like [NoteGraphPane]. The data is the engine's compact
  * `graph-all`, the positions are the engine's layout, the cap and the fitting are
  * `graphModel`'s, and the drawing — culling, the zoom gate on names, the predicate chips, the
  * hover card, pan and zoom — is `graphCanvas`. Nothing per node is composed: a picture of thirteen
- * thousand notes is one canvas.
+ * thousand graph nodes is one canvas.
  *
  * What the pane adds is the part that is about being a *whole vault* rather than a neighbourhood:
  *
  * - It says what it is doing while the engine works, with the iteration count it has reached, and
- *   it draws the notes as they arrive rather than waiting for the whole layout.
+ *   it draws the graph nodes as they arrive rather than waiting for the whole layout.
  * - It says how much of a large vault it is drawing, and how much it is not, instead of quietly
  *   truncating the picture.
  * - It is not about the selected note, so clicking one opens it and leaves this view; the picture
@@ -112,7 +124,18 @@ internal fun WholeVaultGraphPane(state: OnyxDesktopState, modifier: Modifier) {
 
             picture == null -> PaneMessage("Opening the whole vault…")
 
-            picture.isEmpty -> PaneMessage("This vault has no notes to draw.")
+            picture.isEmpty && state.wholeVaultFilters == WholeVaultFilters() ->
+                PaneMessage("This vault has no notes to draw.")
+
+            picture.isEmpty -> Column {
+                PaneMessage("No graph nodes match these filters.")
+                Box(Modifier.padding(horizontal = Onyx.space.xxl)) {
+                    OnyxSecondaryButton(
+                        label = "Clear filters",
+                        onClick = { state.updateWholeVaultFilters(WholeVaultFilters()) },
+                    )
+                }
+            }
 
             else -> WholeVaultBody(picture, progress, state)
         }
@@ -165,7 +188,7 @@ private fun WholeVaultBody(
     val view = remember(state.openedVault) { GraphCanvasState() }
     val style = wholeVaultStyle(picture)
     Column(Modifier.fillMaxSize()) {
-        WholeVaultToolbar(picture = picture, view = view, busy = progress != null)
+        WholeVaultToolbar(picture = picture, view = view, busy = progress != null, state = state)
         WholeVaultCaption(picture)
         GraphCanvas(
             nodes = picture.nodes,
@@ -173,22 +196,25 @@ private fun WholeVaultBody(
             style = style,
             modifier = Modifier.fillMaxWidth().weight(1f),
             state = view,
-            description = "Graph of the whole vault, ${picture.drawnNodes} notes",
-            nodeDescription = { node -> "Open ${node.label}" },
+            description = "Graph of the whole vault, ${picture.drawnNodes} nodes",
+            nodeDescription = { node ->
+                if (state.notes.any { note -> note.path == node.id }) "Open ${node.label}"
+                else "${node.styleKey}: ${node.label}"
+            },
             // The note is named by the path it was drawn from, so a click opens the note the picture
             // is of rather than one that happens to share a title.
             dotScale = WHOLE_VAULT_DOT_SCALE,
             labelCellScale = WHOLE_VAULT_LABEL_CELL_SCALE,
             onNodeActivate = { node ->
                 val note = state.notes.firstOrNull { listed -> listed.path == node.id }
-                state.select(note ?: NoteRef(title = node.label, kind = node.styleKey, path = node.id))
+                if (note != null) state.select(note)
             },
         )
     }
 }
 
 /**
- * The legend and the position controls, exactly as the neighbourhood's toolbar has them.
+ * The legend, graph filters and position controls for the whole-vault picture.
  *
  * The kinds are the ones *on screen*, so a capped picture names the kinds it drew; the palette is the
  * window's own, from [graphKindColors]. Reset is disabled while the view is where the layout put it,
@@ -196,61 +222,139 @@ private fun WholeVaultBody(
  */
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun WholeVaultToolbar(picture: WholeVaultPicture, view: GraphCanvasState, busy: Boolean) {
+private fun WholeVaultToolbar(
+    picture: WholeVaultPicture,
+    view: GraphCanvasState,
+    busy: Boolean,
+    state: OnyxDesktopState,
+) {
     val colors = Onyx.colors
     val palette = remember(colors) { graphKindColors(colors) }
-    Row(
+    val filters = state.wholeVaultFilters
+    Column(
         modifier = Modifier.fillMaxWidth().padding(horizontal = Onyx.space.xxl, vertical = Onyx.space.md),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(Onyx.space.md),
+        verticalArrangement = Arrangement.spacedBy(Onyx.space.xs),
     ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(Onyx.space.md),
+        ) {
+            FlowRow(
+                modifier = Modifier.weight(1f),
+                horizontalArrangement = Arrangement.spacedBy(Onyx.space.md),
+                verticalArrangement = Arrangement.spacedBy(Onyx.space.xs),
+            ) {
+                picture.kinds.forEach { kind ->
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(Onyx.space.xs),
+                    ) {
+                        Box(
+                            Modifier
+                                .size(8.dp)
+                                .clip(CircleShape)
+                                .background(graphKindColor(kind, picture.kinds, palette)),
+                        )
+                        Text(
+                            text = kind,
+                            style = Onyx.type.badge,
+                            color = colors.textSecondary,
+                            maxLines = 1,
+                        )
+                    }
+                }
+            }
+            OnyxGlyphButton(
+                description = "Zoom out of the whole vault",
+                onClick = { view.zoom(1f / GRAPH_ZOOM_STEP) },
+            ) { tint ->
+                Text(text = "−", style = Onyx.type.button, color = tint)
+            }
+            OnyxGlyphButton(
+                description = "Zoom into the whole vault",
+                onClick = { view.zoom(GRAPH_ZOOM_STEP) },
+            ) { tint ->
+                Text(text = "+", style = Onyx.type.button, color = tint)
+            }
+            OnyxSecondaryButton(
+                label = "Reset view",
+                onClick = view::reset,
+                enabled = view.isMoved && !busy,
+            )
+        }
         FlowRow(
-            modifier = Modifier.weight(1f),
+            modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.spacedBy(Onyx.space.md),
             verticalArrangement = Arrangement.spacedBy(Onyx.space.xs),
         ) {
-            picture.kinds.forEach { kind ->
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(Onyx.space.xs),
-                ) {
-                    Box(
-                        Modifier
-                            .size(8.dp)
-                            .clip(CircleShape)
-                            .background(graphKindColor(kind, picture.kinds, palette)),
-                    )
-                    Text(
-                        text = kind,
-                        style = Onyx.type.badge,
-                        color = colors.textSecondary,
-                        maxLines = 1,
-                    )
-                }
+            BasicTextField(
+                value = filters.searchQuery,
+                onValueChange = { query -> state.updateWholeVaultFilters(filters.copy(searchQuery = query)) },
+                modifier = Modifier
+                    .width(240.dp)
+                    .border(1.dp, Onyx.colors.borderStrong, RoundedCornerShape(Onyx.radius.chip))
+                    .clip(RoundedCornerShape(Onyx.radius.chip))
+                    .padding(horizontal = Onyx.space.sm, vertical = Onyx.space.sm)
+                    .semantics(mergeDescendants = true) {
+                        contentDescription = "Search title, path or tag"
+                        editableText = AnnotatedString(filters.searchQuery)
+                        setText { value ->
+                            state.updateWholeVaultFilters(filters.copy(searchQuery = value.text))
+                            true
+                        }
+                    },
+                textStyle = MaterialTheme.typography.bodyMedium.copy(color = Onyx.colors.textPrimary),
+                cursorBrush = SolidColor(Onyx.colors.accent),
+                singleLine = true,
+                decorationBox = { inner ->
+                    Box {
+                        if (filters.searchQuery.isEmpty()) {
+                            Text(
+                                text = "Search title, path or tag",
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = Onyx.colors.textTertiary,
+                            )
+                        }
+                        inner()
+                    }
+                },
+            )
+            WholeVaultFilterToggle("Attachments", filters.showAttachments) { checked ->
+                state.updateWholeVaultFilters(filters.copy(showAttachments = checked))
             }
+            WholeVaultFilterToggle("Tags", filters.showTags) { checked ->
+                state.updateWholeVaultFilters(filters.copy(showTags = checked))
+            }
+            WholeVaultFilterToggle("Orphans", filters.showOrphans) { checked ->
+                state.updateWholeVaultFilters(filters.copy(showOrphans = checked))
+            }
+            WholeVaultFilterToggle("Unresolved", filters.showUnresolved) { checked ->
+                state.updateWholeVaultFilters(filters.copy(showUnresolved = checked))
+            }
+            OnyxSecondaryButton(
+                label = "Clear filters",
+                onClick = { state.updateWholeVaultFilters(WholeVaultFilters()) },
+                enabled = filters != WholeVaultFilters(),
+            )
         }
-        OnyxGlyphButton(
-            description = "Zoom out of the whole vault",
-            onClick = { view.zoom(1f / GRAPH_ZOOM_STEP) },
-        ) { tint ->
-            Text(text = "−", style = Onyx.type.button, color = tint)
-        }
-        OnyxGlyphButton(
-            description = "Zoom into the whole vault",
-            onClick = { view.zoom(GRAPH_ZOOM_STEP) },
-        ) { tint ->
-            Text(text = "+", style = Onyx.type.button, color = tint)
-        }
-        OnyxSecondaryButton(
-            label = "Reset view",
-            onClick = view::reset,
-            enabled = view.isMoved && !busy,
+    }
+}
+
+@Composable
+private fun WholeVaultFilterToggle(label: String, checked: Boolean, onCheckedChange: (Boolean) -> Unit) {
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        Checkbox(
+            checked = checked,
+            onCheckedChange = onCheckedChange,
+            modifier = Modifier.semantics { contentDescription = "Show $label" },
         )
+        Text(text = label, style = Onyx.type.caption, color = Onyx.colors.textSecondary)
     }
 }
 
 /**
- * What the picture is: how many notes and relationships it holds, and — when it could not draw them
+ * What the picture is: how many nodes and relationships it holds, and — when it could not draw them
  * all — how many it left out and why.
  *
  * A silently truncated graph would be a lie about the vault, so the count of what was left out is
@@ -261,15 +365,15 @@ private fun WholeVaultToolbar(picture: WholeVaultPicture, view: GraphCanvasState
 @Composable
 private fun WholeVaultCaption(picture: WholeVaultPicture) {
     val colors = Onyx.colors
-    val notes = if (picture.drawnNodes == 1) "1 note" else "${picture.drawnNodes} notes"
+    val nodes = if (picture.drawnNodes == 1) "1 node" else "${picture.drawnNodes} nodes"
     val edges = if (picture.drawnEdges == 1) "1 relationship" else "${picture.drawnEdges} relationships"
     val text = if (picture.truncated) {
-        "Drawing $notes of ${picture.totalNodes} and $edges of ${picture.totalEdges}: " +
-            "${picture.hiddenNodes} notes are not drawn, because a picture past " +
-            "$WHOLE_VAULT_NODE_CAP notes cannot be told apart at this zoom. The best connected " +
-            "notes are the ones kept."
+        "Drawing $nodes of ${picture.totalNodes} and $edges of ${picture.totalEdges}: " +
+            "${picture.hiddenNodes} nodes are not drawn, because a picture past " +
+            "$WHOLE_VAULT_NODE_CAP nodes cannot be told apart at this zoom. The best connected " +
+            "nodes are the ones kept."
     } else {
-        "The whole vault: $notes, $edges."
+        "The whole vault: $nodes, $edges."
     }
     Text(
         text = text,

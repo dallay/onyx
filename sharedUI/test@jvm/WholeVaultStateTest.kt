@@ -5,6 +5,7 @@ import com.dallay.onyx.engine.EngineTransport
 import com.dallay.onyx.engine.EngineTransportException
 import com.dallay.onyx.engine.NoteRef
 import com.dallay.onyx.engine.OnyxClient
+import com.dallay.onyx.graphmodel.WholeVaultFilters
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -79,6 +80,44 @@ class WholeVaultStateTest {
         // The fitted positions are the last chunk's, brought into the frame the canvas draws in.
         assertEquals(0.03f, picture.nodes.first().position.x, 0.0001f)
         assertEquals(0.5f, picture.nodes.last().position.y, 0.0001f)
+    }
+
+    @Test
+    fun `whole vault filters combine and clear without rereading the graph`() {
+        val scripts = ScriptedEngine()
+        scripts.whole.results["graph-all"] = filterableGraphPayload()
+        scripts.whole.layouts += layoutAnswer(offset = 2, converged = true, points = points(2, 0.8f))
+        val state = state(scripts, newVaultDir())
+
+        state.openVault()
+        awaitIdle(state)
+        state.showWholeVault()
+        awaitWholeVault(state)
+
+        assertEquals(listOf("n0.md", "n1.md"), state.wholeVault?.nodes?.map { it.id })
+        assertEquals(1, state.wholeVault?.drawnEdges)
+
+        state.updateWholeVaultFilters(
+            WholeVaultFilters(showAttachments = true, showTags = true, showUnresolved = true),
+        )
+        assertEquals(5, state.wholeVault?.drawnNodes)
+        assertEquals(4, state.wholeVault?.drawnEdges)
+
+        state.updateWholeVaultFilters(
+            WholeVaultFilters(
+                showAttachments = true,
+                showTags = true,
+                showUnresolved = true,
+                showOrphans = false,
+                searchQuery = "RESEARCH",
+            ),
+        )
+        assertEquals(listOf("n0.md", "tag:research"), state.wholeVault?.nodes?.map { it.id })
+        assertEquals(1, state.wholeVault?.drawnEdges)
+
+        state.updateWholeVaultFilters(WholeVaultFilters())
+        assertEquals(listOf("n0.md", "n1.md"), state.wholeVault?.nodes?.map { it.id })
+        assertEquals(listOf("graph-all", "layout"), scripts.whole.commands)
     }
 
     @Test
@@ -305,9 +344,12 @@ private fun vaultGraphPayload(notes: Int, edges: List<Pair<Int, Int>>): JsonObje
         repeat(notes) { index ->
             addJsonObject {
                 put("index", index)
+                put("id", "n$index.md")
                 put("path", "n$index.md")
                 put("title", "N$index")
                 put("kind", if (index % 2 == 0) "Note" else "Project")
+                put("node_type", "note")
+                putJsonArray("tags") {}
             }
         }
     }
@@ -317,6 +359,67 @@ private fun vaultGraphPayload(notes: Int, edges: List<Pair<Int, Int>>): JsonObje
             // One relationship is a triple, not an object: that is the whole point of the payload.
             add(JsonArray(listOf(JsonPrimitive(source), JsonPrimitive(target), JsonPrimitive(0))))
         }
+    }
+    putJsonArray("warnings") {}
+}
+
+private fun filterableGraphPayload(): JsonObject = buildJsonObject {
+    putJsonArray("nodes") {
+        addJsonObject {
+            put("index", 0)
+            put("id", "n0.md")
+            put("path", "n0.md")
+            put("title", "Research index")
+            put("kind", "Note")
+            put("node_type", "note")
+            putJsonArray("tags") { add("research") }
+        }
+        addJsonObject {
+            put("index", 1)
+            put("id", "n1.md")
+            put("path", "n1.md")
+            put("title", "Other note")
+            put("kind", "Project")
+            put("node_type", "note")
+            putJsonArray("tags") {}
+        }
+        addJsonObject {
+            put("index", 2)
+            put("id", "attachment:assets/photo.png")
+            put("path", "assets/photo.png")
+            put("title", "photo")
+            put("kind", "Attachment")
+            put("node_type", "attachment")
+            putJsonArray("tags") {}
+        }
+        addJsonObject {
+            put("index", 3)
+            put("id", "tag:research")
+            put("path", "tag:research")
+            put("title", "research")
+            put("kind", "Tag")
+            put("node_type", "tag")
+            putJsonArray("tags") { add("research") }
+        }
+        addJsonObject {
+            put("index", 4)
+            put("id", "unresolved:missing")
+            put("path", "unresolved:missing")
+            put("title", "Missing")
+            put("kind", "Unresolved")
+            put("node_type", "unresolved")
+            putJsonArray("tags") {}
+        }
+    }
+    putJsonArray("predicates") {
+        add("LINKS")
+        add("TAG")
+    }
+    putJsonArray("edges") {
+        add(JsonArray(listOf(JsonPrimitive(0), JsonPrimitive(1), JsonPrimitive(0))))
+        add(JsonArray(listOf(JsonPrimitive(0), JsonPrimitive(2), JsonPrimitive(0))))
+        add(JsonArray(listOf(JsonPrimitive(0), JsonPrimitive(3), JsonPrimitive(1))))
+        add(JsonArray(listOf(JsonPrimitive(1), JsonPrimitive(4), JsonPrimitive(0))))
     }
     putJsonArray("warnings") {}
 }

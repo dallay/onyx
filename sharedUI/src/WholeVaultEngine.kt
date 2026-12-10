@@ -6,6 +6,7 @@ import com.dallay.onyx.engine.EngineTransportException
 import com.dallay.onyx.graphmodel.VaultEdge
 import com.dallay.onyx.graphmodel.VaultGraph
 import com.dallay.onyx.graphmodel.VaultNote
+import com.dallay.onyx.graphmodel.VaultNodeType
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
@@ -23,7 +24,7 @@ import kotlinx.serialization.json.put
 import kotlinx.serialization.json.putJsonArray
 
 /**
- * The whole vault as `graph-all` publishes it: notes once, relationships as index triples.
+ * The whole vault as `graph-all` publishes it: graph nodes once, relationships as index triples.
  *
  * `edges` arrives as `[source, target, predicate]` with the predicate a slot in [predicates], which
  * is what keeps a vault of thirteen thousand notes to a fraction of the payload the filtered
@@ -34,14 +35,19 @@ internal data class VaultGraphAnswer(
     val predicates: List<String> = emptyList(),
     val edges: List<List<Int>> = emptyList(),
     val warnings: List<String> = emptyList(),
-)
+) {
+    val noteCount: Int get() = nodes.count { it.nodeType == VaultNodeType.Note }
+}
 
-/** One note of `graph-all`: its slot, its path, its title and its kind. */
+/** One node of `graph-all`: its slot, path, title, note kind, tags and filterable type. */
 internal data class VaultNodeAnswer(
     val index: Int,
+    val id: String,
     val path: String,
     val title: String,
     val kind: String,
+    val tags: List<String>,
+    val nodeType: VaultNodeType,
 )
 
 /**
@@ -172,11 +178,21 @@ private fun readVaultGraph(result: JsonElement): VaultGraphAnswer {
     val answer = result.jsonObject
     val nodes = answer["nodes"]?.jsonArray?.map { element ->
         val node = element.jsonObject
+        val path = node.getValue("path").jsonPrimitive.content
         VaultNodeAnswer(
             index = node.getValue("index").jsonPrimitive.int,
-            path = node.getValue("path").jsonPrimitive.content,
+            id = node["id"]?.jsonPrimitive?.content ?: path,
+            path = path,
             title = node.getValue("title").jsonPrimitive.content,
             kind = node.getValue("kind").jsonPrimitive.content,
+            tags = node["tags"]?.jsonArray?.map { it.jsonPrimitive.content } ?: emptyList(),
+            nodeType = when (node["node_type"]?.jsonPrimitive?.content) {
+                null, "note" -> VaultNodeType.Note
+                "attachment" -> VaultNodeType.Attachment
+                "tag" -> VaultNodeType.Tag
+                "unresolved" -> VaultNodeType.Unresolved
+                else -> throw IllegalArgumentException("a graph node has an unknown \"node_type\"")
+            },
         )
     } ?: throw IllegalArgumentException("a graph-all answer needs a \"nodes\" array")
     val predicates = answer["predicates"]?.jsonArray?.map { it.jsonPrimitive.content } ?: emptyList()
@@ -205,7 +221,17 @@ private fun readLayout(result: JsonElement): VaultLayoutAnswer {
 
 /** The edges of a `graph-all` answer as the model's own, resolving each predicate slot once. */
 internal fun VaultGraphAnswer.toVaultGraph(): VaultGraph {
-    val notes = nodes.map { VaultNote(it.index, it.path, it.title, it.kind) }
+    val notes = nodes.map { note ->
+        VaultNote(
+            index = note.index,
+            id = note.id,
+            path = note.path,
+            title = note.title,
+            kind = note.kind,
+            tags = note.tags,
+            type = note.nodeType,
+        )
+    }
     val relationships = edges.mapNotNull { triple ->
         if (triple.size != 3) return@mapNotNull null
         val predicate = predicates.getOrNull(triple[2]) ?: return@mapNotNull null
