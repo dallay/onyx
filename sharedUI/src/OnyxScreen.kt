@@ -36,8 +36,12 @@ import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
 import androidx.compose.material3.Checkbox
+import androidx.compose.material3.DatePicker
+import androidx.compose.material3.DatePickerDefaults
+import androidx.compose.material3.DatePickerDialog
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
@@ -46,6 +50,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.VerticalDivider
+import androidx.compose.material3.rememberDatePickerState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
@@ -1766,6 +1771,7 @@ private fun PropertyEditorRow(editor: PropertyEditor, state: OnyxDesktopState) {
     val colors = Onyx.colors
     val valueFocus = remember(editor.key, editor.adding, editor.renaming) { FocusRequester() }
     val keyFocus = remember(editor.key, editor.adding, editor.renaming) { FocusRequester() }
+    val editorType = if (editor.adding) editor.addType else propertyTypeOf(editor.value ?: NotePropertyValue.Text(""))
     LaunchedEffect(editor.key, editor.adding, editor.renaming) {
         if (editor.adding || editor.renaming) keyFocus.requestFocus() else valueFocus.requestFocus()
     }
@@ -1817,20 +1823,34 @@ private fun PropertyEditorRow(editor: PropertyEditor, state: OnyxDesktopState) {
                     color = colors.textSecondary,
                 )
             }
-            if (!editor.adding) {
-                PropertyField(
-                    value = editor.draft,
-                    onValueChange = state::updatePropertyDraft,
-                    hint = when (propertyTypeOf(editor.value ?: NotePropertyValue.Text(""))) {
-                        PropertyType.List -> "One item per line"
-                        PropertyType.Number -> "Number"
-                        else -> "Value"
-                    },
-                    singleLine = propertyTypeOf(editor.value ?: NotePropertyValue.Text("")) != PropertyType.List,
-                    modifier = Modifier
-                        .weight(1f - PROPERTY_KEY_WEIGHT)
-                        .then(if (editor.adding || editor.renaming) Modifier else Modifier.focusRequester(valueFocus)),
-                )
+            if (!editor.renaming && (!editor.adding || editorType == PropertyType.Date)) {
+                Row(
+                    modifier = Modifier.weight(1f - PROPERTY_KEY_WEIGHT),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(Onyx.space.xs),
+                ) {
+                    PropertyField(
+                        value = editor.draft,
+                        onValueChange = state::updatePropertyDraft,
+                        hint = when (editorType) {
+                            PropertyType.List -> "One item per line"
+                            PropertyType.Number -> "Number"
+                            PropertyType.Date -> "YYYY-MM-DD"
+                            else -> "Value"
+                        },
+                        singleLine = editorType != PropertyType.List,
+                        modifier = Modifier
+                            .weight(1f)
+                            .then(if (editor.adding || editor.renaming) Modifier else Modifier.focusRequester(valueFocus)),
+                    )
+                    if (editorType == PropertyType.Date) {
+                        DatePropertyPicker(
+                            value = editor.draft,
+                            propertyKey = editor.keyDraft.ifBlank { editor.key },
+                            onDateSelected = state::updatePropertyDraft,
+                        )
+                    }
+                }
             }
         }
         if (editor.adding) {
@@ -1852,6 +1872,50 @@ private fun PropertyEditorRow(editor: PropertyEditor, state: OnyxDesktopState) {
                 onClick = state::cancelPropertyEdit,
                 enabled = !state.propertyBusy,
             )
+        }
+    }
+}
+
+/** A calendar picker that writes the same date-only ISO string as the text field. */
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun DatePropertyPicker(
+    value: String,
+    propertyKey: String,
+    onDateSelected: (String) -> Unit,
+) {
+    var pickerOpen by remember(propertyKey) { mutableStateOf(false) }
+    TextButton(
+        onClick = { pickerOpen = true },
+        modifier = Modifier.semantics { contentDescription = "Choose date for $propertyKey" },
+    ) {
+        Text("Choose date", style = Onyx.type.caption)
+    }
+    if (pickerOpen) {
+        val initialDate = propertyDateToUtcMillis(value)?.takeIf { millis ->
+            propertyDateFromUtcMillis(millis).take(4).toIntOrNull() in DatePickerDefaults.YearRange
+        }
+        val pickerState = rememberDatePickerState(initialSelectedDateMillis = initialDate)
+        DatePickerDialog(
+            onDismissRequest = { pickerOpen = false },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        pickerState.selectedDateMillis?.let { selected ->
+                            onDateSelected(propertyDateFromUtcMillis(selected))
+                        }
+                        pickerOpen = false
+                    },
+                    enabled = pickerState.selectedDateMillis != null,
+                ) {
+                    Text("Select")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { pickerOpen = false }) { Text("Cancel") }
+            },
+        ) {
+            DatePicker(state = pickerState)
         }
     }
 }

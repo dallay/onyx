@@ -18,7 +18,25 @@ import kotlinx.serialization.json.doubleOrNull
  * keys included; this type is the same data with the shape of each value kept, so a renderer can
  * tell a number from a string and a list from a mapping without parsing text again.
  */
-data class NoteProperty(val key: String, val value: NotePropertyValue)
+data class NoteProperty(val key: String, val value: NotePropertyValue) {
+    val dateValue: String?
+        get() = (value as? NotePropertyValue.Text)?.text?.takeIf(::isCanonicalIsoDate)
+}
+
+/** Whether [value] is a real date in the canonical `YYYY-MM-DD` format. */
+fun isCanonicalIsoDate(value: String): Boolean {
+    if (!ISO_PROPERTY_DATE.matches(value)) return false
+    val year = value.substring(0, 4).toInt()
+    val month = value.substring(5, 7).toInt()
+    val day = value.substring(8, 10).toInt()
+    val lastDay = when (month) {
+        2 -> if (year % 400 == 0 || year % 4 == 0 && year % 100 != 0) 29 else 28
+        4, 6, 9, 11 -> 30
+        in 1..12 -> 31
+        else -> return false
+    }
+    return day in 1..lastDay
+}
 
 /**
  * A frontmatter value with the shape it had in the YAML, never flattened to text at the decode
@@ -177,6 +195,7 @@ private fun List<NotePropertyValue>.carriedAsText(): List<String>? {
 
 /** The JSON spelling of a number: what the engine turns into a YAML number, exactly as typed. */
 private val JSON_NUMBER = Regex("-?(0|[1-9][0-9]*)(\\.[0-9]+)?([eE][+-]?[0-9]+)?")
+private val ISO_PROPERTY_DATE = Regex("[0-9]{4}-[0-9]{2}-[0-9]{2}")
 
 private const val NUMBER_MESSAGE = "A number property needs a number, like 7 or 1.5"
 private const val BOOLEAN_MESSAGE = "A boolean property needs true or false"

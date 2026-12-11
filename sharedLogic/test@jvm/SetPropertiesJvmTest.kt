@@ -76,6 +76,32 @@ class SetPropertiesJvmTest {
     }
 
     @Test
+    fun `setTextProperty writes one string value and returns the written property`() {
+        val transport = BatchTransport(
+            """
+            {"id":1,"ok":true,"result":{"id":"a","title":"Alpine","kind":"Note","path":"alpine.md",
+             "tags":[],"source":"---\npublished: 2024-02-29\n---\n","links":[],
+             "frontmatter":{"published":"2024-02-29"},"warnings":[]}}
+            """.trimIndent(),
+        )
+
+        val saved = OnyxClient(transport).use { client ->
+            client.setTextProperty("Alpine", "published", "2024-02-29")
+        }
+
+        val request = Json.parseToJsonElement(transport.requests.single()).jsonObject
+        assertEquals("set-properties", request.getValue("cmd").jsonPrimitive.content)
+        val operation = request.getValue("ops").jsonArray.single().jsonObject
+        assertEquals("published", operation.getValue("set").jsonPrimitive.content)
+        assertEquals("2024-02-29", operation.getValue("value").jsonPrimitive.content)
+        assertTrue(operation.getValue("value").jsonPrimitive.isString)
+        assertEquals(
+            NoteProperty("published", NotePropertyValue.Text("2024-02-29")),
+            saved.properties.single(),
+        )
+    }
+
+    @Test
     fun `the answered note is the one the engine wrote`() {
         val transport = BatchTransport(
             """

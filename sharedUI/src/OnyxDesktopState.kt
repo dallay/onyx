@@ -248,7 +248,7 @@ data class PropertyEditor(
     val keyDraft: String = key,
     /** Whether this editor renames the row's key rather than edits its value. */
     val renaming: Boolean = false,
-    /** The type a new row is added as; its default value comes from it. */
+    /** The type a new row is added as; Date rows require a value before they can be staged. */
     val addType: PropertyType = PropertyType.Text,
 )
 
@@ -1709,21 +1709,34 @@ class OnyxDesktopState(
             propertyError = "A property named $key is already on this note."
             return
         }
+        val value = if (editor.addType == PropertyType.Date) {
+            when (val staged = stagedPropertyValue(PropertyType.Date, null, editor.draft)) {
+                is NotePropertySave.Refused -> {
+                    propertyError = staged.message
+                    return
+                }
+
+                is NotePropertySave.Value -> staged.json
+            }
+        } else {
+            defaultStagedValue(editor.addType)
+        }
         propertyError = null
         propertyDrafts = propertyDrafts + PropertyRowDraft(
             originalKey = null,
             key = key,
-            value = defaultStagedValue(editor.addType),
+            value = value,
         )
         clearPropertyEdit()
     }
 
-    /** The value a newly added row starts with, so the batch can write it before it is edited. */
+    /** The default for a new row; a Date row instead needs an explicit valid date. */
     private fun defaultStagedValue(type: PropertyType): JsonElement = when (type) {
         PropertyType.Text -> JsonPrimitive("")
         PropertyType.Number -> JsonUnquotedLiteral("0")
         PropertyType.Checkbox -> JsonPrimitive(false)
         PropertyType.List -> buildJsonArray { }
+        PropertyType.Date -> error("A date property needs an explicit value before it can be staged")
     }
 
     /** Opens the editor on [key]'s name: the row's value is untouched, only the key is typed. */

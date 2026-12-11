@@ -92,6 +92,9 @@ final class OnyxModel: ObservableObject {
     /// The engine's own message for the last failed save; the editor keeps it on screen.
     @Published private(set) var saveError: String?
 
+    /// Why the last Date property save failed; the property editor keeps its draft on screen.
+    @Published private(set) var datePropertyError: String?
+
     /// What `startEdit` put in `draft`, so an untouched editor is not reported as unsaved.
     private var seededDraft = ""
 
@@ -480,6 +483,49 @@ final class OnyxModel: ObservableObject {
             clearEdit()
             // A saved body is a new body: its blocks are re-parsed the same way they were first.
             await parseBody(document)
+        }
+    }
+
+    // MARK: - Editing Date properties
+
+    /// Clears the message when the Date property form opens or is cancelled.
+    func clearDatePropertyError() {
+        datePropertyError = nil
+    }
+
+    /// Writes a Date as canonical text and leaves a rejected draft available for correction.
+    func saveDateProperty(key: String, date: String, originalKey: String?) async -> Bool {
+        guard !editing, !busy, let target = selected, let shown = note, shown.path == target.path else {
+            return false
+        }
+        let propertyKey = key.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !propertyKey.isEmpty else {
+            datePropertyError = "A property name is required"
+            return false
+        }
+        guard NotePropertiesKt.isCanonicalIsoDate(value: date) else {
+            datePropertyError = "A date property needs a valid date in YYYY-MM-DD format"
+            return false
+        }
+        if shown.properties.contains(where: { $0.key == propertyKey && $0.key != originalKey }) {
+            datePropertyError = "A property named \(propertyKey) already exists on this note."
+            return false
+        }
+
+        let mine = begin()
+        defer { end(mine) }
+        datePropertyError = nil
+
+        let answer = await engine.setTextProperty(target.title, key: propertyKey, value: date)
+        guard isCurrent(mine) else { return false }
+        switch answer {
+        case let .failure(message):
+            datePropertyError = message
+            return false
+        case let .value(document):
+            note = document
+            selected = notes.first { $0.path == document.path } ?? NoteSummary(document)
+            return true
         }
     }
 

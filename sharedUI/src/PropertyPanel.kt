@@ -5,6 +5,10 @@ import com.dallay.onyx.engine.NotePropertySave
 import com.dallay.onyx.engine.NotePropertyValue
 import com.dallay.onyx.engine.PropertyOperation
 import com.dallay.onyx.engine.asNotePropertyValue
+import com.dallay.onyx.engine.isCanonicalIsoDate
+import java.time.Instant
+import java.time.LocalDate
+import java.time.ZoneOffset
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonPrimitive
@@ -24,25 +28,40 @@ import kotlinx.serialization.json.put
  * duplicated or superseded operations.
  */
 
-/** The four types a property row can be edited as, with the words the panel shows. */
+/** The five types a property row can be edited as, with the words the panel shows. */
 enum class PropertyType(val label: String) {
     Text("Text"),
     Number("Number"),
     Checkbox("Checkbox"),
     List("List"),
+    Date("Date"),
 }
 
 /**
  * The type [value]'s editor is: a boolean is a checkbox, a number a number field, a list a list
- * editor, and everything else — a string, a key the engine does not model, a nested mapping, a key
- * with no value — text, which is Obsidian's default for keys it has no type for.
+ * editor, a canonical ISO date string a date field, and everything else — a string, a key the
+ * engine does not model, a nested mapping, a key with no value — text.
  */
 fun propertyTypeOf(value: NotePropertyValue): PropertyType = when (value) {
     is NotePropertyValue.Bool -> PropertyType.Checkbox
     is NotePropertyValue.Number -> PropertyType.Number
     is NotePropertyValue.Items -> PropertyType.List
+    is NotePropertyValue.Text -> if (isValidPropertyDate(value.text)) PropertyType.Date else PropertyType.Text
     else -> PropertyType.Text
 }
+
+/** Whether [value] is a real date in the canonical `YYYY-MM-DD` format used by Date properties. */
+fun isValidPropertyDate(value: String): Boolean = isCanonicalIsoDate(value)
+
+/** The UTC milliseconds for [value]'s calendar day, or `null` when it is not a valid Date value. */
+fun propertyDateToUtcMillis(value: String): Long? {
+    if (!isValidPropertyDate(value)) return null
+    return LocalDate.parse(value).atStartOfDay(ZoneOffset.UTC).toInstant().toEpochMilli()
+}
+
+/** The canonical date for [utcMillis], interpreted at UTC to keep the picker day unchanged. */
+fun propertyDateFromUtcMillis(utcMillis: Long): String =
+    Instant.ofEpochMilli(utcMillis).atZone(ZoneOffset.UTC).toLocalDate().toString()
 
 /**
  * The text a row's editor starts from, or `null` when the row offers no editor at all.
@@ -68,7 +87,8 @@ fun propertyDraftText(value: NotePropertyValue): String? = when (value) {
  *
  * The row's type decides, never the shape of the text: a text row keeps text even when the draft
  * looks like a number, a number row refuses a draft that is not one, a checkbox row takes only
- * `true` or `false`, and a list row reads its draft one item per line.
+ * `true` or `false`, a date row takes a real `YYYY-MM-DD` date, and a list row reads its draft one
+ * item per line.
  *
  * [original] is the value the row showed when the editor opened, and a list stage uses it to keep
  * the type of every item whose line is unchanged: a list of numbers stays a list of numbers where
@@ -98,6 +118,12 @@ fun stagedPropertyValue(
         else -> NotePropertySave.Refused(BOOLEAN_MESSAGE)
     }
 
+    PropertyType.Date -> if (isValidPropertyDate(draft)) {
+        NotePropertySave.Value(JsonPrimitive(draft))
+    } else {
+        NotePropertySave.Refused(DATE_MESSAGE)
+    }
+
     PropertyType.List -> {
         val lines = draft.split('\n').map { it.trim() }.filter { it.isNotEmpty() }
         val originals = (original as? NotePropertyValue.Items)?.items.orEmpty()
@@ -119,26 +145,32 @@ fun stagedPropertyValue(
  * The conversions are the sensible ones Obsidian's own type picker implies: a boolean becomes the
  * text it was written as, the text `true` or `false` becomes a checkbox, text and a list turn into
  * each other by splitting or joining on newlines, and text parses into a number — refused, never
- * guessed, when the text is not one. Anything the rule does not name is refused rather than
- * flattened: a number cannot become a list, and a nested mapping cannot become anything here.
+ * guessed, when the text is not one. A canonical date string cannot become text because the engine
+ * carries no property-type metadata to preserve that distinction. Anything the rule does not name
+ * is refused rather than flattened: a number cannot become a list, and a nested mapping cannot
+ * become anything here.
  */
 fun convertedPropertyValue(value: NotePropertyValue, to: PropertyType): NotePropertySave {
     if (value is NotePropertyValue.Fields) {
         return NotePropertySave.Refused(MAPPING_MESSAGE)
     }
     return when (to) {
-        PropertyType.Text -> NotePropertySave.Value(
-            when (value) {
-                is NotePropertyValue.Text -> JsonPrimitive(value.text)
-                is NotePropertyValue.Number -> JsonPrimitive(value.literal)
-                is NotePropertyValue.Bool -> JsonPrimitive(value.value.toString())
-                is NotePropertyValue.Items -> JsonPrimitive(
-                    value.items.joinToString(separator = "\n") { it.scalarText() },
-                )
+        PropertyType.Text -> when (value) {
+            is NotePropertyValue.Text -> if (isValidPropertyDate(value.text)) {
+                NotePropertySave.Refused(DATE_AS_TEXT_MESSAGE)
+            } else {
+                NotePropertySave.Value(JsonPrimitive(value.text))
+            }
 
-                NotePropertyValue.Empty -> JsonPrimitive("")
-            },
-        )
+            is NotePropertyValue.Number -> NotePropertySave.Value(JsonPrimitive(value.literal))
+            is NotePropertyValue.Bool -> NotePropertySave.Value(JsonPrimitive(value.value.toString()))
+            is NotePropertyValue.Items -> NotePropertySave.Value(
+                JsonPrimitive(value.items.joinToString(separator = "\n") { it.scalarText() }),
+            )
+
+            NotePropertyValue.Empty -> NotePropertySave.Value(JsonPrimitive(""))
+            is NotePropertyValue.Fields -> NotePropertySave.Refused(MAPPING_MESSAGE)
+        }
 
         PropertyType.Number -> when (value) {
             is NotePropertyValue.Text ->
@@ -162,6 +194,16 @@ fun convertedPropertyValue(value: NotePropertyValue, to: PropertyType): NoteProp
 
             is NotePropertyValue.Bool -> NotePropertySave.Value(JsonPrimitive(value.value))
             else -> NotePropertySave.Refused(BOOLEAN_MESSAGE)
+        }
+
+        PropertyType.Date -> when (value) {
+            is NotePropertyValue.Text -> if (isValidPropertyDate(value.text)) {
+                NotePropertySave.Value(JsonPrimitive(value.text))
+            } else {
+                NotePropertySave.Refused(DATE_MESSAGE)
+            }
+
+            else -> NotePropertySave.Refused(DATE_MESSAGE)
         }
 
         PropertyType.List -> when (value) {
@@ -274,5 +316,7 @@ private val JSON_NUMBER = Regex("-?(0|[1-9][0-9]*)(\\.[0-9]+)?([eE][+-]?[0-9]+)?
 
 private const val NUMBER_MESSAGE = "A number property needs a number, like 7 or 1.5"
 private const val BOOLEAN_MESSAGE = "A boolean property needs true or false"
+private const val DATE_MESSAGE = "A date property needs a valid date in YYYY-MM-DD format"
+private const val DATE_AS_TEXT_MESSAGE = "A valid YYYY-MM-DD string is inferred as a Date property"
 private const val LIST_MESSAGE = "A list can only be made from text or another list"
 private const val MAPPING_MESSAGE = "A nested mapping cannot be converted here"

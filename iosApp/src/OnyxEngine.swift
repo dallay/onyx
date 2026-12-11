@@ -118,6 +118,8 @@ struct NoteDocument: Identifiable, Equatable, Sendable {
     let kind: String
     let path: String
     let tags: [String]
+    /// The note's frontmatter values, kept in the order the engine returned them.
+    let properties: [NotePropertyRow]
     /// The `[[...]]` destinations the engine found in the body, in document order.
     let links: [String]
     /// The body without its frontmatter, exactly as `noteBody` returns it; the editor is seeded
@@ -128,6 +130,15 @@ struct NoteDocument: Identifiable, Equatable, Sendable {
 
     /// Whether the note has anything to draw besides its frontmatter.
     var hasBody: Bool { !body.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+}
+
+/// One frontmatter row the iOS detail screen can display, with canonical dates marked for editing.
+struct NotePropertyRow: Identifiable, Equatable, Sendable {
+    let key: String
+    let value: String
+    let dateValue: String?
+
+    var id: String { key }
 }
 
 extension NoteSummary {
@@ -217,6 +228,11 @@ final class VaultEngine: @unchecked Sendable {
     /// Replaces the body of `target` and answers the note as it now reads, or the engine's message.
     func saveBody(_ target: String, body: String) async -> EngineAnswer<NoteDocument> {
         await perform { $0.saveBody(target, body: body) }
+    }
+
+    /// Writes one text-valued property and answers the note as it now reads, or the engine's message.
+    func setTextProperty(_ target: String, key: String, value: String) async -> EngineAnswer<NoteDocument> {
+        await perform { $0.setTextProperty(target, key: key, value: value) }
     }
 
     /// Creates a note in the open vault and answers it as it now reads, or the engine's message.
@@ -315,6 +331,12 @@ private final class EngineCore: @unchecked Sendable {
         answer { client in NoteDocument(try client.setBody(note: target, body: body)) }
     }
 
+    func setTextProperty(_ target: String, key: String, value: String) -> EngineAnswer<NoteDocument> {
+        answer { client in
+            NoteDocument(try client.setTextProperty(note: target, key: key, value: value))
+        }
+    }
+
     /// Creates a note and answers the file the engine wrote, not a guess at it.
     ///
     /// The title is validated by the screen before this is called, so the engine's own refusal here
@@ -410,6 +432,9 @@ extension NoteDocument {
         kind = shown.kind
         path = shown.path
         tags = shown.tags
+        properties = shown.properties.map { property in
+            NotePropertyRow(key: property.key, value: property.value.compact, dateValue: property.dateValue)
+        }
         links = shown.links
         body = NoteTextKt.noteBody(source: shown.source)
     }
