@@ -1,6 +1,8 @@
 package com.dallay.onyx.graphmodel
 
 import com.dallay.onyx.engine.GraphEdge as EngineGraphEdge
+import com.dallay.onyx.engine.LocalGraphNodeResult
+import com.dallay.onyx.engine.LocalGraphResult
 import com.dallay.onyx.engine.NoteRef
 import com.dallay.onyx.engine.notesInPaneOrder
 import kotlin.math.PI
@@ -25,6 +27,15 @@ const val LOCAL_GRAPH_RING_Y: Float = 0.30f
 /** How vertical a neighbour has to be before its label goes above or below instead of beside it. */
 private const val LABEL_VERTICAL_SHARE = 0.5
 
+/** Smallest dot-size multiplier used for the most distant nodes of a local graph. */
+const val LOCAL_GRAPH_MIN_DOT_SCALE: Float = 0.65f
+
+/** Maps the engine's `0..30` depth weight to a visible dot-size multiplier. */
+fun localGraphWeightScale(weight: Float): Float {
+    val normalized = if (weight.isFinite()) (weight / 30f).coerceIn(0f, 1f) else 0f
+    return LOCAL_GRAPH_MIN_DOT_SCALE + normalized * (1f - LOCAL_GRAPH_MIN_DOT_SCALE)
+}
+
 /**
  * One note the local graph draws, with where and how the pane draws it.
  *
@@ -40,6 +51,10 @@ data class LocalGraphNode(
     val labelSide: GraphLabelSide,
     /** Whether this is the note the graph is centred on. */
     val focused: Boolean,
+    /** The breadth-first distance from the focused note. */
+    val hop: Int = 0,
+    /** The depth-derived visual weight published by the engine. */
+    val weight: Float = 30f,
     /**
      * Whether the vault does not hold this note, so the pane cannot open it.
      *
@@ -119,12 +134,10 @@ fun noteGraphKey(note: NoteRef): String =
     if (note.path.isNotBlank()) "path:${note.path}" else "title:${note.title.lowercase()}"
 
 /**
- * Assembles and lays out the neighbourhood of [focus] from the edges of one `graph <focus>` answer.
- *
- * **What is drawn.** Every note at the far end of an edge that touches [focus], in either
- * direction, plus the focus itself: exactly what `graph <note> --direction both` returns. An edge
- * between two other notes is not part of this picture and is dropped, and a relationship a note has
- * with itself never becomes a second node — it is [LocalNoteGraph.hasSelfLink], one loop.
+ * Assembles and lays out the local graph around [focus]. The edge-list overload projects one-hop
+ * relationships; the [LocalGraphResult] overload preserves the engine's BFS membership and depth.
+ * A relationship a note has with itself never becomes a second node — it is
+ * [LocalNoteGraph.hasSelfLink], one loop.
  *
  * **Duplicates.** The engine can report the same relationship twice (a frontmatter relation and the
  * same `[[...]]` in the body). One `source → predicate → target` triple is one edge, compared
@@ -170,7 +183,52 @@ fun localNoteGraph(
         neighbours.getOrPut(noteGraphKey(neighbour)) { neighbour }
     }
 
-    val drawn = notesInPaneOrder(neighbours.values.toList()).take(cap.coerceAtLeast(0))
+    return assembleLocalNoteGraph(
+        focus = focus,
+        edges = edges,
+        neighbours = neighbours.values.toList(),
+        knownNotes = knownNotes,
+        cap = cap,
+        members = emptyMap(),
+    )
+}
+
+/** Projects the engine's BFS result, preserving hop metadata while applying the shared cap. */
+fun localNoteGraph(
+    focus: NoteRef,
+    result: LocalGraphResult,
+    knownNotes: List<NoteRef> = emptyList(),
+    cap: Int = LOCAL_GRAPH_NEIGHBOUR_CAP,
+): LocalNoteGraph {
+    val focusKey = noteGraphKey(focus)
+    val members = LinkedHashMap<String, LocalGraphNodeResult>()
+    result.nodes.forEach { member ->
+        val key = noteGraphKey(member.note)
+        members.getOrPut(key) { member }
+    }
+    val neighbours = members.filterKeys { it != focusKey }.values.map { it.note }
+
+    return assembleLocalNoteGraph(
+        focus = focus,
+        edges = result.edges,
+        neighbours = neighbours,
+        knownNotes = knownNotes,
+        cap = cap,
+        members = members,
+    )
+}
+
+private fun assembleLocalNoteGraph(
+    focus: NoteRef,
+    edges: List<EngineGraphEdge>,
+    neighbours: List<NoteRef>,
+    knownNotes: List<NoteRef>,
+    cap: Int,
+    members: Map<String, LocalGraphNodeResult>,
+): LocalNoteGraph {
+    val focusKey = noteGraphKey(focus)
+
+    val drawn = notesInPaneOrder(neighbours).take(cap.coerceAtLeast(0))
     val drawnKeys = linkedSetOf(focusKey)
     drawn.forEach { drawnKeys += noteGraphKey(it) }
 
@@ -196,6 +254,8 @@ fun localNoteGraph(
         position = GraphPoint.Centre,
         labelSide = GraphLabelSide.Below,
         focused = true,
+        hop = members[focusKey]?.hop ?: 0,
+        weight = members[focusKey]?.weight ?: 30f,
     )
     drawn.forEachIndexed { index, note ->
         // Starting at the top and going clockwise: with one neighbour it sits above the focus,
@@ -211,6 +271,8 @@ fun localNoteGraph(
             ),
             labelSide = labelSideOf(cosine, sine),
             focused = false,
+            hop = members[noteGraphKey(note)]?.hop ?: 1,
+            weight = members[noteGraphKey(note)]?.weight ?: 0f,
             unknown = note.path.isBlank() || (known != null && noteGraphKey(note) !in known),
         )
     }

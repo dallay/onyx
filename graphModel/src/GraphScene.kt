@@ -41,10 +41,9 @@ private const val LABEL_GRID_CELLS: Int = 1_000_000
  *
  * It follows Obsidian's own rule, read out of its renderer: `alpha = clamp(log2(scale) + 1 −
  * threshold, 0, 1)`, with the threshold at `0`. Because the view's zoom range is
- * [GRAPH_MIN_SCALE]..[GRAPH_MAX_SCALE] — `0.5..2.5` — the effect is exactly theirs over exactly our
- * range: names are fully opaque from the framing the layout chose (scale `1`) upwards, they fade
- * linearly in log-zoom between `1` and `0.5`, and at the smallest zoom the picture is a set of dots
- * and lines with no names on it at all.
+ * [GRAPH_MIN_SCALE]..[GRAPH_MAX_SCALE] — `1/128..8` — names are fully opaque from the framing the
+ * layout chose (scale `1`) upwards, they fade linearly in log-zoom between `1` and `0.5`, and below
+ * `0.5` the picture is a set of dots and lines with no names on it at all.
  *
  * It lives here rather than in a renderer so the Compose canvas and the SwiftUI one fade the same
  * picture at the same zoom, and it is a *gate in front of* the occupancy grid rather than a
@@ -236,7 +235,8 @@ class GraphScene {
             val baseY = top + node.position.y * height
             val x = centreX + (baseX - centreX) * scale + shiftX
             val y = centreY + (baseY - centreY) * scale + shiftY
-            val radius = if (node.focused) metrics.focusRadius else metrics.nodeRadius
+            val baseRadius = if (node.focused) metrics.focusRadius else metrics.nodeRadius
+            val radius = baseRadius * node.dotScale
             val reach = radius + outwards
             if (x + reach < 0f || x - reach > pane.width || y + reach < 0f || y - reach > pane.height) continue
 

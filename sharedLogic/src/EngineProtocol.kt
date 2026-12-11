@@ -127,6 +127,49 @@ data class GraphResult(
     override val warnings: List<String> = emptyList(),
 ) : WithWarnings
 
+/** One result from a `graph-query` batch, with paths only and an optional query-local error. */
+@Serializable
+data class GraphQueryMatch(
+    val matches: List<String>,
+    val error: String? = null,
+)
+
+/** `graph-query`: one path result per input query, in request order. */
+@Serializable
+data class GraphQueryResult(val results: List<GraphQueryMatch>)
+
+/** Options for one local breadth-first graph query. */
+data class LocalGraphOptions(
+    /** Number of link hops to include, from one through five. */
+    val depth: Int = 1,
+    /** Whether to follow links from a note to their targets. */
+    val outgoing: Boolean = true,
+    /** Whether to follow links from their target back to their sources. */
+    val backlinks: Boolean = true,
+    /** Whether to include relationships between notes already reached by the traversal. */
+    val internalLinks: Boolean = false,
+) {
+    init {
+        require(depth in 1..5) { "Local graph depth must be between 1 and 5" }
+    }
+}
+
+/** One note in a local graph, with its hop distance and depth-derived visual weight. */
+@Serializable
+data class LocalGraphNodeResult(
+    val note: NoteRef,
+    val hop: Int,
+    val weight: Float,
+)
+
+/** `local-graph`: `{nodes, edges, warnings}`. */
+@Serializable
+data class LocalGraphResult(
+    val nodes: List<LocalGraphNodeResult>,
+    val edges: List<GraphEdge>,
+    override val warnings: List<String> = emptyList(),
+) : WithWarnings
+
 /**
  * `delete`: `{path, trashed, warnings}`.
  *

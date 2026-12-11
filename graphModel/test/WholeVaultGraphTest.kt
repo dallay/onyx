@@ -223,6 +223,186 @@ class WholeVaultGraphTest {
         assertEquals(listOf("tagged.md", "tag:research"), withTags.nodes.map { it.id })
     }
 
+    @Test
+    fun `engine query results override literal search and empty results match no notes`() {
+        val graph = filterableVault()
+        val positions = positions(graph.nodes.size)
+
+        val engineMatches = wholeVaultPicture(
+            graph,
+            positions,
+            filters = WholeVaultFilters(searchQuery = "Research"),
+            queryMatches = listOf(WholeVaultQueryMatches("Research", setOf("b.md"))),
+        )
+        val emptyMatches = wholeVaultPicture(
+            graph,
+            positions,
+            filters = WholeVaultFilters(showTags = true, searchQuery = "No literal match"),
+            queryMatches = listOf(WholeVaultQueryMatches("No literal match", emptySet())),
+        )
+
+        assertEquals(listOf("b.md"), engineMatches.nodes.map { it.id })
+        assertTrue(emptyMatches.isEmpty)
+        assertTrue(emptyMatches.edges.isEmpty())
+    }
+
+    @Test
+    fun `engine tag matches retain only synthetic nodes that match their own metadata`() {
+        val graph = filterableVault()
+        val picture = wholeVaultPicture(
+            graph,
+            positions(graph.nodes.size),
+            filters = WholeVaultFilters(showAttachments = true, showTags = true, searchQuery = "tag:research"),
+            queryMatches = listOf(WholeVaultQueryMatches("tag:research", setOf("a.md"))),
+        )
+
+        assertEquals(listOf("a.md", "tag:research"), picture.nodes.map { it.id })
+        assertEquals(listOf("a.md" to "tag:research"), picture.edges.map { it.sourceId to it.targetId })
+    }
+
+    @Test
+    fun `the first matching color group wins when groups overlap`() {
+        val graph = vault(
+            noteCount = 3,
+            edges = listOf(Triple(0, 1, 0), Triple(1, 2, 0), Triple(2, 0, 1)),
+        )
+        val groups = listOf(
+            WholeVaultColorGroup("priority", "first", "coral", visible = true),
+            WholeVaultColorGroup("secondary", "second", "blue", visible = true),
+        )
+
+        val picture = wholeVaultPicture(
+            graph,
+            positions(3),
+            filters = WholeVaultFilters(colorGroups = groups),
+            queryMatches = listOf(
+                WholeVaultQueryMatches("first", setOf("a.md", "b.md")),
+                WholeVaultQueryMatches("second", setOf("b.md", "c.md")),
+            ),
+        )
+
+        assertEquals(listOf("group:coral", "group:coral", "group:blue"), picture.nodes.map { it.styleKey })
+    }
+
+    @Test
+    fun `an invisible first group hides its matches and removes their edges`() {
+        val graph = vault(
+            noteCount = 3,
+            edges = listOf(Triple(0, 1, 0), Triple(1, 2, 0), Triple(2, 0, 1)),
+        )
+
+        val picture = wholeVaultPicture(
+            graph,
+            positions(3),
+            filters = WholeVaultFilters(
+                colorGroups = listOf(
+                    WholeVaultColorGroup("hidden", "hidden-query", "red", visible = false),
+                    WholeVaultColorGroup("shown", "shown-query", "green", visible = true),
+                ),
+            ),
+            queryMatches = listOf(
+                WholeVaultQueryMatches("hidden-query", setOf("a.md")),
+                WholeVaultQueryMatches("shown-query", setOf("a.md", "b.md")),
+            ),
+        )
+
+        assertEquals(listOf("b.md", "c.md"), picture.nodes.map { it.id })
+        assertEquals(listOf("b.md" to "c.md"), picture.edges.map { it.sourceId to it.targetId })
+        assertEquals("group:green", picture.nodes.first().styleKey)
+    }
+
+    @Test
+    fun `a missing group query result does not hide or style notes`() {
+        val graph = vault(noteCount = 2, edges = listOf(Triple(0, 1, 0)))
+
+        val picture = wholeVaultPicture(
+            graph,
+            positions(2),
+            filters = WholeVaultFilters(
+                colorGroups = listOf(WholeVaultColorGroup("not-ready", "missing", "red", visible = false)),
+            ),
+        )
+
+        assertEquals(listOf("a.md", "b.md"), picture.nodes.map { it.id })
+        assertEquals(listOf("Note", "Project"), picture.nodes.map { it.styleKey })
+    }
+
+    @Test
+    fun `timelapse orders dated notes by earliest timestamp then path and leaves missing dates last`() {
+        val graph = VaultGraph(
+            nodes = listOf(
+                VaultNote(0, "z.md", "Z", "Note", createdAt = 40, modifiedAt = 10),
+                VaultNote(1, "b.md", "B", "Note", createdAt = 10, modifiedAt = 10),
+                VaultNote(2, "a.md", "A", "Note", modifiedAt = 10),
+                VaultNote(3, "missing.md", "Missing", "Note"),
+                VaultNote(4, "later.md", "Later", "Note", createdAt = 15),
+            ),
+            edges = emptyList(),
+        )
+
+        assertEquals(listOf(2, 1, 0, 4, 3), wholeVaultTimelapseNoteIndices(graph))
+    }
+
+    @Test
+    fun `timelapse rate clamps low and high link counts and reveal count stays bounded`() {
+        val lowRateGraph = VaultGraph(
+            nodes = (0 until 10).map { index ->
+                VaultNote(index, "$index.md", "$index", "Note")
+            },
+            edges = emptyList(),
+        )
+        val highRateGraph = vault(
+            noteCount = 3,
+            edges = List(400) { Triple(0, 1, it % 2) },
+        )
+
+        assertEquals(5.0, wholeVaultTimelapseNotesPerSecond(0))
+        assertEquals(5.0, wholeVaultTimelapseNotesPerSecond(100))
+        assertEquals(50.0, wholeVaultTimelapseNotesPerSecond(10_000))
+        assertEquals(100.0, wholeVaultTimelapseNotesPerSecond(1_000_000))
+        assertEquals(0, wholeVaultTimelapseRevealCount(lowRateGraph, elapsedMillis = 0))
+        assertEquals(0, wholeVaultTimelapseRevealCount(lowRateGraph, elapsedMillis = 199))
+        assertEquals(1, wholeVaultTimelapseRevealCount(lowRateGraph, elapsedMillis = 200))
+        assertEquals(10, wholeVaultTimelapseRevealCount(lowRateGraph, elapsedMillis = 2_000))
+        assertEquals(3, wholeVaultTimelapseRevealCount(highRateGraph, elapsedMillis = 1_000))
+    }
+
+    @Test
+    fun `timelapse selection reveals notes in order and progressively reveals only connected synthetics and edges`() {
+        val graph = VaultGraph(
+            nodes = listOf(
+                VaultNote(0, "a.md", "A", "Note", createdAt = 1),
+                VaultNote(1, "b.md", "B", "Note", createdAt = 2),
+                VaultNote(2, "c.md", "C", "Note", createdAt = 3),
+                VaultNote(3, "image.png", "Image", "Attachment", type = VaultNodeType.Attachment),
+                VaultNote(4, "tag:topic", "Topic", "Tag", type = VaultNodeType.Tag),
+            ),
+            edges = listOf(
+                VaultEdge(0, 1, "LINKS"),
+                VaultEdge(1, 2, "LINKS"),
+                VaultEdge(2, 0, "LINKS"),
+                VaultEdge(1, 3, "EMBEDS"),
+                VaultEdge(2, 4, "TAG"),
+            ),
+        )
+        val filters = WholeVaultFilters(showAttachments = true, showTags = true)
+        val firstNote = wholeVaultTimelapseVisibleNoteIndices(graph, revealCount = 1)
+        val firstPicture = wholeVaultPicture(graph, positions(5), filters = filters, visibleNoteIndices = firstNote)
+        val secondNotes = wholeVaultTimelapseVisibleNoteIndices(graph, revealCount = 2)
+        val secondPicture = wholeVaultPicture(graph, positions(5), filters = filters, visibleNoteIndices = secondNotes)
+        val allNotes = wholeVaultTimelapseVisibleNoteIndices(graph, revealCount = 10)
+        val fullPicture = wholeVaultPicture(graph, positions(5), filters = filters, visibleNoteIndices = allNotes)
+
+        assertEquals(setOf(0), firstNote)
+        assertEquals(listOf("a.md"), firstPicture.nodes.map { it.id })
+        assertTrue(firstPicture.edges.isEmpty())
+        assertEquals(setOf(0, 1), secondNotes)
+        assertEquals(listOf("a.md", "b.md", "image.png"), secondPicture.nodes.map { it.id })
+        assertEquals(listOf("a.md" to "b.md", "b.md" to "image.png"), secondPicture.edges.map { it.sourceId to it.targetId })
+        assertEquals(listOf("a.md", "b.md", "c.md", "image.png", "tag:topic"), fullPicture.nodes.map { it.id })
+        assertEquals(5, fullPicture.edges.size)
+    }
+
     private fun positions(count: Int): FloatArray = FloatArray(count * 2) { index ->
         if (index % 2 == 0) 0.1f + 0.1f * (index / 2) else 0.5f
     }

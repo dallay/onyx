@@ -155,6 +155,7 @@ internal fun OnyxGlyphButton(
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
     size: Dp = 22.dp,
+    enabled: Boolean = true,
     content: @Composable (Color) -> Unit,
 ) {
     val colors = Onyx.colors
@@ -173,12 +174,13 @@ internal fun OnyxGlyphButton(
             .clickable(
                 interactionSource = interaction,
                 indication = null,
+                enabled = enabled,
                 role = Role.Button,
                 onClick = onClick,
             ),
         contentAlignment = Alignment.Center,
     ) {
-        content(if (hovered || pressed) colors.textPrimary else colors.textSecondary)
+        content(if (!enabled) colors.textTertiary else if (hovered || pressed) colors.textPrimary else colors.textSecondary)
     }
 }
 

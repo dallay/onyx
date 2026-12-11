@@ -4,10 +4,10 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import com.dallay.onyx.engine.Backlink
-import com.dallay.onyx.engine.EdgeDirection
 import com.dallay.onyx.engine.EngineRequestException
 import com.dallay.onyx.engine.EngineTransport
 import com.dallay.onyx.engine.EngineTransportException
+import com.dallay.onyx.engine.LocalGraphOptions
 import com.dallay.onyx.engine.NoteProperty
 import com.dallay.onyx.engine.NotePropertySave
 import com.dallay.onyx.engine.NotePropertyValue
@@ -19,11 +19,15 @@ import com.dallay.onyx.engine.SnapshotEntry
 import com.dallay.onyx.engine.TreeEntry
 import com.dallay.onyx.engine.notesInPaneOrder
 import com.dallay.onyx.graphmodel.LocalNoteGraph
+import com.dallay.onyx.graphmodel.WholeVaultQueryMatches
 import com.dallay.onyx.graphmodel.WholeVaultFilters
 import com.dallay.onyx.graphmodel.WholeVaultPicture
 import com.dallay.onyx.graphmodel.VaultGraph
 import com.dallay.onyx.graphmodel.fittedPositions
 import com.dallay.onyx.graphmodel.localNoteGraph
+import com.dallay.onyx.graphmodel.wholeVaultTimelapseNoteIndices
+import com.dallay.onyx.graphmodel.wholeVaultTimelapseNotesPerSecond
+import com.dallay.onyx.graphmodel.wholeVaultTimelapseRevealCount
 import com.dallay.onyx.graphmodel.wholeVaultPicture
 import com.dallay.onyx.recents.MAX_RECENT_VAULTS
 import com.dallay.onyx.recents.RecentVault as SharedRecentVault
@@ -40,6 +44,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.sync.Mutex
@@ -55,6 +60,7 @@ import java.nio.file.Files
 import java.nio.file.InvalidPathException
 import java.nio.file.Path
 import java.nio.file.Paths
+import kotlin.math.ceil
 
 /**
  * How many properties a note can hold and still open its Properties section expanded.
@@ -82,6 +88,9 @@ const val QUICK_SWITCHER_DEBOUNCE_MS: Long = 140L
  * file needs and short enough that a wedged write is not felt as a hang.
  */
 private const val RECENTS_FLUSH_TIMEOUT_MS: Long = 2_000L
+
+/** Time represented by one deterministic whole-vault timelapse frame. */
+private const val WHOLE_VAULT_TIMELAPSE_FRAME_MS: Long = 16L
 
 /**
  * One entry of the start screen's recent list: a folder the app opened before.
@@ -136,6 +145,10 @@ interface RecentVaultsStore {
     /** The vaults to show on the start screen, most recent first. */
     fun load(): List<Path>
 
+    /** The store for graph settings, which defaults to session-only storage. */
+    val graphPreferencesStore: GraphPreferencesStore
+        get() = InMemoryGraphPreferencesStore()
+
     /** Replaces the remembered list with [vaults]. */
     fun save(vaults: List<Path>)
 
@@ -151,8 +164,25 @@ interface RecentVaultsStore {
     fun saveEntries(vaults: List<RecentVault>) = save(vaults.map { it.path })
 }
 
+/** Waits for the next frame of a graph timelapse; the owning coroutine cancels playback. */
+fun interface GraphTimelapseClock {
+    suspend fun awaitNextFrame()
+}
+
+private data class WholeVaultTimelapseFrame(
+    val elapsedMillis: Long,
+    val revealCount: Int,
+    val visibleIndices: Set<Int>,
+    val positions: FloatArray,
+    val filters: WholeVaultFilters,
+    val queryMatches: List<WholeVaultQueryMatches>,
+)
+
 /** Keeps the recent vaults for this session only: the default, and what a test scripts. */
-class InMemoryRecentVaultsStore(initial: List<Path> = emptyList()) : RecentVaultsStore {
+class InMemoryRecentVaultsStore(
+    initial: List<Path> = emptyList(),
+    override val graphPreferencesStore: GraphPreferencesStore = InMemoryGraphPreferencesStore(),
+) : RecentVaultsStore {
     private var entries: List<RecentVault> = initial.map(::RecentVault)
 
     override fun load(): List<Path> = entries.map { it.path }
@@ -188,6 +218,10 @@ class InMemoryRecentVaultsStore(initial: List<Path> = emptyList()) : RecentVault
  * before display names existed still loads, with the folder names.
  */
 class PropertiesRecentVaultsStore(private val file: Path) : RecentVaultsStore {
+    override val graphPreferencesStore: GraphPreferencesStore = PropertiesGraphPreferencesStore(
+        file.resolveSibling("${file.fileName ?: "recent-vaults"}.graph-preferences.properties"),
+    )
+
     override fun load(): List<Path> = loadEntries().map { it.path }
 
     override fun loadEntries(): List<RecentVault> = try {
@@ -368,7 +402,12 @@ class OnyxDesktopState(
      * environment and behaves the same on every host.
      */
     initialVaultPath: String = "",
+    private val timelapseClock: GraphTimelapseClock = GraphTimelapseClock {
+        delay(WHOLE_VAULT_TIMELAPSE_FRAME_MS)
+    },
 ) {
+    private val graphPreferencesStore = recent.graphPreferencesStore
+
     /** The vault path in the text field, seeded from the host. */
     var vaultPath by mutableStateOf(initialVaultPath.trim())
 
@@ -522,6 +561,17 @@ class OnyxDesktopState(
     var graph by mutableStateOf<LocalNoteGraph?>(null)
         private set
 
+    /** The depth and link directions used by the next local-graph query. */
+    var localGraphOptions by mutableStateOf(LocalGraphOptions())
+        private set
+
+    private var localGraphOptionsChangedBeforeOpen = false
+    private var wholeVaultFiltersChangedBeforeOpen = false
+
+    /** Why the last graph-preferences write failed, if it failed at all. */
+    var graphPreferencesError by mutableStateOf<String?>(null)
+        private set
+
     /** Why the graph pane is empty although a note is selected, if the query failed at all. */
     var graphError by mutableStateOf<String?>(null)
         private set
@@ -548,6 +598,37 @@ class OnyxDesktopState(
 
     /** The options that project the cached whole-vault source into [wholeVault]. */
     var wholeVaultFilters by mutableStateOf(WholeVaultFilters())
+        private set
+
+    /** The main search query whose results are currently applied to the whole-vault picture. */
+    private var wholeVaultAppliedSearchQuery = ""
+
+    /** The successful advanced queries used to project the current whole-vault picture. */
+    var wholeVaultQueryMatches by mutableStateOf<List<WholeVaultQueryMatches>>(emptyList())
+        private set
+
+    /** Failures for individual advanced whole-vault queries, keyed by their submitted text. */
+    var wholeVaultQueryErrors by mutableStateOf<Map<String, String>>(emptyMap())
+        private set
+
+    /** Whether the active client's batch of advanced graph queries is still running. */
+    var wholeVaultQueryBusy by mutableStateOf(false)
+        private set
+
+    /** Whether the whole-vault timelapse is advancing. */
+    var wholeVaultTimelapsePlaying by mutableStateOf(false)
+        private set
+
+    /** Deterministic playhead elapsed time; each clock frame advances by a fixed interval. */
+    var wholeVaultTimelapseElapsedMillis by mutableStateOf(0L)
+        private set
+
+    /** Number of notes revealed by the whole-vault timelapse. */
+    var wholeVaultTimelapseRevealCount by mutableStateOf(0)
+        private set
+
+    /** Visible whole-vault note indices, or `null` when the timelapse is not filtering the graph. */
+    var wholeVaultTimelapseVisibleNoteIndices by mutableStateOf<Set<Int>?>(null)
         private set
 
     /** The full graph and its fitted note positions, retained so filters never need another query. */
@@ -821,8 +902,21 @@ class OnyxDesktopState(
     /** Bumped by every graph query, so an answer for a note the user left is dropped. */
     private var graphGeneration = 0
 
+    private val wholeVaultStateLock = Any()
+
     /** Bumped by every whole-vault query, so a picture the user left is never published. */
+    @Volatile
     private var wholeVaultGeneration = 0
+
+    /** Bumped whenever the advanced queries for the current whole-vault source change. */
+    private var wholeVaultQueryGeneration = 0
+
+    private var wholeVaultQueryJob: Job? = null
+
+    /** Bumped whenever playback is paused, reset or starts from a new graph. */
+    private var wholeVaultTimelapseGeneration = 0
+
+    private var wholeVaultTimelapseJob: Job? = null
 
     /** Bumped whenever [recentVaults] changes, so a check of an older list is not published. */
     private var recentsGeneration = 0
@@ -921,9 +1015,12 @@ class OnyxDesktopState(
         generation += 1
         val mine = generation
         busy = false
-        val active = client
-        client = null
-        openedVault = null
+        val active = synchronized(wholeVaultStateLock) {
+            val current = client
+            client = null
+            openedVault = null
+            current
+        }
         notes = emptyList()
         vaultEntries = emptyList()
         selected = null
@@ -1037,6 +1134,7 @@ class OnyxDesktopState(
             var candidate: OnyxClient? = null
             var published = false
             try {
+                awaitGraphPreferencesPersisted()
                 val (opened, listed, entries) = withContext(Dispatchers.IO) {
                     if (create) Files.createDirectories(vault)
                     val opened = engine.open(vault).also { candidate = it }
@@ -1044,13 +1142,23 @@ class OnyxDesktopState(
                     val entries = opened.tree().entries
                     Triple(opened, listed, entries)
                 }
+                val graphPreferences = withContext(Dispatchers.IO) { loadGraphPreferences(vault) }
+                val preferencesToApply = GraphPreferences(
+                    localGraphOptions = if (localGraphOptionsChangedBeforeOpen) {
+                        localGraphOptions
+                    } else {
+                        graphPreferences.localGraphOptions
+                    },
+                    wholeVaultFilters = if (wholeVaultFiltersChangedBeforeOpen) {
+                        wholeVaultFilters
+                    } else {
+                        graphPreferences.wholeVaultFilters
+                    },
+                )
                 if (!isCurrent(mine)) {
                     return@launch
                 }
                 vaultPath = vault.toString()
-                client = opened
-                published = true
-                openedVault = vault
                 notes = notesInPaneOrder(listed.notes)
                 vaultEntries = entries
                 selected = null
@@ -1063,6 +1171,10 @@ class OnyxDesktopState(
                 selectedTag = null
                 clearGraph()
                 clearWholeVault()
+                localGraphOptions = preferencesToApply.localGraphOptions
+                wholeVaultFilters = preferencesToApply.wholeVaultFilters
+                localGraphOptionsChangedBeforeOpen = false
+                wholeVaultFiltersChangedBeforeOpen = false
                 clearPropertyEdit()
                 clearPropertyDrafts()
                 closeQuickSwitcher()
@@ -1072,6 +1184,11 @@ class OnyxDesktopState(
                 renameNotice = null
                 clearExplorerForms()
                 moveNotice = null
+                synchronized(wholeVaultStateLock) {
+                    client = opened
+                    openedVault = vault
+                }
+                published = true
                 // The start screen offers what actually opened, so only a live vault is recorded.
                 // The ordering, the deduplication by normalised path and the cap are the shared
                 // rules, and a vault that is already on the list keeps the name the user gave it.
@@ -1112,6 +1229,9 @@ class OnyxDesktopState(
      * list reached its file" into an answerable question instead of a guess.
      */
     private var persistTail: Job? = null
+
+    /** The last graph-preferences write, chained so older snapshots cannot win a race. */
+    private var graphPreferencesPersistTail: Job? = null
 
     /**
      * Publishes [entries] as the new recent list, starts writing them and re-checks availability.
@@ -1156,6 +1276,42 @@ class OnyxDesktopState(
             // the file could still be missing the last change.
             if (pending === persistTail) return
         }
+    }
+
+    /** Waits until the current vault's graph preferences have reached their store. */
+    suspend fun awaitGraphPreferencesPersisted() {
+        while (true) {
+            val pending = graphPreferencesPersistTail ?: return
+            pending.join()
+            if (pending === graphPreferencesPersistTail) return
+        }
+    }
+
+    private fun persistGraphPreferences() {
+        val vault = openedVault ?: return
+        val preferences = GraphPreferences(localGraphOptions, wholeVaultFilters)
+        graphPreferencesError = null
+        val previous = graphPreferencesPersistTail
+        graphPreferencesPersistTail = scope.launch {
+            previous?.join()
+            try {
+                persistLock.withLock {
+                    withContext(Dispatchers.IO) { graphPreferencesStore.save(vault, preferences) }
+                }
+            } catch (failure: CancellationException) {
+                throw failure
+            } catch (failure: Exception) {
+                if (openedVault == vault) graphPreferencesError = describe(failure)
+            }
+        }
+    }
+
+    private fun loadGraphPreferences(vault: Path): GraphPreferences = try {
+        graphPreferencesStore.load(vault)
+    } catch (failure: CancellationException) {
+        throw failure
+    } catch (_: Exception) {
+        GraphPreferences()
     }
 
     /**
@@ -1296,8 +1452,8 @@ class OnyxDesktopState(
      * Switches the note pane to the graph of [selected] and reads its neighbourhood.
      *
      * Nothing is asked of the engine until a note is open, and the query is always focused on one
-     * note and in both directions: an unfiltered `graph` is the whole vault, which is a different
-     * feature with different data — and tens of megabytes on a real vault.
+     * note using [localGraphOptions]. The whole-vault graph is a different feature with different
+     * data and has its own query.
      */
     fun showGraph() {
         if (notePaneMode == NotePaneMode.Graph) {
@@ -1307,6 +1463,18 @@ class OnyxDesktopState(
         }
         notePaneMode = NotePaneMode.Graph
         loadGraph()
+    }
+
+    /** Updates the local-graph query options and reloads the pane when it is already visible. */
+    fun updateLocalGraphOptions(options: LocalGraphOptions) {
+        if (localGraphOptions == options) return
+        localGraphOptions = options
+        if (openedVault == null) {
+            localGraphOptionsChangedBeforeOpen = true
+        } else {
+            persistGraphPreferences()
+        }
+        if (notePaneMode == NotePaneMode.Graph) loadGraph()
     }
 
     /**
@@ -1356,12 +1524,189 @@ class OnyxDesktopState(
         loadWholeVault()
     }
 
-    /** Rebuilds the whole-vault picture from its cached source with [filters]. */
+    /** Rebuilds the whole-vault picture from its cached source and current display options. */
     fun updateWholeVaultFilters(filters: WholeVaultFilters) {
-        if (wholeVaultFilters == filters) return
-        wholeVaultFilters = filters
-        wholeVaultSource?.let { source ->
-            wholeVault = wholeVaultPicture(source, wholeVaultPositions, filters = filters)
+        val currentQueries = wholeVaultQueries(filters)
+        val queryChanged: Boolean
+        val graphGeneration: Int
+        synchronized(wholeVaultStateLock) {
+            if (wholeVaultFilters == filters) return
+            val previousQueries = wholeVaultQueries(wholeVaultFilters)
+            val mainQueryChanged = wholeVaultMainQuery(wholeVaultFilters) != wholeVaultMainQuery(filters)
+            val mainQuery = wholeVaultMainQuery(filters)
+            val mainQueryRequiresEngine = requiresAdvancedWholeVaultQuery(mainQuery)
+            wholeVaultFilters = filters
+            queryChanged = previousQueries != currentQueries
+            graphGeneration = wholeVaultGeneration
+            if (!mainQueryRequiresEngine || wholeVaultQueryMatches.any { it.query == mainQuery }) {
+                wholeVaultAppliedSearchQuery = mainQuery
+            }
+            if (queryChanged) {
+                wholeVaultQueryGeneration += 1
+                wholeVaultQueryJob?.cancel()
+                wholeVaultQueryJob = null
+                wholeVaultQueryBusy = currentQueries.isNotEmpty() && wholeVaultSource != null
+                wholeVaultQueryErrors = emptyMap()
+            }
+            if (queryChanged || mainQueryChanged) {
+                cancelWholeVaultTimelapse()
+            }
+            if (!queryChanged || !mainQueryRequiresEngine) {
+                wholeVaultSource?.let { source -> wholeVault = buildCurrentWholeVaultPicture(source) }
+            }
+        }
+        if (openedVault == null) {
+            wholeVaultFiltersChangedBeforeOpen = true
+        } else {
+            persistGraphPreferences()
+        }
+        if (queryChanged) {
+            client?.let { active -> requestWholeVaultQueries(active, filters, graphGeneration) }
+        }
+    }
+
+    /** Starts the whole-vault timelapse from its current deterministic playhead. */
+    fun playWholeVaultTimelapse() {
+        val source: VaultGraph
+        val noteIndices: List<Int>
+        val durationMillis: Long
+        val mine: Int
+        val initialFrame: WholeVaultTimelapseFrame
+        synchronized(wholeVaultStateLock) {
+            source = wholeVaultSource ?: return
+            if (!hasAppliedWholeVaultSearch(wholeVaultFilters)) return
+            if (wholeVaultBusy || wholeVaultQueryBusy || wholeVaultTimelapsePlaying) return
+
+            noteIndices = wholeVaultTimelapseNoteIndices(source)
+            if (wholeVaultTimelapseRevealCount >= noteIndices.size || noteIndices.isEmpty()) return
+
+            durationMillis = ceil(
+                noteIndices.size / wholeVaultTimelapseNotesPerSecond(source.edgeCount) * 1_000.0,
+            ).toLong().coerceAtLeast(WHOLE_VAULT_TIMELAPSE_FRAME_MS)
+            mine = ++wholeVaultTimelapseGeneration
+            val visibleIndices = wholeVaultTimelapseVisibleNoteIndices ?: emptySet()
+            wholeVaultTimelapseVisibleNoteIndices = visibleIndices
+            wholeVaultTimelapsePlaying = true
+            initialFrame = WholeVaultTimelapseFrame(
+                elapsedMillis = wholeVaultTimelapseElapsedMillis,
+                revealCount = wholeVaultTimelapseRevealCount,
+                visibleIndices = visibleIndices,
+                positions = wholeVaultPositions,
+                filters = wholeVaultProjectionFilters(),
+                queryMatches = wholeVaultQueryMatches,
+            )
+        }
+        val job = scope.launch {
+            try {
+                val initialPicture = withContext(Dispatchers.Default) {
+                    pictureForTimelapse(source, initialFrame)
+                }
+                ensureActive()
+                synchronized(wholeVaultStateLock) {
+                    if (isCurrentTimelapseFrame(mine, source, initialFrame)) {
+                        wholeVault = initialPicture
+                    }
+                }
+
+                while (synchronized(wholeVaultStateLock) {
+                        mine == wholeVaultTimelapseGeneration &&
+                            source === wholeVaultSource &&
+                            wholeVaultTimelapseElapsedMillis < durationMillis
+                    }
+                ) {
+                    timelapseClock.awaitNextFrame()
+                    ensureActive()
+                    val frame = synchronized(wholeVaultStateLock) {
+                        if (mine != wholeVaultTimelapseGeneration || source !== wholeVaultSource) {
+                            null
+                        } else {
+                            val elapsed =
+                                (wholeVaultTimelapseElapsedMillis + WHOLE_VAULT_TIMELAPSE_FRAME_MS)
+                                    .coerceAtMost(durationMillis)
+                            val revealCount = wholeVaultTimelapseRevealCount(source, elapsed)
+                            WholeVaultTimelapseFrame(
+                                elapsedMillis = elapsed,
+                                revealCount = revealCount,
+                                visibleIndices = noteIndices.take(revealCount).toSet(),
+                                positions = wholeVaultPositions,
+                                filters = wholeVaultProjectionFilters(),
+                                queryMatches = wholeVaultQueryMatches,
+                            )
+                        }
+                    } ?: return@launch
+                    val picture = withContext(Dispatchers.Default) {
+                        pictureForTimelapse(source, frame)
+                    }
+                    ensureActive()
+                    val published = synchronized(wholeVaultStateLock) {
+                        if (!isCurrentTimelapseFrame(mine, source, frame)) {
+                            false
+                        } else {
+                            wholeVaultTimelapseElapsedMillis = frame.elapsedMillis
+                            wholeVaultTimelapseRevealCount = frame.revealCount
+                            wholeVaultTimelapseVisibleNoteIndices = frame.visibleIndices
+                            wholeVault = picture
+                            true
+                        }
+                    }
+                    if (!published) continue
+                }
+            } catch (failure: CancellationException) {
+                throw failure
+            } finally {
+                synchronized(wholeVaultStateLock) {
+                    if (mine == wholeVaultTimelapseGeneration) {
+                        wholeVaultTimelapsePlaying = false
+                        wholeVaultTimelapseJob = null
+                    }
+                }
+            }
+        }
+        synchronized(wholeVaultStateLock) {
+            if (mine == wholeVaultTimelapseGeneration && source === wholeVaultSource && job.isActive) {
+                wholeVaultTimelapseJob = job
+            } else {
+                job.cancel()
+            }
+        }
+    }
+
+    /** Stops playback without changing the current playhead or the visible nodes. */
+    fun pauseWholeVaultTimelapse() {
+        cancelWholeVaultTimelapse()
+    }
+
+    /** Resets playback to its start and filters the current picture to no revealed notes. */
+    fun resetWholeVaultTimelapse() {
+        val source: VaultGraph
+        val mine: Int
+        val frame: WholeVaultTimelapseFrame
+        synchronized(wholeVaultStateLock) {
+            cancelWholeVaultTimelapse()
+            wholeVaultTimelapseElapsedMillis = 0L
+            wholeVaultTimelapseRevealCount = 0
+            source = wholeVaultSource ?: run {
+                wholeVaultTimelapseVisibleNoteIndices = null
+                return
+            }
+            wholeVaultTimelapseVisibleNoteIndices = emptySet()
+            mine = wholeVaultTimelapseGeneration
+            frame = WholeVaultTimelapseFrame(
+                elapsedMillis = 0L,
+                revealCount = 0,
+                visibleIndices = emptySet(),
+                positions = wholeVaultPositions,
+                filters = wholeVaultProjectionFilters(),
+                queryMatches = wholeVaultQueryMatches,
+            )
+        }
+        scope.launch {
+            val picture = withContext(Dispatchers.Default) {
+                pictureForTimelapse(source, frame)
+            }
+            synchronized(wholeVaultStateLock) {
+                if (isCurrentTimelapseFrame(mine, source, frame)) wholeVault = picture
+            }
         }
     }
 
@@ -1374,12 +1719,24 @@ class OnyxDesktopState(
      * answers on the floor.
      */
     private fun loadWholeVault() {
-        val vault = openedVault ?: return
+        val (vault, active) = synchronized(wholeVaultStateLock) {
+            val vault = openedVault ?: return
+            val active = client ?: return
+            vault to active
+        }
+        pauseWholeVaultTimelapse()
         val factory = engine
-        wholeVaultGeneration += 1
-        val mine = wholeVaultGeneration
-        wholeVaultError = null
-        wholeVaultProgress = WholeVaultProgress(reading = true, notes = 0, edges = 0, done = 0, total = 0)
+        val mine = synchronized(wholeVaultStateLock) {
+            if (openedVault != vault || client !== active) return
+            wholeVaultGeneration += 1
+            wholeVaultQueryGeneration += 1
+            wholeVaultQueryJob?.cancel()
+            wholeVaultQueryJob = null
+            wholeVaultQueryBusy = false
+            wholeVaultError = null
+            wholeVaultProgress = WholeVaultProgress(reading = true, notes = 0, edges = 0, done = 0, total = 0)
+            wholeVaultGeneration
+        }
         scope.launch {
             var transport: EngineTransport? = null
             try {
@@ -1389,26 +1746,46 @@ class OnyxDesktopState(
                     WholeVaultEngine(opened)
                 }
                 if (answered == null) {
-                    if (mine == wholeVaultGeneration) {
-                        wholeVaultError =
-                            "This host cannot draw the whole-vault graph: it opens no engine session for it."
+                    synchronized(wholeVaultStateLock) {
+                        if (mine == wholeVaultGeneration) {
+                            wholeVaultError =
+                                "This host cannot draw the whole-vault graph: it opens no engine session for it."
+                        }
                     }
                     return@launch
                 }
                 val graph = withContext(Dispatchers.IO) { answered.graph() }
-                if (mine != wholeVaultGeneration) return@launch
                 val vaultGraph = graph.toVaultGraph()
-                wholeVaultSource = vaultGraph
-                wholeVaultPositions = FloatArray(0)
-                wholeVaultProgress = WholeVaultProgress(
-                    reading = true,
-                    notes = graph.noteCount,
-                    edges = graph.edges.size,
-                    done = 0,
-                    total = WHOLE_VAULT_LAYOUT_BUDGET,
-                )
-                // The nodes are visible before the simulation has positioned its notes.
-                wholeVault = wholeVaultPicture(vaultGraph, wholeVaultPositions, filters = wholeVaultFilters)
+                val initialized = synchronized(wholeVaultStateLock) {
+                    if (mine != wholeVaultGeneration) {
+                        false
+                    } else {
+                        resetWholeVaultTimelapseState()
+                        wholeVaultSource = vaultGraph
+                        wholeVaultPositions = FloatArray(0)
+                        wholeVaultQueryGeneration += 1
+                        wholeVaultQueryJob?.cancel()
+                        wholeVaultQueryJob = null
+                        wholeVaultQueryBusy = false
+                        wholeVaultAppliedSearchQuery = wholeVaultMainQuery(wholeVaultFilters)
+                            .takeUnless(::requiresAdvancedWholeVaultQuery)
+                            .orEmpty()
+                        wholeVaultQueryMatches = emptyList()
+                        wholeVaultQueryErrors = emptyMap()
+                        wholeVaultProgress = WholeVaultProgress(
+                            reading = true,
+                            notes = graph.noteCount,
+                            edges = graph.edges.size,
+                            done = 0,
+                            total = WHOLE_VAULT_LAYOUT_BUDGET,
+                        )
+                        // The nodes are visible before the simulation has positioned its notes.
+                        wholeVault = buildCurrentWholeVaultPicture(vaultGraph)
+                        true
+                    }
+                }
+                if (!initialized) return@launch
+                requestWholeVaultQueries(active, wholeVaultFilters, mine)
                 var points = FloatArray(0)
                 var offset = 0
                 var converged = false
@@ -1422,24 +1799,33 @@ class OnyxDesktopState(
                             points = points,
                         )
                     }
-                    if (mine != wholeVaultGeneration) return@launch
                     points = answer.points.toFloatArray()
                     offset = answer.offset
                     converged = answer.converged
-                    wholeVaultPositions = fittedPositions(points)
-                    wholeVault = wholeVaultPicture(vaultGraph, wholeVaultPositions, filters = wholeVaultFilters)
-                    wholeVaultProgress = WholeVaultProgress(
-                        reading = false,
-                        notes = graph.noteCount,
-                        edges = graph.edges.size,
-                        done = offset,
-                        total = WHOLE_VAULT_LAYOUT_BUDGET,
-                    )
+                    val published = synchronized(wholeVaultStateLock) {
+                        if (mine != wholeVaultGeneration) {
+                            false
+                        } else {
+                            wholeVaultPositions = fittedPositions(points)
+                            wholeVault = buildCurrentWholeVaultPicture(vaultGraph)
+                            wholeVaultProgress = WholeVaultProgress(
+                                reading = false,
+                                notes = graph.noteCount,
+                                edges = graph.edges.size,
+                                done = offset,
+                                total = WHOLE_VAULT_LAYOUT_BUDGET,
+                            )
+                            true
+                        }
+                    }
+                    if (!published) return@launch
                 }
             } catch (failure: CancellationException) {
                 throw failure
             } catch (failure: Exception) {
-                if (mine == wholeVaultGeneration) wholeVaultError = describe(failure)
+                synchronized(wholeVaultStateLock) {
+                    if (mine == wholeVaultGeneration) wholeVaultError = describe(failure)
+                }
             } finally {
                 transport?.let { closed ->
                     withContext(Dispatchers.IO) {
@@ -1450,28 +1836,200 @@ class OnyxDesktopState(
                         }
                     }
                 }
-                if (mine == wholeVaultGeneration) wholeVaultProgress = null
+                synchronized(wholeVaultStateLock) {
+                    if (mine == wholeVaultGeneration) wholeVaultProgress = null
+                }
             }
         }
     }
 
     /** Forgets the whole-vault picture and stops waiting for one. */
     private fun clearWholeVault() {
-        wholeVaultGeneration += 1
-        wholeVault = null
-        wholeVaultSource = null
-        wholeVaultPositions = FloatArray(0)
-        wholeVaultFilters = WholeVaultFilters()
-        wholeVaultError = null
-        wholeVaultProgress = null
+        resetWholeVaultTimelapseState()
+        synchronized(wholeVaultStateLock) {
+            wholeVaultGeneration += 1
+            wholeVaultQueryGeneration += 1
+            wholeVault = null
+            wholeVaultSource = null
+            wholeVaultPositions = FloatArray(0)
+            wholeVaultFilters = WholeVaultFilters()
+            wholeVaultAppliedSearchQuery = ""
+            wholeVaultQueryMatches = emptyList()
+            wholeVaultQueryErrors = emptyMap()
+            wholeVaultQueryBusy = false
+            wholeVaultQueryJob?.cancel()
+            wholeVaultQueryJob = null
+            wholeVaultError = null
+            wholeVaultProgress = null
+        }
     }
+
+    private fun cancelWholeVaultTimelapse() {
+        synchronized(wholeVaultStateLock) {
+            wholeVaultTimelapseGeneration += 1
+            wholeVaultTimelapseJob?.cancel()
+            wholeVaultTimelapseJob = null
+            wholeVaultTimelapsePlaying = false
+        }
+    }
+
+    private fun resetWholeVaultTimelapseState() {
+        synchronized(wholeVaultStateLock) {
+            cancelWholeVaultTimelapse()
+            wholeVaultTimelapseElapsedMillis = 0L
+            wholeVaultTimelapseRevealCount = 0
+            wholeVaultTimelapseVisibleNoteIndices = null
+        }
+    }
+
+    private fun buildCurrentWholeVaultPicture(source: VaultGraph): WholeVaultPicture = wholeVaultPicture(
+        source,
+        wholeVaultPositions,
+        filters = wholeVaultProjectionFilters(),
+        queryMatches = wholeVaultQueryMatches,
+        visibleNoteIndices = wholeVaultTimelapseVisibleNoteIndices,
+    )
+
+    private fun pictureForTimelapse(
+        source: VaultGraph,
+        frame: WholeVaultTimelapseFrame,
+    ): WholeVaultPicture = wholeVaultPicture(
+        source,
+        frame.positions,
+        filters = frame.filters,
+        queryMatches = frame.queryMatches,
+        visibleNoteIndices = frame.visibleIndices,
+    )
+
+    private fun isCurrentTimelapseFrame(
+        generation: Int,
+        source: VaultGraph,
+        frame: WholeVaultTimelapseFrame,
+    ): Boolean = generation == wholeVaultTimelapseGeneration &&
+        source === wholeVaultSource &&
+        frame.positions === wholeVaultPositions &&
+        frame.filters == wholeVaultProjectionFilters() &&
+        frame.queryMatches == wholeVaultQueryMatches
+
+    private fun requestWholeVaultQueries(
+        active: OnyxClient,
+        filters: WholeVaultFilters,
+        graphGeneration: Int,
+    ) {
+        val queries = wholeVaultQueries(filters)
+        val (mine, source) = synchronized(wholeVaultStateLock) {
+            if (
+                graphGeneration != wholeVaultGeneration ||
+                queries != wholeVaultQueries(wholeVaultFilters)
+            ) return
+            wholeVaultQueryJob?.cancel()
+            wholeVaultQueryJob = null
+            wholeVaultQueryGeneration += 1
+            val mine = wholeVaultQueryGeneration
+            val source = wholeVaultSource
+            val retainedQueries = queries.toSet() +
+                listOfNotNull(wholeVaultAppliedSearchQuery.takeIf(String::isNotEmpty))
+            wholeVaultQueryMatches = wholeVaultQueryMatches.filter { it.query in retainedQueries }
+            wholeVaultQueryErrors = emptyMap()
+            source?.let { wholeVault = buildCurrentWholeVaultPicture(it) }
+            wholeVaultQueryBusy = queries.isNotEmpty() && source != null
+            mine to source
+        }
+
+        if (queries.isEmpty() || source == null) return
+
+        val job = scope.launch {
+            try {
+                val answer = withContext(Dispatchers.IO) { active.graphQuery(queries) }
+                val applied = synchronized(wholeVaultStateLock) {
+                    if (mine != wholeVaultQueryGeneration || graphGeneration != wholeVaultGeneration) {
+                        false
+                    } else {
+                        val previousMatches = wholeVaultQueryMatches.associateBy { it.query }
+                        val errors = mutableMapOf<String, String>()
+                        val queryResults = queries.mapIndexed { index, query ->
+                            query to answer.results.getOrNull(index)
+                        }
+                        queryResults.forEach { (query, result) ->
+                            if (result == null) {
+                                errors[query] = "No result was returned for this query."
+                            } else {
+                                result.error?.let { queryError -> errors[query] = queryError }
+                            }
+                        }
+                        val mainQuery = wholeVaultMainQuery(wholeVaultFilters)
+                        val mainResult = queryResults.firstOrNull { (query, _) -> query == mainQuery }?.second
+                        val mainQueryValid = !requiresAdvancedWholeVaultQuery(mainQuery) ||
+                            (mainResult != null && mainResult.error == null)
+                        if (mainQueryValid) {
+                            wholeVaultAppliedSearchQuery = mainQuery
+                            wholeVaultQueryMatches = queryResults.mapNotNull { (query, result) ->
+                                when {
+                                    result != null && result.error == null -> {
+                                        WholeVaultQueryMatches(query, result.matches.toSet())
+                                    }
+
+                                    else -> previousMatches[query]
+                                }
+                            }
+                        }
+                        wholeVaultQueryErrors = errors
+                        wholeVault = buildCurrentWholeVaultPicture(source)
+                        true
+                    }
+                }
+                if (!applied) return@launch
+            } catch (failure: CancellationException) {
+                throw failure
+            } catch (failure: Exception) {
+                synchronized(wholeVaultStateLock) {
+                    if (mine == wholeVaultQueryGeneration && graphGeneration == wholeVaultGeneration) {
+                        wholeVaultQueryErrors = queries.associateWith { describe(failure) }
+                        wholeVaultSource?.let { wholeVault = buildCurrentWholeVaultPicture(it) }
+                    }
+                }
+            } finally {
+                synchronized(wholeVaultStateLock) {
+                    if (mine == wholeVaultQueryGeneration) {
+                        wholeVaultQueryBusy = false
+                        wholeVaultQueryJob = null
+                    }
+                }
+            }
+        }
+        synchronized(wholeVaultStateLock) {
+            if (mine == wholeVaultQueryGeneration && source === wholeVaultSource && job.isActive) {
+                wholeVaultQueryJob = job
+            } else {
+                job.cancel()
+            }
+        }
+    }
+
+    private fun wholeVaultProjectionFilters(): WholeVaultFilters =
+        wholeVaultFilters.copy(searchQuery = wholeVaultAppliedSearchQuery)
+
+    private fun wholeVaultMainQuery(filters: WholeVaultFilters): String = filters.searchQuery.trim()
+
+    private fun requiresAdvancedWholeVaultQuery(query: String): Boolean =
+        ':' in query || (query.length >= 2 && query.startsWith('/') && query.endsWith('/'))
+
+    private fun hasAppliedWholeVaultSearch(filters: WholeVaultFilters): Boolean =
+        wholeVaultMainQuery(filters) == wholeVaultAppliedSearchQuery
+
+    private fun wholeVaultQueries(filters: WholeVaultFilters): List<String> = buildList {
+        wholeVaultMainQuery(filters)
+            .takeIf(::requiresAdvancedWholeVaultQuery)
+            ?.let(::add)
+        filters.colorGroups.mapNotNullTo(this) { it.query.trim().takeIf(String::isNotEmpty) }
+    }.distinct()
 
     /**
      * Reads the neighbourhood of [selected] and lays it out, replacing the current graph.
      *
-     * Runs off the UI thread like every other query. A failed `graph` fills [graphError] and leaves
-     * the note, its backlinks and the rest of the window exactly as they were: only the pane's graph
-     * is missing its data.
+     * Runs off the UI thread like every other query. A failed `local-graph` fills [graphError] and
+     * leaves the note, its backlinks and the rest of the window exactly as they were: only the
+     * pane's graph is missing its data.
      */
     private fun loadGraph() {
         val active = client
@@ -1482,16 +2040,17 @@ class OnyxDesktopState(
         }
         graphGeneration += 1
         val mine = graphGeneration
+        val options = localGraphOptions
         graphBusy = true
         graphError = null
         scope.launch {
             try {
                 val answer = withContext(Dispatchers.IO) {
-                    active.graph(note = target.title, direction = EdgeDirection.Both)
+                    active.localGraph(note = target.title, options = options)
                 }
                 if (mine != graphGeneration) return@launch
                 // The vault's own listing is what makes a neighbour outside it visibly unknown.
-                graph = localNoteGraph(target, answer.edges, knownNotes = notes)
+                graph = localNoteGraph(target, answer, knownNotes = notes)
             } catch (failure: CancellationException) {
                 throw failure
             } catch (failure: Exception) {
@@ -1652,7 +2211,7 @@ class OnyxDesktopState(
         propertyEditor = editor.copy(keyDraft = text)
     }
 
-    /** Replaces the type a new row is being added as; its default value comes from the type. */
+    /** Replaces the type a new row is being added as. */
     fun updatePropertyAddType(type: PropertyType) {
         val editor = propertyEditor ?: return
         if (!editor.adding) return
@@ -1698,7 +2257,7 @@ class OnyxDesktopState(
         }
     }
 
-    /** Stages the new row the adding editor holds: its key, and the default value of its type. */
+    /** Stages the new row the adding editor holds: its key and the value required by its type. */
     private fun stageAddedProperty(editor: PropertyEditor) {
         val key = editor.keyDraft.trim()
         if (key.isEmpty()) {
@@ -3254,6 +3813,7 @@ class OnyxDesktopState(
     fun close() {
         generation += 1
         busy = false
+        pauseWholeVaultTimelapse()
         val active = client
         client = null
         try {
@@ -3262,6 +3822,7 @@ class OnyxDesktopState(
             error = describe(failure)
         }
         flushRecentVaults()
+        flushGraphPreferences()
     }
 
     /**
@@ -3279,6 +3840,19 @@ class OnyxDesktopState(
             throw failure
         } catch (_: Exception) {
             // See the KDoc above: a list that could not be written is not a reason to block a quit.
+        }
+    }
+
+    /** Waits, bounded, for pending graph-preferences writes before the window goes away. */
+    private fun flushGraphPreferences() {
+        try {
+            runBlocking {
+                withTimeoutOrNull(RECENTS_FLUSH_TIMEOUT_MS) { awaitGraphPreferencesPersisted() }
+            }
+        } catch (failure: CancellationException) {
+            throw failure
+        } catch (_: Exception) {
+            // A read-only application-data directory must not hold the window open.
         }
     }
 

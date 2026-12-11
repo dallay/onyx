@@ -1,8 +1,8 @@
 package com.dallay.onyx.graphmodel
 
 /** The smallest and largest zoom the view allows; a picture stays readable at both ends. */
-const val GRAPH_MIN_SCALE: Float = 0.5f
-const val GRAPH_MAX_SCALE: Float = 2.5f
+const val GRAPH_MIN_SCALE: Float = 1f / 128f
+const val GRAPH_MAX_SCALE: Float = 8f
 
 /** How much one click, one wheel notch, or one `=` or `-` press zooms. */
 const val GRAPH_ZOOM_STEP: Float = 1.15f
@@ -75,10 +75,9 @@ fun graphFrame(size: GraphSize, metrics: GraphMetrics): GraphFrame {
 /**
  * The node under [point] on the canvas, or `null` when the click lands on none of them.
  *
- * A node is reachable within [GraphMetrics.focusRadius] of its middle at the current zoom, plus one
- * label gap, so the target is the size the eye sees rather than the size of a hairline. When two
- * nodes are both within reach the nearer one wins; the first in the list wins a tie, so the answer
- * is stable. A click between two nodes — outside both reaches — opens nothing.
+ * A node is reachable within its drawn radius plus one label gap. When two nodes are both within reach
+ * the nearer one wins; the first in the list wins a tie, so the answer is stable. A click between two
+ * nodes — outside both reaches — opens nothing.
  *
  * The walk is one pass over the list with no intermediate list of candidates: this runs on every
  * pointer move, and at fifteen thousand nodes the two lists the obvious version builds are the
@@ -91,13 +90,15 @@ fun hitTest(
     viewport: GraphViewport,
     metrics: GraphMetrics,
 ): GraphNode? {
-    val reach = metrics.focusRadius * viewport.scale + metrics.labelGap
-    val reachSquared = reach * reach
     var found: GraphNode? = null
     var nearest = Float.MAX_VALUE
     for (index in nodes.indices) {
         val node = nodes[index]
         val at = frame.place(node.position, viewport)
+        val baseRadius = if (node.focused) metrics.focusRadius else metrics.nodeRadius
+        val radius = baseRadius * node.dotScale
+        val reach = radius + metrics.labelGap
+        val reachSquared = reach * reach
         val dx = at.x - point.x
         val dy = at.y - point.y
         val distance = dx * dx + dy * dy
@@ -149,15 +150,30 @@ fun labelHitTest(
  * label's own offset to the pixel. A label is pulled inside the pane rather than drawn over its
  * edge, which is why the box is clamped on both axes.
  */
-fun titleRect(node: GraphNode, at: GraphOffset, pane: GraphSize, metrics: GraphMetrics): GraphRect =
-    GraphRect(
-        GraphOffset(titleLeft(node, at.x, pane, metrics), titleTop(node, at.y, pane, metrics)),
+fun titleRect(
+    node: GraphNode,
+    at: GraphOffset,
+    pane: GraphSize,
+    metrics: GraphMetrics,
+): GraphRect {
+    return GraphRect(
+        GraphOffset(
+            titleLeft(node, at.x, pane, metrics),
+            titleTop(node, at.y, pane, metrics),
+        ),
         GraphSize(metrics.labelWidth, metrics.labelHeight),
     )
+}
 
 /** Where a label's box starts horizontally, for a node drawn with its middle at [x]. */
-internal fun titleLeft(node: GraphNode, x: Float, pane: GraphSize, metrics: GraphMetrics): Float {
-    val radius = if (node.focused) metrics.focusRadius else metrics.nodeRadius
+internal fun titleLeft(
+    node: GraphNode,
+    x: Float,
+    pane: GraphSize,
+    metrics: GraphMetrics,
+): Float {
+    val baseRadius = if (node.focused) metrics.focusRadius else metrics.nodeRadius
+    val radius = baseRadius * node.dotScale
     return when (node.labelSide) {
         GraphLabelSide.Right -> x + radius + metrics.labelGap
         GraphLabelSide.Left -> x - radius - metrics.labelGap - metrics.labelWidth
@@ -166,8 +182,14 @@ internal fun titleLeft(node: GraphNode, x: Float, pane: GraphSize, metrics: Grap
 }
 
 /** Where a label's box starts vertically, for a node drawn with its middle at [y]. */
-internal fun titleTop(node: GraphNode, y: Float, pane: GraphSize, metrics: GraphMetrics): Float {
-    val radius = if (node.focused) metrics.focusRadius else metrics.nodeRadius
+internal fun titleTop(
+    node: GraphNode,
+    y: Float,
+    pane: GraphSize,
+    metrics: GraphMetrics,
+): Float {
+    val baseRadius = if (node.focused) metrics.focusRadius else metrics.nodeRadius
+    val radius = baseRadius * node.dotScale
     return when (node.labelSide) {
         GraphLabelSide.Above -> y - radius - metrics.labelGap - metrics.labelHeight
         GraphLabelSide.Below -> y + radius + metrics.labelGap

@@ -143,6 +143,53 @@ class EngineClientTest {
     }
 
     @Test
+    fun `local graph sends independent options and maps hop weights`() {
+        val (client, transport) = client(
+            """{"id":1,"ok":true,"result":{"nodes":[{"note":{"id":"a","title":"Alpine","kind":"Note","path":"a.md","tags":[]},"hop":0,"weight":30.0}],"edges":[],"warnings":[]}}""",
+        )
+
+        val result = client.localGraph(
+            note = "Alpine",
+            options = LocalGraphOptions(
+                depth = 3,
+                outgoing = false,
+                backlinks = true,
+                internalLinks = true,
+            ),
+        )
+
+        assertEquals(
+            """{"id":1,"cmd":"local-graph","note":"Alpine","depth":3,"outgoing":false,"backlinks":true,"internal_links":true}""",
+            transport.requests.single(),
+        )
+        assertEquals(
+            listOf(LocalGraphNodeResult(NoteRef("a", "Alpine", "Note", "a.md"), hop = 0, weight = 30f)),
+            result.nodes,
+        )
+        assertEquals(emptyList(), result.edges)
+    }
+
+    @Test
+    fun `local graph sends the documented default options`() {
+        val (client, transport) = client(
+            """{"id":1,"ok":true,"result":{"nodes":[],"edges":[],"warnings":[]}}""",
+        )
+
+        client.localGraph("Alpine")
+
+        assertEquals(
+            """{"id":1,"cmd":"local-graph","note":"Alpine","depth":1,"outgoing":true,"backlinks":true,"internal_links":false}""",
+            transport.requests.single(),
+        )
+    }
+
+    @Test
+    fun `local graph options reject depths outside one through five`() {
+        assertFailsWith<IllegalArgumentException> { LocalGraphOptions(depth = 0) }
+        assertFailsWith<IllegalArgumentException> { LocalGraphOptions(depth = 6) }
+    }
+
+    @Test
     fun `backlinks maps the pointing notes and their predicates`() {
         val (client, transport) = client(
             """

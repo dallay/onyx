@@ -32,7 +32,8 @@ final class GraphDrawing {
                 placeholder: node.unknown,
                 detail: node.unknown
                     ? "\(node.note.kind) \u{00B7} not in this vault"
-                    : "\(node.note.kind) \u{00B7} \(node.note.path)")
+                    : "\(node.note.kind) \u{00B7} \(node.note.path)",
+                dotScale: 1.0)
         }
         edges = picture.edges.map { relation in
             GraphEdge_(

@@ -20,6 +20,7 @@ import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.longOrNull
 import kotlinx.serialization.json.put
 import kotlinx.serialization.json.putJsonArray
 
@@ -48,6 +49,8 @@ internal data class VaultNodeAnswer(
     val kind: String,
     val tags: List<String>,
     val nodeType: VaultNodeType,
+    val createdAt: Long? = null,
+    val modifiedAt: Long? = null,
 )
 
 /**
@@ -186,6 +189,8 @@ private fun readVaultGraph(result: JsonElement): VaultGraphAnswer {
             title = node.getValue("title").jsonPrimitive.content,
             kind = node.getValue("kind").jsonPrimitive.content,
             tags = node["tags"]?.jsonArray?.map { it.jsonPrimitive.content } ?: emptyList(),
+            createdAt = node["createdAt"]?.jsonPrimitive?.longOrNull,
+            modifiedAt = node["modifiedAt"]?.jsonPrimitive?.longOrNull,
             nodeType = when (node["node_type"]?.jsonPrimitive?.content) {
                 null, "note" -> VaultNodeType.Note
                 "attachment" -> VaultNodeType.Attachment
@@ -230,6 +235,8 @@ internal fun VaultGraphAnswer.toVaultGraph(): VaultGraph {
             kind = note.kind,
             tags = note.tags,
             type = note.nodeType,
+            createdAt = note.createdAt,
+            modifiedAt = note.modifiedAt,
         )
     }
     val relationships = edges.mapNotNull { triple ->

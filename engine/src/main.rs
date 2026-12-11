@@ -665,6 +665,12 @@ fn print_selection(graph: &Graph, selection: Selection) {
         Selection::Notes(notes) => print_notes(notes),
         Selection::Show(note) => print!("{}", note.source),
         Selection::Edges(edges) | Selection::Backlinks(edges) => print_edges(graph, edges),
+        Selection::LocalGraph { nodes, edges } => {
+            for (index, hop, weight) in nodes {
+                println!("{} [hop {hop}, weight {weight}]", graph.notes[index].title);
+            }
+            print_edges(graph, edges);
+        }
     }
 }
 

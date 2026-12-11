@@ -228,7 +228,29 @@ internal fun DrawScope.drawNodes(
     ink: GraphInk,
     hoveredId: String?,
     metrics: GraphMetrics,
+    hasIndividualDotScales: Boolean,
 ) {
+    if (hasIndividualDotScales) {
+        val hairline = metrics.hairline
+        val ring = Stroke(width = 1.5f * hairline)
+        for (slot in 0 until scene.nodeCount) {
+            val node = nodes[scene.nodeIndex[slot]]
+            val centre = Offset(scene.nodeX[slot], scene.nodeY[slot])
+            val radius = scene.nodeRadius[slot]
+            val hovered = node.id == hoveredId
+            drawCircle(style.background, radius + 1.5f * hairline, centre)
+            when {
+                node.placeholder -> drawCircle(style.placeholderNode, radius, centre, style = ring)
+                node.focused -> drawCircle(style.focusNode, radius, centre)
+                else -> drawCircle(style.colorOf(node.styleKey), radius, centre)
+            }
+            if (node.focused || hovered) {
+                drawCircle(style.nodeRing, radius + 3f * hairline, centre, style = ring)
+            }
+        }
+        return
+    }
+
     ink.resetNodes()
     val hairline = metrics.hairline
     var focusedX = Float.NaN

@@ -214,6 +214,7 @@ fun GraphCanvas(
     // the hover, the keyboard's cursor and the placed chips start over with it.
     val focusId = remember(nodes) { nodes.firstOrNull { it.focused }?.id }
     val byId = remember(nodes) { nodes.associateBy { it.id } }
+    val hasIndividualDotScales = remember(nodes) { nodes.any { node -> node.dotScale != 1f } }
     val lookup = remember(nodes) { GraphNodeLookup(nodes) }
     val pointers = remember(focusId) { GraphPointers() }
     val typography = remember(nodes, style, metrics, measurer) { GraphTypography(nodes, style, metrics, measurer) }
@@ -459,7 +460,7 @@ fun GraphCanvas(
                     scene.plot(nodes, lookup, edges, frame, viewport, modelPane, metrics, labelCellScale)
                     val hovered = pointers.hovered
                     drawEdges(scene, edges, style, ink, hovered, metrics)
-                    drawNodes(scene, nodes, style, ink, hovered, metrics)
+                    drawNodes(scene, nodes, style, ink, hovered, metrics, hasIndividualDotScales)
                     drawChips(chipPlan.value, viewport, modelPane, style, hovered, metrics)
                     drawLabels(scene, nodes, style, typography, hovered, pointers.cursor, metrics)
                     if (hasFocus) drawFocusRing(modelPane, style, metrics)

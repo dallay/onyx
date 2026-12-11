@@ -117,7 +117,7 @@ fn the_compact_payload_names_every_note_once_and_every_relationship_as_three_num
     assert_eq!(edges.len(), graph.edges.len());
     assert_eq!(answer["warnings"].as_array().unwrap().len(), 0);
 
-    // Every node carries what a picture needs and nothing else.
+    // Every note carries picture fields, filesystem timestamps and nonempty tags only.
     for (index, node) in nodes.iter().enumerate() {
         assert_eq!(node["index"].as_u64().unwrap() as usize, index);
         let note = &graph.notes[index];
@@ -139,8 +139,8 @@ fn the_compact_payload_names_every_note_once_and_every_relationship_as_three_num
         );
         assert_eq!(
             node.as_object().unwrap().len(),
-            if note.metadata.tags.is_empty() { 4 } else { 5 },
-            "a note carries only its required fields and nonempty tags: {node}"
+            if note.metadata.tags.is_empty() { 6 } else { 7 },
+            "a note carries only its required fields, timestamps and nonempty tags: {node}"
         );
     }
 

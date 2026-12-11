@@ -101,6 +101,16 @@ class OnyxClient(private val transport: EngineTransport) : AutoCloseable {
         json.decodeFromJsonElement(NotesResult.serializer(), result)
     }
 
+    /** Searches the whole vault with advanced filters and returns relative paths, never note text. */
+    @Throws(EngineException::class)
+    fun graphQuery(queries: List<String>): GraphQueryResult = call("graph-query", buildJsonObject {
+        putJsonArray("queries") {
+            queries.forEach { add(it) }
+        }
+    }) { result ->
+        json.decodeFromJsonElement(GraphQueryResult.serializer(), result)
+    }
+
     /** The note with its original Markdown and the `[[...]]` destinations of its body. */
     @Throws(EngineException::class)
     fun show(note: String): ShowResult = call("show", buildJsonObject {
@@ -408,6 +418,21 @@ class OnyxClient(private val transport: EngineTransport) : AutoCloseable {
         type?.let { put("type", it) }
     }) { result ->
         json.decodeFromJsonElement(GraphResult.serializer(), result)
+    }
+
+    /** A note-centred breadth-first graph with independent direction and internal-link options. */
+    @Throws(EngineException::class)
+    fun localGraph(
+        note: String,
+        options: LocalGraphOptions = LocalGraphOptions(),
+    ): LocalGraphResult = call("local-graph", buildJsonObject {
+        put("note", note)
+        put("depth", options.depth)
+        put("outgoing", options.outgoing)
+        put("backlinks", options.backlinks)
+        put("internal_links", options.internalLinks)
+    }) { result ->
+        json.decodeFromJsonElement(LocalGraphResult.serializer(), result)
     }
 
     /** The notes whose relationships point at [note]. */

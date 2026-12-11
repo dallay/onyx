@@ -2,6 +2,7 @@ package com.dallay.onyx
 
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -21,14 +22,19 @@ import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.editableText
+import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.setText
 import androidx.compose.ui.text.AnnotatedString
@@ -37,9 +43,12 @@ import com.dallay.onyx.graphcanvas.GraphCanvas
 import com.dallay.onyx.graphcanvas.GraphCanvasState
 import com.dallay.onyx.graphcanvas.GraphStyle
 import com.dallay.onyx.graphmodel.GRAPH_ZOOM_STEP
+import com.dallay.onyx.graphmodel.WholeVaultColorGroup
 import com.dallay.onyx.graphmodel.WholeVaultFilters
 import com.dallay.onyx.graphmodel.WHOLE_VAULT_NODE_CAP
 import com.dallay.onyx.graphmodel.WholeVaultPicture
+import com.dallay.onyx.graphmodel.zoomCompensatedDotScale
+import java.util.UUID
 
 /**
  * How many layout iterations the whole-vault picture may ask the engine for.
@@ -124,19 +133,6 @@ internal fun WholeVaultGraphPane(state: OnyxDesktopState, modifier: Modifier) {
 
             picture == null -> PaneMessage("Opening the whole vault…")
 
-            picture.isEmpty && state.wholeVaultFilters == WholeVaultFilters() ->
-                PaneMessage("This vault has no notes to draw.")
-
-            picture.isEmpty -> Column {
-                PaneMessage("No graph nodes match these filters.")
-                Box(Modifier.padding(horizontal = Onyx.space.xxl)) {
-                    OnyxSecondaryButton(
-                        label = "Clear filters",
-                        onClick = { state.updateWholeVaultFilters(WholeVaultFilters()) },
-                    )
-                }
-            }
-
             else -> WholeVaultBody(picture, progress, state)
         }
     }
@@ -189,27 +185,38 @@ private fun WholeVaultBody(
     val style = wholeVaultStyle(picture)
     Column(Modifier.fillMaxSize()) {
         WholeVaultToolbar(picture = picture, view = view, busy = progress != null, state = state)
-        WholeVaultCaption(picture)
-        GraphCanvas(
-            nodes = picture.nodes,
-            edges = picture.edges,
-            style = style,
-            modifier = Modifier.fillMaxWidth().weight(1f),
-            state = view,
-            description = "Graph of the whole vault, ${picture.drawnNodes} nodes",
-            nodeDescription = { node ->
-                if (state.notes.any { note -> note.path == node.id }) "Open ${node.label}"
-                else "${node.styleKey}: ${node.label}"
-            },
-            // The note is named by the path it was drawn from, so a click opens the note the picture
-            // is of rather than one that happens to share a title.
-            dotScale = WHOLE_VAULT_DOT_SCALE,
-            labelCellScale = WHOLE_VAULT_LABEL_CELL_SCALE,
-            onNodeActivate = { node ->
-                val note = state.notes.firstOrNull { listed -> listed.path == node.id }
-                if (note != null) state.select(note)
-            },
-        )
+        if (picture.isEmpty) {
+            val message = when {
+                state.wholeVaultTimelapseVisibleNoteIndices?.isEmpty() == true -> "No notes revealed yet."
+                state.notes.isEmpty() -> "This vault has no notes to draw."
+                else -> "No graph nodes match these filters."
+            }
+            Box(Modifier.fillMaxWidth().weight(1f), contentAlignment = Alignment.Center) {
+                Text(text = message, style = Onyx.type.body, color = Onyx.colors.textSecondary)
+            }
+        } else {
+            WholeVaultCaption(picture)
+            GraphCanvas(
+                nodes = picture.nodes,
+                edges = picture.edges,
+                style = style,
+                modifier = Modifier.fillMaxWidth().weight(1f),
+                state = view,
+                description = "Graph of the whole vault, ${picture.drawnNodes} nodes",
+                nodeDescription = { node ->
+                    if (state.notes.any { note -> note.path == node.id }) "Open ${node.label}"
+                    else "${node.styleKey}: ${node.label}"
+                },
+                // The note is named by the path it was drawn from, so a click opens the note the picture
+                // is of rather than one that happens to share a title.
+                dotScale = zoomCompensatedDotScale(WHOLE_VAULT_DOT_SCALE, view.viewport.scale),
+                labelCellScale = WHOLE_VAULT_LABEL_CELL_SCALE,
+                onNodeActivate = { node ->
+                    val note = state.notes.firstOrNull { listed -> listed.path == node.id }
+                    if (note != null) state.select(note)
+                },
+            )
+        }
     }
 }
 
@@ -231,6 +238,11 @@ private fun WholeVaultToolbar(
     val colors = Onyx.colors
     val palette = remember(colors) { graphKindColors(colors) }
     val filters = state.wholeVaultFilters
+    var groupQuery by remember(state.openedVault) { mutableStateOf("") }
+    var groupColorIndex by remember(state.openedVault) { mutableStateOf(0) }
+    val timelapseTotal = state.notes.size
+    val timelapseStarted = state.wholeVaultTimelapseVisibleNoteIndices != null ||
+        state.wholeVaultTimelapseElapsedMillis > 0L || state.wholeVaultTimelapseRevealCount > 0
     Column(
         modifier = Modifier.fillMaxWidth().padding(horizontal = Onyx.space.xxl, vertical = Onyx.space.md),
         verticalArrangement = Arrangement.spacedBy(Onyx.space.xs),
@@ -254,7 +266,13 @@ private fun WholeVaultToolbar(
                             Modifier
                                 .size(8.dp)
                                 .clip(CircleShape)
-                                .background(graphKindColor(kind, picture.kinds, palette)),
+                                .background(
+                                    if (kind.startsWith("group:")) {
+                                        wholeVaultGroupColor(kind.removePrefix("group:"), palette)
+                                    } else {
+                                        graphKindColor(kind, picture.kinds, palette)
+                                    },
+                                ),
                         )
                         Text(
                             text = kind,
@@ -297,7 +315,7 @@ private fun WholeVaultToolbar(
                     .clip(RoundedCornerShape(Onyx.radius.chip))
                     .padding(horizontal = Onyx.space.sm, vertical = Onyx.space.sm)
                     .semantics(mergeDescendants = true) {
-                        contentDescription = "Search title, path or tag"
+                        contentDescription = "Search notes; supports path:, tag:, line:, /regex/ and line:/regex/"
                         editableText = AnnotatedString(filters.searchQuery)
                         setText { value ->
                             state.updateWholeVaultFilters(filters.copy(searchQuery = value.text))
@@ -311,7 +329,7 @@ private fun WholeVaultToolbar(
                     Box {
                         if (filters.searchQuery.isEmpty()) {
                             Text(
-                                text = "Search title, path or tag",
+                                text = "Search… (path:, tag:, line:, /regex/)",
                                 style = MaterialTheme.typography.bodyMedium,
                                 color = Onyx.colors.textTertiary,
                             )
@@ -336,6 +354,166 @@ private fun WholeVaultToolbar(
                 label = "Clear filters",
                 onClick = { state.updateWholeVaultFilters(WholeVaultFilters()) },
                 enabled = filters != WholeVaultFilters(),
+            )
+        }
+        state.wholeVaultQueryErrors[filters.searchQuery]?.let { error ->
+            Text(
+                text = error,
+                modifier = Modifier.fillMaxWidth(),
+                style = Onyx.type.caption,
+                color = colors.dangerText,
+            )
+        }
+        if (filters.colorGroups.isNotEmpty()) {
+            Column(verticalArrangement = Arrangement.spacedBy(Onyx.space.xs)) {
+                filters.colorGroups.forEach { group ->
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(Onyx.space.sm),
+                    ) {
+                        Checkbox(
+                            checked = group.visible,
+                            onCheckedChange = { visible ->
+                                state.updateWholeVaultFilters(
+                                    filters.copy(
+                                        colorGroups = filters.colorGroups.map { current ->
+                                            if (current.id == group.id) current.copy(visible = visible) else current
+                                        },
+                                    ),
+                                )
+                            },
+                            modifier = Modifier.semantics { contentDescription = "Show group ${group.query}" },
+                        )
+                        Box(
+                            Modifier
+                                .size(10.dp)
+                                .clip(CircleShape)
+                                .background(wholeVaultGroupColor(group.color, palette)),
+                        )
+                        Text(
+                            text = group.query,
+                            modifier = Modifier.weight(1f),
+                            style = Onyx.type.caption,
+                            color = colors.textSecondary,
+                            maxLines = 1,
+                        )
+                        OnyxSecondaryButton(
+                            label = "Remove group",
+                            onClick = {
+                                state.updateWholeVaultFilters(
+                                    filters.copy(colorGroups = filters.colorGroups.filterNot { it.id == group.id }),
+                                )
+                            },
+                        )
+                    }
+                    state.wholeVaultQueryErrors[group.query]?.let { error ->
+                        Text(text = error, style = Onyx.type.caption, color = colors.dangerText)
+                    }
+                }
+            }
+        }
+        FlowRow(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(Onyx.space.md),
+            verticalArrangement = Arrangement.spacedBy(Onyx.space.xs),
+        ) {
+            BasicTextField(
+                value = groupQuery,
+                onValueChange = { groupQuery = it },
+                modifier = Modifier
+                    .width(220.dp)
+                    .border(1.dp, Onyx.colors.borderStrong, RoundedCornerShape(Onyx.radius.chip))
+                    .clip(RoundedCornerShape(Onyx.radius.chip))
+                    .padding(horizontal = Onyx.space.sm, vertical = Onyx.space.sm)
+                    .semantics(mergeDescendants = true) {
+                        contentDescription = "Color group query"
+                        editableText = AnnotatedString(groupQuery)
+                        setText { value ->
+                            groupQuery = value.text
+                            true
+                        }
+                    },
+                textStyle = MaterialTheme.typography.bodyMedium.copy(color = colors.textPrimary),
+                cursorBrush = SolidColor(colors.accent),
+                singleLine = true,
+                decorationBox = { inner ->
+                    Box {
+                        if (groupQuery.isEmpty()) {
+                            Text(
+                                text = "Group query (path:, tag:, line:, /regex/)",
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = colors.textTertiary,
+                            )
+                        }
+                        inner()
+                    }
+                },
+            )
+            palette.forEachIndexed { index, color ->
+                val selected = index == groupColorIndex
+                Box(
+                    modifier = Modifier
+                        .size(22.dp)
+                        .clip(CircleShape)
+                        .background(color)
+                        .clickable { groupColorIndex = index }
+                        .semantics {
+                            contentDescription = "Use color ${index + 1} for new group"
+                            this.selected = selected
+                        },
+                )
+            }
+            OnyxSecondaryButton(
+                label = "Add color group",
+                onClick = {
+                    val query = groupQuery.trim()
+                    if (query.isNotEmpty()) {
+                        state.updateWholeVaultFilters(
+                            filters.copy(
+                                colorGroups = filters.colorGroups + WholeVaultColorGroup(
+                                    id = UUID.randomUUID().toString(),
+                                    query = query,
+                                    color = "palette-$groupColorIndex",
+                                ),
+                            ),
+                        )
+                        groupQuery = ""
+                    }
+                },
+                enabled = groupQuery.isNotBlank() && !busy,
+            )
+        }
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(Onyx.space.md),
+        ) {
+            Text(
+                text = "Timelapse ${state.wholeVaultTimelapseRevealCount.coerceAtMost(timelapseTotal)} / $timelapseTotal notes",
+                style = Onyx.type.caption,
+                color = colors.textSecondary,
+            )
+            Box(Modifier.width(120.dp)) {
+                LinearProgressIndicator(
+                    progress = {
+                        if (timelapseTotal == 0) 0f
+                        else (state.wholeVaultTimelapseRevealCount.toFloat() / timelapseTotal).coerceIn(0f, 1f)
+                    },
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            }
+            OnyxSecondaryButton(
+                label = if (state.wholeVaultTimelapsePlaying) "Pause timelapse" else "Play timelapse",
+                onClick = if (state.wholeVaultTimelapsePlaying) state::pauseWholeVaultTimelapse
+                else state::playWholeVaultTimelapse,
+                enabled = !busy && !state.wholeVaultQueryBusy &&
+                    (state.wholeVaultTimelapsePlaying || state.wholeVaultTimelapseRevealCount < timelapseTotal),
+            )
+            OnyxSecondaryButton(
+                label = "Restart timelapse",
+                onClick = state::resetWholeVaultTimelapse,
+                enabled = !busy && !state.wholeVaultQueryBusy && timelapseStarted,
             )
         }
     }
@@ -396,7 +574,13 @@ private fun wholeVaultStyle(picture: WholeVaultPicture): GraphStyle {
     return remember(colors, type, kinds) {
         GraphStyle(
             background = colors.window,
-            colorOf = { kind -> graphKindColor(kind, kinds, palette) },
+            colorOf = { kind ->
+                if (kind.startsWith("group:")) {
+                    wholeVaultGroupColor(kind.removePrefix("group:"), palette)
+                } else {
+                    graphKindColor(kind, kinds, palette)
+                }
+            },
             // A whole vault's lines are most of what the picture says, and the neighbourhood's own
             // hairline colour — quiet beside a dozen edges — is invisible beside seven thousand. The
             // stronger mix is still a hairline: structure, not decoration.
@@ -423,4 +607,11 @@ private fun wholeVaultStyle(picture: WholeVaultPicture): GraphStyle {
             panelRadius = Onyx.radius.control,
         )
     }
+}
+
+private fun wholeVaultGroupColor(color: String, palette: List<Color>): Color {
+    if (palette.isEmpty()) return Color.Unspecified
+    val selectedIndex = color.removePrefix("palette-").toIntOrNull()
+    val fallbackIndex = color.hashCode().ushr(1) % palette.size
+    return palette.getOrNull(selectedIndex ?: fallbackIndex) ?: palette[fallbackIndex]
 }

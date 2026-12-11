@@ -70,6 +70,8 @@ class ThrowingSurfaceJvmTest {
             "move",
             "trash",
             "graph",
+            "graphQuery",
+            "localGraph",
             "backlinks",
             "shared",
             "snapshots",

@@ -20,9 +20,13 @@ class GraphViewportTest {
 
         // The ends are written out rather than read from the constants: they are part of the picture
         // staying readable, so a deliberate change to them has to be a deliberate test change.
-        assertEquals(0.5f, viewport.scale)
+        assertEquals(1f / 128f, viewport.scale)
         // Further zooms at the limit leave the view exactly where it is, so nothing drifts.
         assertEquals(viewport, viewport.zoomed(1f / GRAPH_ZOOM_STEP))
+        assertEquals(
+            viewport,
+            viewport.zoomedAbout(GraphOffset(120f, 90f), FRAME.centre, 1f / GRAPH_ZOOM_STEP),
+        )
     }
 
     @Test
@@ -30,8 +34,9 @@ class GraphViewportTest {
         var viewport = GraphViewport()
         repeat(40) { viewport = viewport.zoomed(GRAPH_ZOOM_STEP) }
 
-        assertEquals(2.5f, viewport.scale)
+        assertEquals(8f, viewport.scale)
         assertEquals(viewport, viewport.zoomed(GRAPH_ZOOM_STEP))
+        assertEquals(viewport, viewport.zoomedAbout(GraphOffset(120f, 90f), FRAME.centre, GRAPH_ZOOM_STEP))
     }
 
     @Test

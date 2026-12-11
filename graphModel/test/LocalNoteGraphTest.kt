@@ -1,6 +1,8 @@
 package com.dallay.onyx.graphmodel
 
 import com.dallay.onyx.engine.GraphEdge as EngineGraphEdge
+import com.dallay.onyx.engine.LocalGraphNodeResult
+import com.dallay.onyx.engine.LocalGraphResult
 import com.dallay.onyx.engine.NoteRef
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -346,6 +348,51 @@ class LocalNoteGraphTest {
 
         assertEquals(plain, crowded, "the local graph is the focus's neighbourhood, not the payload")
         assertEquals(2, crowded.neighbourCount)
+    }
+
+    @Test
+    fun `a multi-hop result keeps depth weights while cap and deduplication still apply`() {
+        val dune = note("Dune", "dune.md")
+        val result = LocalGraphResult(
+            nodes = listOf(
+                LocalGraphNodeResult(ALPINE, hop = 0, weight = 30f),
+                LocalGraphNodeResult(BOREAL, hop = 1, weight = 20f),
+                LocalGraphNodeResult(CYAN, hop = 2, weight = 10f),
+                LocalGraphNodeResult(dune, hop = 2, weight = 10f),
+            ),
+            edges = listOf(
+                edge(ALPINE, "LINKS", BOREAL),
+                edge(ALPINE, "links", BOREAL),
+                edge(BOREAL, "LINKS", CYAN),
+                edge(ALPINE, "LINKS", dune),
+                edge(CYAN, "LINKS", dune),
+            ),
+        )
+
+        val graph = localNoteGraph(ALPINE, result, cap = 2)
+
+        assertEquals(listOf(ALPINE, BOREAL, CYAN), graph.nodes.map { it.note })
+        assertEquals(listOf(0, 1, 2), graph.nodes.map { it.hop })
+        assertEquals(listOf(30f, 20f, 10f), graph.nodes.map { it.weight })
+        assertEquals(3, graph.neighbourCount)
+        assertEquals(1, graph.hiddenNeighbours)
+        assertEquals(
+            listOf(
+                LocalGraphEdge(ALPINE, "LINKS", BOREAL),
+                LocalGraphEdge(BOREAL, "LINKS", CYAN),
+            ),
+            graph.edges,
+        )
+    }
+
+    @Test
+    fun `depth weight maps to a visible node-size range`() {
+        assertEquals(1f, localGraphWeightScale(30f), 0.0001f)
+        assertEquals(0.825f, localGraphWeightScale(15f), 0.0001f)
+        assertEquals(0.65f, localGraphWeightScale(0f), 0.0001f)
+        assertEquals(0.65f, localGraphWeightScale(Float.NaN), 0.0001f)
+        assertEquals(0.65f, localGraphWeightScale(-1f), 0.0001f)
+        assertEquals(1f, localGraphWeightScale(31f), 0.0001f)
     }
 
     private fun edge(source: NoteRef, predicate: String, target: NoteRef) =

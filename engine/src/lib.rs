@@ -3,10 +3,11 @@ pub mod layout;
 
 pub use layout::{LayoutOptions, LayoutReport, layout};
 
+use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::cell::Cell;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 use std::error::Error;
 use std::fs;
 use std::io::Write;
@@ -51,6 +52,9 @@ pub struct Note {
     pub title: String,
     pub kind: String,
     pub source: String,
+    body_range: Range<usize>,
+    pub created_at: Option<i64>,
+    pub modified_at: Option<i64>,
     /// Wikilink targets written in the body, in document order.
     pub links: Vec<String>,
 }
@@ -58,6 +62,9 @@ pub struct Note {
 impl Note {
     fn parse(relative_path: String, source: String) -> Result<Self> {
         let split = split_frontmatter(&source)?;
+        let body_range = split
+            .as_ref()
+            .map_or(0..source.len(), |split| split.body..source.len());
         let (metadata, frontmatter, links) = match &split {
             Some(split) => {
                 let yaml = source[split.yaml.0..split.yaml.1].replace("\r\n", "\n");
@@ -70,9 +77,17 @@ impl Note {
                 // accepts today is never rejected here, and only a changed file pays for it.
                 let frontmatter = serde_saphyr::from_str::<Option<BTreeMap<String, Value>>>(&yaml)?
                     .unwrap_or_default();
-                (metadata, frontmatter, body_links(&source[split.body..]))
+                (
+                    metadata,
+                    frontmatter,
+                    body_links(&source[body_range.clone()]),
+                )
             }
-            None => (Frontmatter::default(), BTreeMap::new(), body_links(&source)),
+            None => (
+                Frontmatter::default(),
+                BTreeMap::new(),
+                body_links(&source[body_range.clone()]),
+            ),
         };
         let stem = Path::new(&relative_path)
             .file_stem()
@@ -91,8 +106,15 @@ impl Note {
             title,
             kind,
             source,
+            body_range,
+            created_at: None,
+            modified_at: None,
             links,
         })
+    }
+
+    fn body(&self) -> &str {
+        &self.source[self.body_range.clone()]
     }
 
     pub fn matches(&self, query: &str, kind: Option<&str>) -> bool {
@@ -118,6 +140,8 @@ pub struct Graph {
     pub attachments: Vec<String>,
     ids: BTreeMap<String, BTreeSet<usize>>,
     references: BTreeMap<String, BTreeSet<usize>>,
+    outgoing: Vec<Vec<usize>>,
+    incoming: Vec<Vec<usize>>,
 }
 
 impl Graph {
@@ -142,6 +166,8 @@ impl Graph {
             attachments,
             ids: BTreeMap::new(),
             references: BTreeMap::new(),
+            outgoing: Vec::new(),
+            incoming: Vec::new(),
         };
         graph.index();
         graph
@@ -215,6 +241,78 @@ impl Graph {
                 }
             }
         }
+        self.outgoing = vec![Vec::new(); self.notes.len()];
+        self.incoming = vec![Vec::new(); self.notes.len()];
+        for edge in &self.edges {
+            self.outgoing[edge.source].push(edge.target);
+            self.incoming[edge.target].push(edge.source);
+        }
+    }
+
+    fn local_neighborhood(
+        &self,
+        focus: usize,
+        depth: usize,
+        outgoing: bool,
+        backlinks: bool,
+        internal_links: bool,
+    ) -> (Vec<(usize, usize, f32)>, Vec<&Edge>) {
+        let mut hops = vec![None; self.notes.len()];
+        let mut node_order = Vec::new();
+        let mut traversal_edges = HashSet::new();
+        let mut frontier = VecDeque::new();
+        hops[focus] = Some(0usize);
+        node_order.push(focus);
+        frontier.push_back(focus);
+
+        while let Some(current) = frontier.pop_front() {
+            let current_hop = hops[current].unwrap();
+            if current_hop == depth {
+                continue;
+            }
+            if outgoing {
+                for &target in &self.outgoing[current] {
+                    if hops[target].is_none() {
+                        hops[target] = Some(current_hop + 1);
+                        node_order.push(target);
+                        frontier.push_back(target);
+                        traversal_edges.insert((current, target));
+                    }
+                }
+            }
+            if backlinks {
+                for &source in &self.incoming[current] {
+                    if hops[source].is_none() {
+                        hops[source] = Some(current_hop + 1);
+                        node_order.push(source);
+                        frontier.push_back(source);
+                        traversal_edges.insert((source, current));
+                    }
+                }
+            }
+        }
+
+        let nodes = node_order
+            .into_iter()
+            .map(|index| {
+                let hop = hops[index].unwrap();
+                let weight = 30.0 - (30.0 / depth as f32) * hop as f32;
+                (index, hop, weight)
+            })
+            .collect();
+        let edges = self
+            .edges
+            .iter()
+            .filter(|edge| {
+                let source_included = hops[edge.source].is_some();
+                let target_included = hops[edge.target].is_some();
+                let traversal = traversal_edges.contains(&(edge.source, edge.target));
+                let focus_loop =
+                    edge.source == focus && edge.target == focus && (outgoing || backlinks);
+                traversal || focus_loop || (internal_links && source_included && target_included)
+            })
+            .collect();
+        (nodes, edges)
     }
 
     pub fn resolve(&self, reference: &str) -> Result<usize> {
@@ -321,10 +419,20 @@ impl Graph {
 
 /// A parsed note file, kept with the stat stamp it was read at.
 struct CachedNote {
+    created: Option<SystemTime>,
     modified: Option<SystemTime>,
     len: u64,
     /// `Err` holds the parse error message, reported as a warning on every rebuild.
     parsed: std::result::Result<Note, String>,
+}
+
+fn epoch_millis(time: SystemTime) -> Option<i64> {
+    match time.duration_since(UNIX_EPOCH) {
+        Ok(duration) => i64::try_from(duration.as_millis()).ok(),
+        Err(error) => i64::try_from(error.duration().as_millis())
+            .ok()
+            .and_then(i64::checked_neg),
+    }
 }
 
 /// A warm graph that revalidates the notes root by stat instead of re-parsing it.
@@ -446,25 +554,35 @@ impl Vault {
                     }
 
                     let metadata = entry.metadata().ok();
+                    let created = metadata
+                        .as_ref()
+                        .and_then(|metadata| metadata.created().ok());
                     let modified = metadata
                         .as_ref()
                         .and_then(|metadata| metadata.modified().ok());
                     let len = metadata.as_ref().map_or(0, |metadata| metadata.len());
                     let cached = modified.is_some()
-                        && self
-                            .cache
-                            .get(&relative)
-                            .is_some_and(|cached| cached.modified == modified && cached.len == len);
+                        && self.cache.get(&relative).is_some_and(|cached| {
+                            cached.created == created
+                                && cached.modified == modified
+                                && cached.len == len
+                        });
                     if !cached {
                         let parsed = fs::read_to_string(path)
                             .map_err(|error| error.to_string())
                             .and_then(|source| {
                                 Note::parse(relative.clone(), source)
                                     .map_err(|error| error.to_string())
+                            })
+                            .map(|mut note| {
+                                note.created_at = created.and_then(epoch_millis);
+                                note.modified_at = modified.and_then(epoch_millis);
+                                note
                             });
                         self.cache.insert(
                             relative.clone(),
                             CachedNote {
+                                created,
                                 modified,
                                 len,
                                 parsed,
@@ -3133,6 +3251,13 @@ pub enum Query {
         predicate: Option<String>,
         kind: Option<String>,
     },
+    LocalGraph {
+        note: String,
+        depth: usize,
+        outgoing: bool,
+        backlinks: bool,
+        internal_links: bool,
+    },
     Shared {
         left: String,
         right: String,
@@ -3150,6 +3275,10 @@ pub enum Selection<'a> {
     Notes(Vec<&'a Note>),
     Show(&'a Note),
     Edges(Vec<&'a Edge>),
+    LocalGraph {
+        nodes: Vec<(usize, usize, f32)>,
+        edges: Vec<&'a Edge>,
+    },
     Backlinks(Vec<&'a Edge>),
 }
 
@@ -3198,6 +3327,18 @@ pub fn select<'a>(graph: &'a Graph, query: &Query) -> Result<Selection<'a>> {
                     })
                     .collect(),
             )
+        }
+        Query::LocalGraph {
+            note,
+            depth,
+            outgoing,
+            backlinks,
+            internal_links,
+        } => {
+            let focus = graph.resolve(note)?;
+            let (nodes, edges) =
+                graph.local_neighborhood(focus, *depth, *outgoing, *backlinks, *internal_links);
+            Selection::LocalGraph { nodes, edges }
         }
         Query::Shared {
             left,
@@ -3306,6 +3447,20 @@ pub struct GraphResponse<'a> {
 }
 
 #[derive(Serialize)]
+pub struct LocalGraphNodeJson<'a> {
+    note: NoteJson<'a>,
+    hop: usize,
+    weight: f32,
+}
+
+#[derive(Serialize)]
+pub struct LocalGraphResponse<'a> {
+    nodes: Vec<LocalGraphNodeJson<'a>>,
+    edges: Vec<EdgeJson<'a>>,
+    warnings: &'a [String],
+}
+
+#[derive(Serialize)]
 pub struct BacklinkJson<'a> {
     source: NoteJson<'a>,
     predicate: &'a str,
@@ -3395,6 +3550,10 @@ pub struct VaultNode {
     tags: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     node_type: Option<&'static str>,
+    #[serde(rename = "createdAt")]
+    created_at: Option<i64>,
+    #[serde(rename = "modifiedAt")]
+    modified_at: Option<i64>,
 }
 
 /// The whole vault as one picture: a flat graph-node list, a predicate dictionary and index triples.
@@ -3412,6 +3571,19 @@ pub struct VaultGraphResponse<'a> {
     /// [Self::nodes] and the predicate by its slot in [Self::predicates].
     edges: Vec<[usize; 3]>,
     warnings: &'a [String],
+}
+
+/// One query in a `graph-query` batch, with relative note paths or a query-local error.
+#[derive(Serialize)]
+pub struct GraphQueryMatch {
+    matches: Vec<String>,
+    error: Option<String>,
+}
+
+/// The ordered results of one `graph-query` batch.
+#[derive(Serialize)]
+pub struct GraphQueryResponse {
+    results: Vec<GraphQueryMatch>,
 }
 
 /// The whole vault's layout: where every note ended up and whether the simulation settled.
@@ -3460,6 +3632,7 @@ pub enum Payload<'a> {
     Notes(NotesResponse<'a>),
     Show(ShowResponse<'a>),
     Graph(GraphResponse<'a>),
+    LocalGraph(LocalGraphResponse<'a>),
     Backlinks(BacklinksResponse<'a>),
     Rename(RenameResponse<'a>),
     Delete(DeleteResponse<'a>),
@@ -3468,6 +3641,7 @@ pub enum Payload<'a> {
     Moved(MoveResponse<'a>),
     Snapshots(SnapshotsResponse<'a>),
     VaultGraph(VaultGraphResponse<'a>),
+    GraphQuery(GraphQueryResponse),
     Layout(LayoutResponse),
 }
 
@@ -3488,6 +3662,8 @@ pub fn vault_graph_payload(graph: &Graph) -> Payload<'_> {
             kind: note.kind.clone(),
             tags: note.metadata.tags.clone(),
             node_type: None,
+            created_at: note.created_at,
+            modified_at: note.modified_at,
         })
         .collect();
     let mut node_ids: BTreeSet<String> = nodes.iter().map(|node| node.path.clone()).collect();
@@ -3507,6 +3683,8 @@ pub fn vault_graph_payload(graph: &Graph) -> Payload<'_> {
             kind: "Attachment".to_owned(),
             tags: Vec::new(),
             node_type: Some("attachment"),
+            created_at: None,
+            modified_at: None,
         });
     }
     let mut tag_names = BTreeMap::new();
@@ -3532,6 +3710,8 @@ pub fn vault_graph_payload(graph: &Graph) -> Payload<'_> {
             kind: "Tag".to_owned(),
             tags: vec![tag],
             node_type: Some("tag"),
+            created_at: None,
+            modified_at: None,
         });
     }
     let mut unresolved_names = BTreeMap::new();
@@ -3573,6 +3753,8 @@ pub fn vault_graph_payload(graph: &Graph) -> Payload<'_> {
             kind: "Unresolved".to_owned(),
             tags: Vec::new(),
             node_type: Some("unresolved"),
+            created_at: None,
+            modified_at: None,
         });
     }
 
@@ -3646,6 +3828,113 @@ pub fn vault_graph_payload(graph: &Graph) -> Payload<'_> {
     })
 }
 
+fn graph_query_payload(graph: &Graph, queries: &[String]) -> Payload<'static> {
+    let results = queries
+        .iter()
+        .map(|query| match GraphQuery::parse(query) {
+            Ok(query) => {
+                let mut matches = graph
+                    .notes
+                    .iter()
+                    .filter(|note| query.matches(note))
+                    .map(|note| note.relative_path.clone())
+                    .collect::<Vec<_>>();
+                matches.sort();
+                GraphQueryMatch {
+                    matches,
+                    error: None,
+                }
+            }
+            Err(error) => GraphQueryMatch {
+                matches: Vec::new(),
+                error: Some(error),
+            },
+        })
+        .collect();
+    Payload::GraphQuery(GraphQueryResponse { results })
+}
+
+enum GraphQuery {
+    Path(String),
+    Tag(String),
+    Line(String),
+    Literal(String),
+    Regex(Regex),
+    LineRegex(Regex),
+}
+
+impl GraphQuery {
+    fn parse(query: &str) -> std::result::Result<Self, String> {
+        let query = query.trim();
+        if let Some(pattern) = query
+            .strip_prefix("line:/")
+            .and_then(|query| query.strip_suffix('/'))
+        {
+            return Regex::new(pattern)
+                .map(Self::LineRegex)
+                .map_err(|error| error.to_string());
+        }
+        if let Some(pattern) = query
+            .strip_prefix('/')
+            .and_then(|query| query.strip_suffix('/'))
+        {
+            return Regex::new(pattern)
+                .map(Self::Regex)
+                .map_err(|error| error.to_string());
+        }
+        if let Some(query) = query.strip_prefix("path:") {
+            return Ok(Self::Path(query.trim().to_owned()));
+        }
+        if let Some(query) = query.strip_prefix("tag:") {
+            return Ok(Self::Tag(query.trim().to_owned()));
+        }
+        if let Some(query) = query.strip_prefix("line:") {
+            return Ok(Self::Line(query.trim().to_owned()));
+        }
+        Ok(Self::Literal(query.to_owned()))
+    }
+
+    fn matches(&self, note: &Note) -> bool {
+        match self {
+            Self::Path(query) => {
+                contains_ignore_case(&note.relative_path, query)
+                    || contains_ignore_case(&note.title, query)
+            }
+            Self::Tag(query) => note
+                .metadata
+                .tags
+                .iter()
+                .any(|tag| tag_contains(tag, query)),
+            Self::Line(query) => note
+                .body()
+                .lines()
+                .any(|line| contains_ignore_case(line, query)),
+            Self::Literal(query) => {
+                contains_ignore_case(&note.relative_path, query)
+                    || contains_ignore_case(&note.title, query)
+                    || contains_ignore_case(&note.source, query)
+            }
+            Self::Regex(regex) => {
+                regex.is_match(&note.relative_path)
+                    || regex.is_match(&note.title)
+                    || regex.is_match(&note.source)
+            }
+            Self::LineRegex(regex) => note.body().lines().any(|line| regex.is_match(line)),
+        }
+    }
+}
+
+fn contains_ignore_case(value: &str, query: &str) -> bool {
+    value.to_lowercase().contains(&query.to_lowercase())
+}
+
+fn tag_contains(tag: &str, query: &str) -> bool {
+    contains_ignore_case(
+        tag.trim().trim_start_matches('#').trim(),
+        query.trim().trim_start_matches('#').trim(),
+    )
+}
+
 fn unique_graph_node_id(preferred: String, used: &mut BTreeSet<String>) -> String {
     if used.insert(preferred.clone()) {
         return preferred;
@@ -3697,6 +3986,21 @@ pub fn payload<'a>(graph: &'a Graph, selection: Selection<'a>) -> Payload<'a> {
             warnings: &graph.warnings,
         }),
         Selection::Edges(edges) => Payload::Graph(GraphResponse {
+            edges: edges
+                .into_iter()
+                .map(|edge| edge_json(graph, edge))
+                .collect(),
+            warnings: &graph.warnings,
+        }),
+        Selection::LocalGraph { nodes, edges } => Payload::LocalGraph(LocalGraphResponse {
+            nodes: nodes
+                .into_iter()
+                .map(|(index, hop, weight)| LocalGraphNodeJson {
+                    note: NoteJson::of(&graph.notes[index]),
+                    hop,
+                    weight,
+                })
+                .collect(),
             edges: edges
                 .into_iter()
                 .map(|edge| edge_json(graph, edge))
@@ -3790,6 +4094,7 @@ fn answer(vault: &mut Vault, request: &Value, id: &Value) -> Result<String> {
         Some("snapshots") => return snapshots_line(vault, request, id),
         Some("restore-snapshot") => return restore_snapshot_line(vault, request, id),
         Some("graph-all") => return vault_graph_line(vault, id),
+        Some("graph-query") => return graph_query_line(vault, request, id),
         Some("layout") => return layout_line(vault, request, id),
         _ => {}
     }
@@ -4141,6 +4446,19 @@ fn vault_graph_line(vault: &mut Vault, id: &Value) -> Result<String> {
     Ok(serde_json::to_string(&response)?)
 }
 
+/// Search the vault in request order and return paths only.
+fn graph_query_line(vault: &mut Vault, request: &Value, id: &Value) -> Result<String> {
+    let queries = query_strings(request)?;
+    vault.refresh()?;
+    let response = ServeResponse {
+        id,
+        ok: true,
+        result: Some(graph_query_payload(vault.graph(), &queries)),
+        error: None,
+    };
+    Ok(serde_json::to_string(&response)?)
+}
+
 /// One call of the whole-vault layout, optionally resuming from the points of the previous one.
 fn layout_line(vault: &mut Vault, request: &Value, id: &Value) -> Result<String> {
     let options = layout_options(request)?;
@@ -4275,6 +4593,13 @@ fn query_of(request: &Value) -> Result<Query> {
             predicate: text(request, "predicate")?,
             kind: text(request, "type")?,
         },
+        "local-graph" => Query::LocalGraph {
+            note: required(request, "local-graph", "note")?,
+            depth: local_graph_depth(request)?,
+            outgoing: boolean(request, "outgoing", true)?,
+            backlinks: boolean(request, "backlinks", true)?,
+            internal_links: boolean(request, "internal_links", false)?,
+        },
         "shared" => Query::Shared {
             left: required(request, "shared", "left")?,
             right: required(request, "shared", "right")?,
@@ -4295,6 +4620,25 @@ fn direction_of(request: &Value) -> Result<Option<Direction>> {
     Direction::parse(&direction).map(Some)
 }
 
+fn local_graph_depth(request: &Value) -> Result<usize> {
+    let depth = match request.get("depth") {
+        None | Some(Value::Null) => 1,
+        Some(value) => count(value, "depth")?,
+    };
+    if !(1..=5).contains(&depth) {
+        return Err("\"depth\" must be between 1 and 5".into());
+    }
+    Ok(depth)
+}
+
+fn boolean(request: &Value, name: &str, default: bool) -> Result<bool> {
+    match request.get(name) {
+        None | Some(Value::Null) => Ok(default),
+        Some(Value::Bool(value)) => Ok(*value),
+        Some(_) => Err(format!("\"{name}\" must be a boolean").into()),
+    }
+}
+
 /// A missing or `null` parameter is absent; a present non-string is an error.
 fn text(request: &Value, name: &str) -> Result<Option<String>> {
     match request.get(name) {
@@ -4302,6 +4646,21 @@ fn text(request: &Value, name: &str) -> Result<Option<String>> {
         Some(Value::String(text)) => Ok(Some(text.clone())),
         Some(_) => Err(format!("\"{name}\" must be a string").into()),
     }
+}
+
+fn query_strings(request: &Value) -> Result<Vec<String>> {
+    let Some(Value::Array(queries)) = request.get("queries") else {
+        return Err("\"queries\" must be an array of strings".into());
+    };
+    queries
+        .iter()
+        .map(|query| {
+            query
+                .as_str()
+                .map(str::to_owned)
+                .ok_or_else(|| "\"queries\" must be an array of strings".into())
+        })
+        .collect()
 }
 
 fn required(request: &Value, command: &str, name: &str) -> Result<String> {
@@ -4619,5 +4978,19 @@ Proyecto SaaS renovado.
             reference_after_move("spring", "langs/kotlin.md", "languages/kotlin.md"),
             None
         );
+    }
+
+    #[test]
+    fn graph_all_uses_null_timestamps_when_filesystem_metadata_is_unavailable() {
+        let note = Note::parse("notes/a.md".to_owned(), "Body only.\n".to_owned()).unwrap();
+        let graph = Graph::build(vec![note], Vec::new(), Vec::new());
+        let response = match vault_graph_payload(&graph) {
+            Payload::VaultGraph(response) => response,
+            _ => unreachable!(),
+        };
+        let payload = serde_json::to_value(response).unwrap();
+
+        assert!(payload["nodes"][0]["createdAt"].is_null());
+        assert!(payload["nodes"][0]["modifiedAt"].is_null());
     }
 }

@@ -5,11 +5,13 @@ import com.dallay.onyx.engine.EngineTransport
 import com.dallay.onyx.engine.EngineTransportException
 import com.dallay.onyx.engine.NoteRef
 import com.dallay.onyx.engine.OnyxClient
+import com.dallay.onyx.graphmodel.WholeVaultColorGroup
 import com.dallay.onyx.graphmodel.WholeVaultFilters
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.channels.Channel
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonPrimitive
@@ -26,10 +28,12 @@ import java.io.File
 import java.nio.file.Files
 import java.nio.file.Path
 import java.util.concurrent.CountDownLatch
+import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.TimeUnit
 import kotlin.test.AfterTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFalse
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
@@ -118,6 +122,401 @@ class WholeVaultStateTest {
         state.updateWholeVaultFilters(WholeVaultFilters())
         assertEquals(listOf("n0.md", "n1.md"), state.wholeVault?.nodes?.map { it.id })
         assertEquals(listOf("graph-all", "layout"), scripts.whole.commands)
+    }
+
+    @Test
+    fun `advanced whole-vault filters are loaded in one batch from the active client`() {
+        val scripts = ScriptedEngine()
+        scripts.client.results["graph-query"] = buildJsonObject {
+            putJsonArray("results") {
+                addJsonObject { putJsonArray("matches") { add("n0.md"); add("n1.md") } }
+                addJsonObject { putJsonArray("matches") { add("n0.md") } }
+            }
+        }
+        scripts.whole.results["graph-all"] = filterableGraphPayload()
+        scripts.whole.layouts += layoutAnswer(offset = 2, converged = true, points = points(2, 0.8f))
+        val state = state(scripts, newVaultDir())
+
+        state.openVault()
+        awaitIdle(state)
+        state.updateWholeVaultFilters(
+            WholeVaultFilters(
+                searchQuery = "line:needle",
+                colorGroups = listOf(WholeVaultColorGroup("focus", "tag:focus", "coral")),
+            ),
+        )
+        state.showWholeVault()
+        awaitWholeVault(state)
+        awaitTrue("advanced whole-vault queries to finish") { !state.wholeVaultQueryBusy }
+
+        val queryRequest = scripts.client.requests.single { request ->
+            request.getValue("cmd").jsonPrimitive.content == "graph-query"
+        }
+        assertEquals(
+            listOf("line:needle", "tag:focus"),
+            queryRequest.getValue("queries").jsonArray.map { it.jsonPrimitive.content },
+        )
+        assertEquals(listOf("n0.md", "n1.md"), state.wholeVault?.nodes?.map { it.id })
+        assertEquals("group:coral", state.wholeVault?.nodes?.first()?.styleKey)
+    }
+
+    @Test
+    fun `a loaded color-group query can become the main search without another engine request`() {
+        val scripts = ScriptedEngine()
+        scripts.client.graphQueryReplies += graphQueryPayload(listOf("n0.md"))
+        scripts.whole.results["graph-all"] = filterableGraphPayload()
+        scripts.whole.layouts += layoutAnswer(offset = 2, converged = true, points = points(2, 0.8f))
+        val state = state(scripts, newVaultDir())
+        val group = WholeVaultColorGroup("focus", "line:needle", "coral")
+
+        state.openVault()
+        awaitIdle(state)
+        state.showWholeVault()
+        awaitWholeVault(state)
+        state.updateWholeVaultFilters(WholeVaultFilters(colorGroups = listOf(group)))
+        awaitTrue("the color-group query to finish") { !state.wholeVaultQueryBusy }
+        assertEquals(listOf("n0.md", "n1.md"), state.wholeVault?.nodes?.map { it.id })
+
+        state.updateWholeVaultFilters(WholeVaultFilters(searchQuery = group.query, colorGroups = listOf(group)))
+
+        assertEquals(listOf("n0.md"), state.wholeVault?.nodes?.map { it.id })
+        assertEquals(1, scripts.client.commands.count { command -> command == "graph-query" })
+    }
+
+    @Test
+    fun `layout chunks retain advanced query results already applied`() {
+        val scripts = ScriptedEngine()
+        val releaseLayout = CountDownLatch(1)
+        scripts.client.results["graph-query"] = buildJsonObject {
+            putJsonArray("results") {
+                addJsonObject { putJsonArray("matches") { add("n0.md"); add("n1.md") } }
+                addJsonObject { putJsonArray("matches") { add("n0.md") } }
+            }
+        }
+        scripts.whole.results["graph-all"] = filterableGraphPayload()
+        scripts.whole.layouts += layoutAnswer(offset = 2, converged = true, points = points(2, 0.8f))
+        scripts.whole.gates["layout"] = releaseLayout
+        val state = state(scripts, newVaultDir())
+
+        state.openVault()
+        awaitIdle(state)
+        state.updateWholeVaultFilters(
+            WholeVaultFilters(
+                searchQuery = "line:needle",
+                colorGroups = listOf(WholeVaultColorGroup("focus", "tag:focus", "coral")),
+            ),
+        )
+        state.showWholeVault()
+        awaitTrue("both advanced queries to apply before layout finishes") {
+            state.wholeVaultQueryMatches.size == 2
+        }
+        try {
+            assertTrue(state.wholeVaultBusy)
+            assertEquals("group:coral", state.wholeVault?.nodes?.first()?.styleKey)
+        } finally {
+            releaseLayout.countDown()
+        }
+        awaitWholeVault(state)
+
+        assertEquals("group:coral", state.wholeVault?.nodes?.first()?.styleKey)
+    }
+
+    @Test
+    fun `only the newest advanced query response changes the whole-vault picture`() {
+        val scripts = ScriptedEngine()
+        val releaseFirstQuery = CountDownLatch(1)
+        scripts.client.graphQueryReplies += graphQueryPayload(listOf("n0.md"))
+        scripts.client.graphQueryReplies += graphQueryPayload(listOf("n1.md"))
+        scripts.whole.results["graph-all"] = filterableGraphPayload()
+        scripts.whole.layouts += layoutAnswer(offset = 2, converged = true, points = points(2, 0.8f))
+        val state = state(scripts, newVaultDir())
+
+        state.openVault()
+        awaitIdle(state)
+        state.showWholeVault()
+        awaitWholeVault(state)
+        scripts.client.gates["graph-query"] = releaseFirstQuery
+        state.updateWholeVaultFilters(WholeVaultFilters(searchQuery = "line:first"))
+        awaitTrue("the first advanced query to start") {
+            scripts.client.commands.count { it == "graph-query" } == 1
+        }
+        state.updateWholeVaultFilters(WholeVaultFilters(searchQuery = "line:second"))
+        releaseFirstQuery.countDown()
+        awaitTrue("the current advanced query to finish") { !state.wholeVaultQueryBusy }
+
+        assertEquals("line:second", state.wholeVaultQueryMatches.single().query)
+        assertEquals(setOf("n1.md"), state.wholeVaultQueryMatches.single().paths)
+        assertEquals(listOf("n1.md"), state.wholeVault?.nodes?.map { it.id })
+    }
+
+    @Test
+    fun `advanced query errors are reported per query without discarding successful results`() {
+        val scripts = ScriptedEngine()
+        scripts.client.results["graph-query"] = buildJsonObject {
+            putJsonArray("results") {
+                addJsonObject { putJsonArray("matches") { add("n0.md"); add("n1.md") } }
+                addJsonObject {
+                    putJsonArray("matches") {}
+                    put("error", "unsupported query syntax")
+                }
+            }
+        }
+        scripts.whole.results["graph-all"] = filterableGraphPayload()
+        scripts.whole.layouts += layoutAnswer(offset = 2, converged = true, points = points(2, 0.8f))
+        val state = state(scripts, newVaultDir())
+
+        state.openVault()
+        awaitIdle(state)
+        state.updateWholeVaultFilters(
+            WholeVaultFilters(
+                searchQuery = "line:needle",
+                colorGroups = listOf(WholeVaultColorGroup("focus", "tag:/[", "coral")),
+            ),
+        )
+        state.showWholeVault()
+        awaitWholeVault(state)
+        awaitTrue("advanced whole-vault queries to finish") { !state.wholeVaultQueryBusy }
+
+        assertEquals(mapOf("tag:/[" to "unsupported query syntax"), state.wholeVaultQueryErrors)
+        assertEquals(listOf("n0.md", "n1.md"), state.wholeVault?.nodes?.map { it.id })
+        assertEquals(listOf("line:needle"), state.wholeVaultQueryMatches.map { it.query })
+    }
+
+    @Test
+    fun `an invalid main graph query preserves the last valid picture`() {
+        val scripts = ScriptedEngine()
+        scripts.client.graphQueryReplies += graphQueryPayload(listOf("n0.md"))
+        scripts.client.graphQueryReplies += buildJsonObject {
+            putJsonArray("results") {
+                addJsonObject {
+                    putJsonArray("matches") {}
+                    put("error", "invalid regular expression")
+                }
+            }
+        }
+        scripts.whole.results["graph-all"] = filterableGraphPayload()
+        scripts.whole.layouts += layoutAnswer(offset = 2, converged = true, points = points(2, 0.8f))
+        val state = state(scripts, newVaultDir())
+
+        state.openVault()
+        awaitIdle(state)
+        state.showWholeVault()
+        awaitWholeVault(state)
+        state.updateWholeVaultFilters(WholeVaultFilters(searchQuery = "line:valid"))
+        awaitTrue("the valid graph query to apply") {
+            !state.wholeVaultQueryBusy && state.wholeVaultQueryMatches.any { it.query == "line:valid" }
+        }
+        val validPicture = assertNotNull(state.wholeVault)
+
+        state.updateWholeVaultFilters(WholeVaultFilters(searchQuery = "line:/[/"))
+        awaitTrue("the invalid graph query to report its error") {
+            !state.wholeVaultQueryBusy && state.wholeVaultQueryErrors.containsKey("line:/[/")
+        }
+
+        assertEquals(validPicture, state.wholeVault)
+    }
+
+    @Test
+    fun `an invalid main query pauses timelapse and cannot resume it`() {
+        val scripts = ScriptedEngine()
+        val clock = ManualGraphTimelapseClock()
+        val invalidQuery = CountDownLatch(1)
+        scripts.client.graphQueryReplies += graphQueryPayload(listOf("n0.md"))
+        scripts.client.graphQueryReplies += buildJsonObject {
+            putJsonArray("results") {
+                addJsonObject {
+                    putJsonArray("matches") {}
+                    put("error", "invalid regular expression")
+                }
+            }
+        }
+        scripts.whole.results["graph-all"] = filterableGraphPayload()
+        scripts.whole.layouts += layoutAnswer(offset = 2, converged = true, points = points(2, 0.8f))
+        val state = state(scripts, newVaultDir(), clock)
+
+        state.openVault()
+        awaitIdle(state)
+        state.showWholeVault()
+        awaitWholeVault(state)
+        state.updateWholeVaultFilters(WholeVaultFilters(searchQuery = "line:valid"))
+        awaitTrue("the valid graph query to apply") {
+            !state.wholeVaultQueryBusy && state.wholeVaultQueryMatches.any { it.query == "line:valid" }
+        }
+
+        state.playWholeVaultTimelapse()
+        repeat(13) {
+            awaitTrue("timelapse to await its next frame") { clock.awaitingFrame }
+            clock.advanceFrame()
+        }
+        awaitTrue("the timelapse to reveal a note") { state.wholeVaultTimelapseRevealCount == 1 }
+        val validPicture = assertNotNull(state.wholeVault)
+        val elapsedMillis = state.wholeVaultTimelapseElapsedMillis
+        scripts.client.gates["graph-query"] = invalidQuery
+
+        state.updateWholeVaultFilters(WholeVaultFilters(searchQuery = "line:/[/"))
+        awaitTrue("the invalid query to be in flight") {
+            scripts.client.commands.count { it == "graph-query" } == 2
+        }
+        assertFalse(state.wholeVaultTimelapsePlaying)
+        assertEquals(elapsedMillis, state.wholeVaultTimelapseElapsedMillis)
+        state.playWholeVaultTimelapse()
+        assertFalse(state.wholeVaultTimelapsePlaying)
+
+        invalidQuery.countDown()
+        awaitTrue("the invalid query to fail") {
+            !state.wholeVaultQueryBusy && state.wholeVaultQueryErrors.containsKey("line:/[/")
+        }
+        assertEquals(validPicture, state.wholeVault)
+        state.playWholeVaultTimelapse()
+        assertFalse(state.wholeVaultTimelapsePlaying)
+    }
+
+    @Test
+    fun `filter edits during a query are used when its results are applied`() {
+        val scripts = ScriptedEngine()
+        val queryGate = CountDownLatch(1)
+        scripts.client.graphQueryReplies += graphQueryPayload(
+            listOf("n0.md", "n1.md"),
+            listOf("n0.md"),
+        )
+        scripts.whole.results["graph-all"] = filterableGraphPayload()
+        scripts.whole.layouts += layoutAnswer(offset = 2, converged = true, points = points(2, 0.8f))
+        val state = state(scripts, newVaultDir())
+
+        state.openVault()
+        awaitIdle(state)
+        state.showWholeVault()
+        awaitWholeVault(state)
+        val submittedFilters = WholeVaultFilters(
+            searchQuery = "tag:research",
+            colorGroups = listOf(WholeVaultColorGroup("focus", "tag:focus", "coral")),
+        )
+        scripts.client.gates["graph-query"] = queryGate
+
+        state.updateWholeVaultFilters(submittedFilters)
+        awaitTrue("the submitted query to be in flight") {
+            scripts.client.commands.count { it == "graph-query" } == 1
+        }
+        val editedFilters = submittedFilters.copy(
+            showTags = true,
+            colorGroups = listOf(submittedFilters.colorGroups.single().copy(visible = false)),
+        )
+        state.updateWholeVaultFilters(editedFilters)
+
+        queryGate.countDown()
+        awaitTrue("the submitted query to finish") { !state.wholeVaultQueryBusy }
+
+        assertEquals(editedFilters, state.wholeVaultFilters)
+        assertEquals(listOf("n1.md", "tag:research"), state.wholeVault?.nodes?.map { it.id })
+    }
+
+    @Test
+    fun `clearing search immediately restores the unfiltered picture and ignores stale replies`() {
+        val scripts = ScriptedEngine()
+        val staleQuery = CountDownLatch(1)
+        scripts.client.graphQueryReplies += graphQueryPayload(listOf("n0.md"))
+        scripts.client.graphQueryReplies += graphQueryPayload(listOf("n1.md"))
+        scripts.whole.results["graph-all"] = filterableGraphPayload()
+        scripts.whole.layouts += layoutAnswer(offset = 2, converged = true, points = points(2, 0.8f))
+        val state = state(scripts, newVaultDir())
+
+        state.openVault()
+        awaitIdle(state)
+        state.showWholeVault()
+        awaitWholeVault(state)
+        state.updateWholeVaultFilters(WholeVaultFilters(searchQuery = "line:valid"))
+        awaitTrue("the valid graph query to apply") {
+            !state.wholeVaultQueryBusy && state.wholeVaultQueryMatches.any { it.query == "line:valid" }
+        }
+        assertEquals(listOf("n0.md"), state.wholeVault?.nodes?.map { it.id })
+
+        scripts.client.gates["graph-query"] = staleQuery
+        state.updateWholeVaultFilters(WholeVaultFilters(searchQuery = "line:obsolete"))
+        awaitTrue("the obsolete query to be in flight") {
+            scripts.client.commands.count { it == "graph-query" } == 2
+        }
+        state.updateWholeVaultFilters(WholeVaultFilters())
+
+        assertFalse(state.wholeVaultQueryBusy)
+        assertEquals(emptyList(), state.wholeVaultQueryMatches)
+        assertEquals(listOf("n0.md", "n1.md"), state.wholeVault?.nodes?.map { it.id })
+        staleQuery.countDown()
+        awaitTrue("the obsolete response to finish") {
+            scripts.client.completedCommands.count { it == "graph-query" } == 2
+        }
+
+        assertEquals(emptyMap(), state.wholeVaultQueryErrors)
+        assertEquals(listOf("n0.md", "n1.md"), state.wholeVault?.nodes?.map { it.id })
+    }
+
+    @Test
+    fun `a failed main whole-vault query keeps the last valid picture`() {
+        val scripts = ScriptedEngine()
+        scripts.whole.results["graph-all"] = filterableGraphPayload()
+        scripts.whole.layouts += layoutAnswer(offset = 2, converged = true, points = points(2, 0.8f))
+        val state = state(scripts, newVaultDir())
+
+        state.openVault()
+        awaitIdle(state)
+        state.showWholeVault()
+        awaitWholeVault(state)
+        val validPicture = assertNotNull(state.wholeVault)
+        scripts.whole.failures["graph-all"] = EngineTransportException("refresh failed")
+
+        state.reloadWholeVault()
+        awaitWholeVault(state)
+
+        assertEquals(validPicture, state.wholeVault)
+        assertTrue(state.wholeVaultError.orEmpty().contains("refresh failed"))
+    }
+
+    @Test
+    fun `whole-vault timelapse pauses resets and completes without another layout`() {
+        val scripts = ScriptedEngine()
+        val clock = ManualGraphTimelapseClock()
+        scripts.whole.results["graph-all"] = filterableGraphPayload()
+        scripts.whole.layouts += layoutAnswer(offset = 2, converged = true, points = points(2, 0.8f))
+        val state = state(scripts, newVaultDir(), clock)
+
+        state.openVault()
+        awaitIdle(state)
+        state.showWholeVault()
+        awaitWholeVault(state)
+        val originalPositions = assertNotNull(state.wholeVault).nodes.associate { it.id to it.position }
+
+        state.playWholeVaultTimelapse()
+        assertTrue(state.wholeVaultTimelapsePlaying)
+        awaitTrue("the timelapse to start before revealing notes") { state.wholeVault?.isEmpty == true }
+        repeat(13) {
+            awaitTrue("timelapse to await its next frame") { clock.awaitingFrame }
+            clock.advanceFrame()
+        }
+        awaitTrue("the first timelapse note to appear") { state.wholeVaultTimelapseRevealCount == 1 }
+        assertEquals(listOf("n0.md"), state.wholeVault?.nodes?.map { it.id })
+
+        val pausedElapsed = state.wholeVaultTimelapseElapsedMillis
+        state.pauseWholeVaultTimelapse()
+        assertFalse(state.wholeVaultTimelapsePlaying)
+        assertEquals(pausedElapsed, state.wholeVaultTimelapseElapsedMillis)
+
+        state.playWholeVaultTimelapse()
+        repeat(12) {
+            awaitTrue("timelapse to await its next frame") { clock.awaitingFrame }
+            clock.advanceFrame()
+        }
+        awaitTrue("the timelapse to complete") { !state.wholeVaultTimelapsePlaying }
+        assertEquals(2, state.wholeVaultTimelapseRevealCount)
+        assertEquals(setOf(0, 1), state.wholeVaultTimelapseVisibleNoteIndices)
+        assertEquals(
+            originalPositions["n0.md"],
+            state.wholeVault?.nodes?.single { it.id == "n0.md" }?.position,
+        )
+        assertEquals(listOf("graph-all", "layout"), scripts.whole.commands)
+
+        state.resetWholeVaultTimelapse()
+        assertEquals(0, state.wholeVaultTimelapseRevealCount)
+        assertEquals(emptySet(), state.wholeVaultTimelapseVisibleNoteIndices)
+        awaitTrue("the reset picture to be empty") { state.wholeVault?.isEmpty == true }
     }
 
     @Test
@@ -235,7 +634,11 @@ class WholeVaultStateTest {
         assertTrue(picture.kinds.isNotEmpty())
     }
 
-    private fun state(scripts: ScriptedEngine, vault: Path): OnyxDesktopState =
+    private fun state(
+        scripts: ScriptedEngine,
+        vault: Path,
+        timelapseClock: GraphTimelapseClock = ManualGraphTimelapseClock(),
+    ): OnyxDesktopState =
         OnyxDesktopState(
             scope = scope,
             engine = object : EngineSessionFactory {
@@ -245,6 +648,7 @@ class WholeVaultStateTest {
                     if (scripts.wholeVaultTransport) scripts.whole else null
             },
             recent = InMemoryRecentVaultsStore(),
+            timelapseClock = timelapseClock,
         ).also { it.vaultPath = vault.toString() }
 
     private fun awaitIdle(state: OnyxDesktopState) {
@@ -441,9 +845,12 @@ private class ScriptedWholeVaultTransport : EngineTransport {
     val results = mutableMapOf<String, JsonObject>()
     val layouts = mutableListOf<JsonObject>()
     val layoutRequests = mutableListOf<JsonObject>()
+    val graphQueryReplies = mutableListOf<JsonObject>()
     val failures = mutableMapOf<String, EngineException>()
     val gates = mutableMapOf<String, CountDownLatch>()
-    val commands = mutableListOf<String>()
+    val commands = CopyOnWriteArrayList<String>()
+    val completedCommands = CopyOnWriteArrayList<String>()
+    val requests = mutableListOf<JsonObject>()
     var closeCount = 0
 
     override fun exchange(requestLine: String): String {
@@ -451,6 +858,7 @@ private class ScriptedWholeVaultTransport : EngineTransport {
         val command = request.getValue("cmd").jsonPrimitive.content
         val id = request.getValue("id")
         commands += command
+        requests += request
 
         gates.remove(command)?.await(10, TimeUnit.SECONDS)
         failures[command]?.let { throw it }
@@ -460,8 +868,12 @@ private class ScriptedWholeVaultTransport : EngineTransport {
                 layouts.removeFirstOrNull() ?: error("no scripted layout left for $command")
             }
 
+            "graph-query" -> graphQueryReplies.removeFirstOrNull() ?: results[command]
+                ?: error("no scripted result for $command")
+
             else -> results[command] ?: error("no scripted result for $command")
         }
+        completedCommands += command
         return buildJsonObject {
             put("id", id)
             put("ok", true)
@@ -471,5 +883,34 @@ private class ScriptedWholeVaultTransport : EngineTransport {
 
     override fun close() {
         closeCount++
+    }
+}
+
+private class ManualGraphTimelapseClock : GraphTimelapseClock {
+    private val frames = Channel<Unit>(Channel.UNLIMITED)
+
+    @Volatile
+    var awaitingFrame = false
+        private set
+
+    override suspend fun awaitNextFrame() {
+        awaitingFrame = true
+        try {
+            frames.receive()
+        } finally {
+            awaitingFrame = false
+        }
+    }
+
+    fun advanceFrame() {
+        check(frames.trySend(Unit).isSuccess)
+    }
+}
+
+private fun graphQueryPayload(vararg matches: List<String>): JsonObject = buildJsonObject {
+    putJsonArray("results") {
+        matches.forEach { paths ->
+            addJsonObject { putJsonArray("matches") { paths.forEach(::add) } }
+        }
     }
 }
