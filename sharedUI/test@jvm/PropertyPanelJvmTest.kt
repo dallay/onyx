@@ -36,6 +36,9 @@ class PropertyPanelJvmTest {
             PropertyType.List,
             propertyTypeOf(NotePropertyValue.Items(listOf(NotePropertyValue.Text("a")))),
         )
+        assertEquals(PropertyType.Date, propertyTypeOf(NotePropertyValue.Text("2024-02-29")))
+        assertEquals(PropertyType.Text, propertyTypeOf(NotePropertyValue.Text("2024-02-30")))
+        assertEquals(PropertyType.Text, propertyTypeOf(NotePropertyValue.Text("2024-2-9")))
         // A key the engine does not model and a nested mapping are Text and no editor at all.
         assertEquals(PropertyType.Text, propertyTypeOf(NotePropertyValue.Fields(emptyList())))
         assertEquals(PropertyType.Text, propertyTypeOf(NotePropertyValue.Empty))
@@ -109,6 +112,28 @@ class PropertyPanelJvmTest {
     }
 
     @Test
+    fun `staging a date row keeps a valid ISO date as text and refuses invalid dates`() {
+        assertEquals(
+            NotePropertySave.Value(JsonPrimitive("2024-03-01")),
+            stagedPropertyValue(PropertyType.Date, NotePropertyValue.Text("2024-02-29"), "2024-03-01"),
+        )
+        assertEquals(
+            NotePropertySave.Refused("A date property needs a valid date in YYYY-MM-DD format"),
+            stagedPropertyValue(PropertyType.Date, NotePropertyValue.Text("2024-02-29"), "2024-02-30"),
+        )
+        assertEquals(
+            NotePropertySave.Refused("A date property needs a valid date in YYYY-MM-DD format"),
+            stagedPropertyValue(PropertyType.Date, null, ""),
+        )
+    }
+
+    @Test
+    fun `date picker conversions preserve the selected calendar day in UTC`() {
+        assertEquals("2024-02-29", propertyDateToUtcMillis("2024-02-29")?.let(::propertyDateFromUtcMillis))
+        assertEquals(null, propertyDateToUtcMillis("2024-02-30"))
+    }
+
+    @Test
     fun `staging a list row keeps the items it did not touch`() {
         val original = NotePropertyValue.Items(
             listOf(NotePropertyValue.Text("saas"), NotePropertyValue.Number("2"), NotePropertyValue.Bool(true)),
@@ -147,6 +172,18 @@ class PropertyPanelJvmTest {
         assertEquals(
             NotePropertySave.Value(JsonPrimitive(true)),
             convertedPropertyValue(NotePropertyValue.Text("true"), PropertyType.Checkbox),
+        )
+        assertEquals(
+            NotePropertySave.Value(JsonPrimitive("2024-02-29")),
+            convertedPropertyValue(NotePropertyValue.Text("2024-02-29"), PropertyType.Date),
+        )
+        assertEquals(
+            NotePropertySave.Refused("A valid YYYY-MM-DD string is inferred as a Date property"),
+            convertedPropertyValue(NotePropertyValue.Text("2024-02-29"), PropertyType.Text),
+        )
+        assertEquals(
+            NotePropertySave.Refused("A date property needs a valid date in YYYY-MM-DD format"),
+            convertedPropertyValue(NotePropertyValue.Text("2024-02-30"), PropertyType.Date),
         )
         // Text → number: parsed, never guessed.
         val number = assertIs<NotePropertySave.Value>(

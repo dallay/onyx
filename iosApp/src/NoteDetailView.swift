@@ -143,6 +143,8 @@ struct NoteDetailView: View {
         }
 
         Divider()
+        NotePropertiesView(model: model, properties: document.properties)
+        Divider()
 
         if document.hasBody {
             // The blocks are the model's, parsed on the engine's queue and published when they

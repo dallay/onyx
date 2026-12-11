@@ -225,6 +225,11 @@ class OnyxClient(private val transport: EngineTransport) : AutoCloseable {
         json.decodeFromJsonElement(ShowResult.serializer(), result)
     }
 
+    /** Sets one property as a string and answers the note as it now reads. */
+    @Throws(EngineException::class)
+    fun setTextProperty(note: String, key: String, value: String): ShowResult =
+        setProperties(note, listOf(PropertyOperation.Set(key, JsonPrimitive(value))))
+
     /**
      * Creates a note with [title], an optional [type], optional [tags] and an optional [body].
      *

@@ -1377,6 +1377,52 @@ class OnyxDesktopStateJvmTest {
     }
 
     @Test
+    fun `adding a Date property requires a valid date and stages it as text`() {
+        val transport = propertiesTransport()
+        val state = state(transport, newVaultDir())
+        openAlpine(state)
+
+        state.beginPropertyAdd()
+        state.updatePropertyKeyDraft("published")
+        state.updatePropertyAddType(PropertyType.Date)
+        state.stageProperty()
+
+        assertEquals("A date property needs a valid date in YYYY-MM-DD format", state.propertyError)
+        assertTrue(state.propertyDrafts.isEmpty())
+        assertTrue("set-properties" !in transport.commands)
+
+        state.updatePropertyDraft("2024-02-30")
+        state.stageProperty()
+        assertEquals("A date property needs a valid date in YYYY-MM-DD format", state.propertyError)
+        assertTrue(state.propertyDrafts.isEmpty())
+
+        state.updatePropertyDraft("2024-02-29")
+        state.stageProperty()
+
+        assertNull(state.propertyError)
+        assertEquals(PropertyType.Date, propertyTypeOf(displayedRow(state, "published").value))
+        assertEquals(NotePropertyValue.Text("2024-02-29"), displayedRow(state, "published").value)
+        assertTrue("set-properties" !in transport.commands, "a staged date is sent only by Apply")
+
+        transport.results["set-properties"] = shownPayload(
+            source = FRONTMATTER + "\nBody text.\n",
+            frontmatter = buildJsonObject {
+                put("id", "alpine")
+                put("published", "2024-02-29")
+                put("title", "Alpine")
+            },
+        )
+        state.applyProperties()
+        awaitIdle(state)
+
+        val value = lastRequest(transport, "set-properties")
+            .getValue("ops").jsonArray.single().jsonObject.getValue("value").jsonPrimitive
+        assertEquals("2024-02-29", value.content)
+        assertTrue(value.isString, "a Date is stored as the ISO text understood by the engine")
+        assertEquals(NotePropertyValue.Text("2024-02-29"), propertyRow(state, "published").value)
+    }
+
+    @Test
     fun `removing a row that was only added drops it without sending anything`() {
         val transport = propertiesTransport()
         val state = state(transport, newVaultDir())
