@@ -29,6 +29,7 @@ regex = "1"
 tempfile = "3.27"
 uuid = { version = "1.29", features = ["v4"] }
 walkdir = "2.5"
+zip = { version = "=9.9.0", default-features = false, features = ["deflate"] }
 
 # The JNI entry points in `src/ffi.rs` are compiled only for Android, so no other target
 # builds this crate. The invocation API is not enabled: nothing here starts a JVM.

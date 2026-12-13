@@ -1,5 +1,9 @@
 package com.dallay.onyx
 
+import com.dallay.onyx.engine.uniqueZkPrefix
+import com.dallay.onyx.engine.NoteRef
+import com.dallay.onyx.engine.TreeEntry
+
 /**
  * The note body as a small document: the blocks of [parseMarkdown], in document order.
  *
@@ -8,10 +12,20 @@ package com.dallay.onyx
  */
 data class MarkdownDocument(val blocks: List<MarkdownBlock>)
 
+/** One top-level heading in document order, with the line a reading view can scroll to. */
+data class MarkdownOutlineHeading(val level: Int, val title: String, val line: Int)
+
+/** An embed resolved against the same note and attachment indexes used by Compose. */
+data class MarkdownEmbedTarget(val kind: String, val path: String, val title: String?, val blockId: String?)
+
 /** One block of a note body. */
 sealed interface MarkdownBlock {
-    /** An ATX heading with the [level] it was written at, 1 to 6. */
-    data class Heading(val level: Int, val spans: List<MarkdownSpan>) : MarkdownBlock
+    /** An ATX or Setext heading with the [level] it was written at and its source line. */
+    data class Heading(
+        val level: Int,
+        val spans: List<MarkdownSpan>,
+        val line: Int = -1,
+    ) : MarkdownBlock
 
     /** A run of body text, already joined into one line and ready for inline styles. */
     data class Paragraph(val spans: List<MarkdownSpan>) : MarkdownBlock
@@ -171,8 +185,8 @@ sealed interface MarkdownSpan {
  * Parses the Markdown of a note body into [MarkdownDocument].
  *
  * The parser is pure, allocation-light and dependency-free: it never throws, never drops input, and
- * handles only the subset the pane draws. Anything it does not model — setext headings, nested
- * lists, HTML, backslash escapes — stays in the text as it was written.
+ * handles only the subset the pane draws. Anything it does not model — nested lists, HTML,
+ * backslash escapes — stays in the text as it was written.
  *
  * A leading byte order mark is ignored and CRLF is folded to LF before anything else, so a note
  * written on Windows parses exactly like the same note written here.
@@ -180,10 +194,254 @@ sealed interface MarkdownSpan {
 fun parseMarkdown(source: String): MarkdownDocument =
     MarkdownDocument(parseBlocks(normalize(source)))
 
+/** Splits a note into read-only slides at horizontal `---` separators outside fenced code. */
+fun markdownSlides(source: String): List<String> {
+    val lines = normalize(source).split('\n')
+    val slides = mutableListOf<String>()
+    val current = mutableListOf<String>()
+    var fence: FenceMarker? = null
+
+    fun publishSlide() {
+        val slide = current.joinToString("\n").trim('\n')
+        if (slide.isNotBlank()) slides += slide
+        current.clear()
+    }
+
+    for (line in lines) {
+        val open = openingFence(line)
+        if (fence != null) {
+            current += line
+            if (closesFence(line, fence)) fence = null
+        } else if (open != null) {
+            current += line
+            fence = open
+        } else if (SLIDE_SEPARATOR.matches(line.trimEnd())) {
+            publishSlide()
+        } else {
+            current += line
+        }
+    }
+    publishSlide()
+    return slides
+}
+
+/** Returns the paragraph or block carrying `^id`, without the marker, outside fenced code. */
+fun markdownBlockSlice(source: String, id: String): String? {
+    val marker = "^${id.trim()}"
+    if (marker == "^" || marker.any(Char::isWhitespace)) return null
+    val lines = normalize(source).split('\n').toMutableList()
+    val matches = mutableListOf<Pair<Int, Boolean>>()
+    var fence: FenceMarker? = null
+    for (index in lines.indices) {
+        val line = lines[index]
+        val open = openingFence(line)
+        if (fence != null) {
+            if (closesFence(line, fence)) fence = null
+            continue
+        }
+        if (open != null) {
+            fence = open
+            continue
+        }
+        if (line.trim() == marker) {
+            matches += index to true
+        } else if (line.endsWith(marker) && line.length > marker.length &&
+            line[line.length - marker.length - 1].isWhitespace()
+        ) {
+            matches += index to false
+        }
+    }
+    if (matches.size != 1) return null
+
+    val (markerLine, ownLine) = matches.single()
+    val end = if (ownLine) {
+        var previous = markerLine - 1
+        while (previous >= 0 && lines[previous].isBlank()) previous -= 1
+        previous
+    } else {
+        lines[markerLine] = lines[markerLine].removeSuffix(marker).trimEnd()
+        markerLine
+    }
+    if (end < 0) return null
+    var start = end
+    while (start > 0 && lines[start - 1].isNotBlank() && !startsBlock(lines, start - 1)) start -= 1
+    return lines.subList(start, end + 1).joinToString("\n").trim('\n').takeIf(String::isNotBlank)
+}
+
+/** The outline headings in [document], excluding code and nested blocks. */
+fun markdownOutline(document: MarkdownDocument): List<MarkdownOutlineHeading> =
+    document.blocks.mapNotNull { block ->
+        (block as? MarkdownBlock.Heading)?.let { heading ->
+            MarkdownOutlineHeading(
+                level = heading.level,
+                title = spansText(heading.spans),
+                line = heading.line,
+            )
+        }
+    }
+
+/** Returns the parsed heading section, or `null` when the requested heading does not exist. */
+fun markdownSliceToSection(document: MarkdownDocument, heading: String): MarkdownDocument? {
+    val target = heading.trim().lowercase()
+    if (target.isEmpty() || markdownOutline(document).none { it.title.trim().lowercase() == target }) {
+        return null
+    }
+    return sliceToSection(document, heading)
+}
+
+/** Swift-facing wrappers for the slash-command editor contract. */
+fun markdownSlashCommandIds(query: String): List<String> = slashCommandIds(query)
+
+fun markdownSlashCommandTitle(id: String): String? = slashCommandTitle(id)
+
+fun markdownSlashCommandContext(
+    text: String,
+    selectionStart: Int,
+    selectionEnd: Int,
+): SlashCommandContext? = slashCommandContext(text, selectionStart, selectionEnd)
+
+fun markdownRemoveSlashCommandInput(text: String, context: SlashCommandContext): SlashCommandEdit? =
+    removeSlashCommandInput(text, context)
+
+fun markdownEditorFormatCommand(
+    text: String,
+    selectionStart: Int,
+    selectionLength: Int,
+    commandId: String,
+): EditorTextEdit? = editorFormatCommand(text, selectionStart, selectionLength, commandId)
+
+/** Swift-facing adapter for choosing a unique ZK filename from the notes currently in the vault. */
+fun markdownUniqueZkPrefix(prefix: String, existingPaths: List<String>): String =
+    uniqueZkPrefix(prefix, existingPaths.toSet())
+
+/** Swift-facing adapter for inserting a validated audio attachment link at a UTF-16 selection. */
+fun markdownAudioAttachmentEdit(
+    text: String,
+    selectionStart: Int,
+    selectionLength: Int,
+    path: String,
+): AudioAttachmentEdit? = audioAttachmentEdit(text, selectionStart, selectionLength, path)
+
+/** Swift-facing embed resolver that preserves Compose's note-first and ambiguity rules. */
+fun markdownResolveEmbedTarget(
+    entries: List<TreeEntry>,
+    notes: List<NoteRef>,
+    target: String,
+): MarkdownEmbedTarget? = when (val resolved = resolveEmbedTarget(entries, notes, target)) {
+    is EmbedTarget.Note -> MarkdownEmbedTarget("note", resolved.note.path, resolved.note.title, resolved.blockId)
+    is EmbedTarget.File -> MarkdownEmbedTarget("file", resolved.path, null, null)
+    null -> null
+}
+
+/** Whether an embed target is a remote URL that must remain a link instead of being fetched. */
+fun markdownIsRemoteEmbedTarget(target: String): Boolean = isRemoteEmbedTarget(target)
+
+/** The Compose embed depth/cycle decision encoded as a stable string for native hosts. */
+fun markdownTransclusionVerdict(chain: List<String>, targetPath: String): String =
+    when (transclusionVerdict(chain, targetPath)) {
+        TransclusionVerdict.Render -> "render"
+        TransclusionVerdict.Cycle -> "cycle"
+        TransclusionVerdict.TooDeep -> "too-deep"
+    }
+
+/**
+ * Moves the complete section at [fromLine] before [toLine] when moving up, or after the target
+ * section when moving down. Unknown lines and drops into the source section leave [source] intact.
+ */
+fun moveMarkdownSection(source: String, fromLine: Int, toLine: Int): String {
+    val headings = markdownOutline(parseMarkdown(source))
+    val moving = headings.firstOrNull { it.line == fromLine } ?: return source
+    val target = headings.firstOrNull { it.line == toLine } ?: return source
+    if (moving.line == target.line) return source
+
+    val movingEnd = headingSectionEnd(source, moving, headings)
+    val targetStart = sourceLineStart(source, target.line)
+    val movingStart = sourceLineStart(source, moving.line)
+    if (targetStart in movingStart until movingEnd) return source
+
+    val section = source.substring(movingStart, movingEnd)
+    return if (moving.line > target.line) {
+        val targetSection = source.substring(targetStart, movingStart)
+        val suffix = source.substring(movingEnd)
+        val targetContent = withoutTrailingBlankLines(targetSection, source)
+        source.substring(0, targetStart) +
+            withBlankLineAfter(section, source) +
+            if (suffix.isEmpty()) targetContent else withBlankLineAfter(targetContent, source) + suffix
+    } else {
+        val targetEnd = headingSectionEnd(source, target, headings)
+        val targetSection = source.substring(movingEnd, targetEnd)
+        val suffix = source.substring(targetEnd)
+        val movedSection = withoutTrailingBlankLines(section, source)
+        source.substring(0, movingStart) +
+            withBlankLineAfter(targetSection, source) +
+            if (suffix.isEmpty()) movedSection else withBlankLineAfter(movedSection, source) + suffix
+    }
+}
+
+private fun withBlankLineAfter(section: String, source: String): String {
+    val lineEnding = when {
+        source.contains("\r\n") -> "\r\n"
+        source.contains('\r') -> "\r"
+        else -> "\n"
+    }
+    return when {
+        section.endsWith(lineEnding + lineEnding) -> section
+        section.endsWith(lineEnding) -> section + lineEnding
+        else -> section + lineEnding + lineEnding
+    }
+}
+
+private fun withoutTrailingBlankLines(section: String, source: String): String {
+    val lineEnding = when {
+        source.contains("\r\n") -> "\r\n"
+        source.contains('\r') -> "\r"
+        else -> "\n"
+    }
+    var result = section
+    while (result.endsWith(lineEnding + lineEnding)) {
+        result = result.dropLast(lineEnding.length)
+    }
+    return result
+}
+
+private fun headingSectionEnd(
+    source: String,
+    heading: MarkdownOutlineHeading,
+    headings: List<MarkdownOutlineHeading>,
+): Int {
+    val next = headings.firstOrNull { it.line > heading.line && it.level <= heading.level }
+    return next?.let { sourceLineStart(source, it.line) } ?: source.length
+}
+
+private fun sourceLineStart(source: String, line: Int): Int {
+    if (line <= 0) return 0
+    var currentLine = 0
+    var index = 0
+    while (index < source.length && currentLine < line) {
+        when (source[index]) {
+            '\r' -> {
+                index += 1
+                if (index < source.length && source[index] == '\n') index += 1
+                currentLine += 1
+            }
+
+            '\n' -> {
+                index += 1
+                currentLine += 1
+            }
+
+            else -> index += 1
+        }
+    }
+    return index
+}
+
 private fun normalize(source: String): String =
     source.removePrefix("\uFEFF").replace("\r\n", "\n").replace('\r', '\n')
 
 private val HEADING = Regex("""^ {0,3}(#{1,6})(?:[ \t]+(.*))?$""")
+private val SETEXT_HEADING = Regex("""^ {0,3}(=+|-+)[ \t]*$""")
+private val SLIDE_SEPARATOR = Regex("""^ {0,3}-{3,}[ \t]*$""")
 private val THEMATIC_BREAK = Regex("""^ {0,3}(?:(?:\*[ \t]*){3,}|(?:-[ \t]*){3,}|(?:_[ \t]*){3,})$""")
 private val QUOTE_LINE = Regex("""^ {0,3}>[ \t]?(.*)$""")
 private val BULLET_ITEM = Regex("""^( *)[-*+][ \t]+(.*)$""")
@@ -237,9 +495,23 @@ private fun parseBlocks(text: String): List<MarkdownBlock> {
             blocks += MarkdownBlock.Heading(
                 level = heading.groupValues[1].length,
                 spans = parseInline(headingText(heading.groupValues[2])),
+                line = index,
             )
             index += 1
             continue
+        }
+
+        if (index + 1 < lines.size && line.isNotBlank()) {
+            val setext = SETEXT_HEADING.matchEntire(lines[index + 1].trimEnd())
+            if (setext != null) {
+                blocks += MarkdownBlock.Heading(
+                    level = if (setext.groupValues[1].startsWith('=')) 1 else 2,
+                    spans = parseInline(line.trim()),
+                    line = index,
+                )
+                index += 2
+                continue
+            }
         }
 
         if (THEMATIC_BREAK.matches(line)) {
@@ -469,6 +741,9 @@ private fun startsBlock(lines: List<String>, index: Int): Boolean {
     if (line.isBlank()) return true
     if (openingFence(line) != null) return true
     if (HEADING.matches(line)) return true
+    if (index + 1 < lines.size && line.isNotBlank() && SETEXT_HEADING.matches(lines[index + 1].trimEnd())) {
+        return true
+    }
     if (THEMATIC_BREAK.matches(line)) return true
     if (QUOTE_LINE.matches(line)) return true
     if (FOOTNOTE_DEFINITION.matches(line)) return true
@@ -535,20 +810,7 @@ private fun parseInline(text: String): List<MarkdownSpan> {
 
     var index = 0
     while (index < text.length) {
-        val parsed = when {
-            text[index] == '`' -> inlineCode(text, index)
-            text.startsWith("***", index) -> emphasis(text, index, '*', 3)
-            text.startsWith("**", index) -> emphasis(text, index, '*', 2)
-            text.startsWith("__", index) -> emphasis(text, index, '_', 2)
-            text[index] == '*' -> emphasis(text, index, '*', 1)
-            text[index] == '_' -> emphasis(text, index, '_', 1)
-            text.startsWith("![[", index) -> embed(text, index)
-            text.startsWith("[[", index) -> wikiLink(text, index)
-            text.startsWith("![", index) -> markdownImage(text, index)
-            text.startsWith("[^", index) -> footnoteRef(text, index)
-            text[index] == '[' -> plainLink(text, index)
-            else -> null
-        }
+        val parsed = markdownInlineAt(text, index)
         if (parsed == null) {
             literal.append(text[index])
             index += 1
@@ -561,6 +823,21 @@ private fun parseInline(text: String): List<MarkdownSpan> {
 
     flush()
     return spans
+}
+
+private fun markdownInlineAt(text: String, index: Int): Pair<MarkdownSpan, Int>? = when {
+    text[index] == '`' -> inlineCode(text, index)
+    text.startsWith("***", index) -> emphasis(text, index, '*', 3)
+    text.startsWith("**", index) -> emphasis(text, index, '*', 2)
+    text.startsWith("__", index) -> emphasis(text, index, '_', 2)
+    text[index] == '*' -> emphasis(text, index, '*', 1)
+    text[index] == '_' -> emphasis(text, index, '_', 1)
+    text.startsWith("![[", index) -> embed(text, index)
+    text.startsWith("[[", index) -> wikiLink(text, index)
+    text.startsWith("![", index) -> markdownImage(text, index)
+    text.startsWith("[^", index) -> footnoteRef(text, index)
+    text[index] == '[' -> plainLink(text, index)
+    else -> null
 }
 
 /** The run of [marker]s that starts at [start]. */
@@ -712,4 +989,282 @@ private fun markdownImage(text: String, start: Int): Pair<MarkdownSpan, Int>? {
     val target = text.substring(labelEnd + 2, targetEnd).trim()
     if (target.isEmpty()) return null
     return MarkdownSpan.Image(alt = alt, target = target) to (targetEnd + 1)
+}
+
+/** A half-open range in the Markdown source, measured in UTF-16 code units. */
+data class MarkdownEditorRange(val start: Int, val endExclusive: Int)
+
+/** The inline style an editor applies to one source range. */
+enum class MarkdownEditorStyle {
+    Strong,
+    Emphasis,
+    Code,
+    Link,
+}
+
+data class MarkdownEditorStyledRange(
+    val range: MarkdownEditorRange,
+    val style: MarkdownEditorStyle,
+) {
+    val styleName: String get() = style.name
+}
+
+/**
+ * The visible text and source mappings for one Markdown editor frame.
+ *
+ * The Markdown source remains the value the text field edits. These mappings translate its
+ * selection to and from [displayText], where inline syntax can be hidden without leaving gaps.
+ */
+class MarkdownEditorPresentation internal constructor(
+    val sourceText: String,
+    val displayText: String,
+    val styledRanges: List<MarkdownEditorStyledRange>,
+    val hiddenSyntax: List<MarkdownEditorRange>,
+    private val sourceToDisplayOffsets: IntArray,
+    private val displayToSourceOffsets: IntArray,
+) {
+    fun sourceOffsetToDisplay(offset: Int): Int = sourceToDisplayOffsets[offset.coerceIn(0, sourceToDisplayOffsets.lastIndex)]
+
+    fun displayOffsetToSource(offset: Int): Int = displayToSourceOffsets[offset.coerceIn(0, displayToSourceOffsets.lastIndex)]
+}
+
+private data class MarkdownEditorMarkup(
+    val sourceRange: MarkdownEditorRange,
+    val syntaxRanges: List<MarkdownEditorRange>,
+    val styledRanges: List<MarkdownEditorStyledRange>,
+)
+
+/**
+ * Builds one editor presentation without changing [source]. Selection offsets and returned ranges
+ * use UTF-16 code units so they match Compose and `NSRange` on iOS.
+ */
+fun markdownEditorPresentation(
+    source: String,
+    selectionStart: Int,
+    selectionEndExclusive: Int,
+    livePreview: Boolean = true,
+): MarkdownEditorPresentation {
+    val first = selectionStart.coerceIn(0, source.length)
+    val last = selectionEndExclusive.coerceIn(0, source.length)
+    val selection = MarkdownEditorRange(minOf(first, last), maxOf(first, last))
+    val markups = if (livePreview) markdownEditorMarkups(source) else emptyList()
+    val hiddenMarkups = markups.filterNot { selectionTouches(it.sourceRange, selection) }
+    val hiddenSyntax = hiddenMarkups
+        .flatMap { it.syntaxRanges }
+        .filter { it.start < it.endExclusive }
+        .distinct()
+        .sortedWith(compareBy<MarkdownEditorRange> { it.start }.thenBy { it.endExclusive })
+
+    val hidden = BooleanArray(source.length)
+    val leadingSyntax = BooleanArray(source.length)
+    val trailingSyntax = BooleanArray(source.length)
+    for (markup in hiddenMarkups) {
+        markup.syntaxRanges.forEachIndexed { syntaxIndex, range ->
+            for (index in range.start.coerceIn(0, source.length) until range.endExclusive.coerceIn(0, source.length)) {
+                hidden[index] = true
+                if (syntaxIndex == 0) leadingSyntax[index] = true else trailingSyntax[index] = true
+            }
+        }
+    }
+
+    val sourceToDisplay = IntArray(source.length + 1)
+    val displayToSource = mutableListOf(0)
+    val display = StringBuilder(source.length)
+    var displayOffset = 0
+    var trailingSyntaxAtBoundary = false
+    for (sourceOffset in source.indices) {
+        sourceToDisplay[sourceOffset] = displayOffset
+        if (hidden[sourceOffset]) {
+            if (leadingSyntax[sourceOffset]) displayToSource[displayOffset] = sourceOffset + 1
+            if (trailingSyntax[sourceOffset]) trailingSyntaxAtBoundary = true
+            sourceToDisplay[sourceOffset + 1] = displayOffset
+        } else {
+            if (!trailingSyntaxAtBoundary && displayToSource[displayOffset] < sourceOffset) {
+                displayToSource[displayOffset] = sourceOffset
+            }
+            trailingSyntaxAtBoundary = false
+            display.append(source[sourceOffset])
+            displayOffset += 1
+            sourceToDisplay[sourceOffset + 1] = displayOffset
+            if (displayToSource.size == displayOffset) {
+                displayToSource += sourceOffset + 1
+            } else {
+                displayToSource[displayOffset] = sourceOffset + 1
+            }
+        }
+    }
+
+    return MarkdownEditorPresentation(
+        sourceText = source,
+        displayText = display.toString(),
+        styledRanges = markups.flatMap { it.styledRanges },
+        hiddenSyntax = hiddenSyntax,
+        sourceToDisplayOffsets = sourceToDisplay,
+        displayToSourceOffsets = displayToSource.toIntArray(),
+    )
+}
+
+private fun selectionTouches(
+    markup: MarkdownEditorRange,
+    selection: MarkdownEditorRange,
+): Boolean = if (selection.start == selection.endExclusive) {
+    selection.start in markup.start..markup.endExclusive
+} else {
+    selection.start < markup.endExclusive && selection.endExclusive > markup.start
+}
+
+private fun markdownEditorMarkups(source: String): List<MarkdownEditorMarkup> {
+    val markups = mutableListOf<MarkdownEditorMarkup>()
+    var lineStart = 0
+    var fence: FenceMarker? = null
+    while (lineStart < source.length) {
+        var lineEnd = lineStart
+        while (lineEnd < source.length && source[lineEnd] != '\n' && source[lineEnd] != '\r') lineEnd += 1
+        val line = source.substring(lineStart, lineEnd)
+        if (fence != null) {
+            if (closesFence(line, fence)) fence = null
+        } else {
+            val opening = openingFence(line)
+            if (opening != null) {
+                fence = opening
+            } else {
+                markdownEditorInlineMarkups(line, lineStart, markups)
+            }
+        }
+        if (lineEnd == source.length) break
+        lineStart = if (source[lineEnd] == '\r' && lineEnd + 1 < source.length && source[lineEnd + 1] == '\n') {
+            lineEnd + 2
+        } else {
+            lineEnd + 1
+        }
+    }
+    return markups
+}
+
+private fun markdownEditorInlineMarkups(
+    text: String,
+    sourceOffset: Int,
+    markups: MutableList<MarkdownEditorMarkup>,
+    depth: Int = 0,
+) {
+    if (depth > 32) return
+    var index = 0
+    while (index < text.length) {
+        val parsed = markdownInlineAt(text, index)
+        if (parsed == null || parsed.second <= index) {
+            index += 1
+            continue
+        }
+
+        val span = parsed.first
+        val end = parsed.second
+        val sourceStart = sourceOffset + index
+        val sourceEnd = sourceOffset + end
+        val markup = when (span) {
+            is MarkdownSpan.Strong -> {
+                val delimiterLength = if (text.startsWith("***", index)) 3 else 2
+                val contentStart = index + delimiterLength
+                val contentEnd = end - delimiterLength
+                val contentRange = MarkdownEditorRange(sourceOffset + contentStart, sourceOffset + contentEnd)
+                MarkdownEditorMarkup(
+                    sourceRange = MarkdownEditorRange(sourceStart, sourceEnd),
+                    syntaxRanges = listOf(
+                        MarkdownEditorRange(sourceStart, sourceOffset + contentStart),
+                        MarkdownEditorRange(sourceOffset + contentEnd, sourceEnd),
+                    ),
+                    styledRanges = buildList {
+                        add(MarkdownEditorStyledRange(contentRange, MarkdownEditorStyle.Strong))
+                        if (delimiterLength == 3) add(MarkdownEditorStyledRange(contentRange, MarkdownEditorStyle.Emphasis))
+                    },
+                ).also {
+                    markdownEditorInlineMarkups(text.substring(contentStart, contentEnd), sourceOffset + contentStart, markups, depth + 1)
+                }
+            }
+
+            is MarkdownSpan.Emphasis -> {
+                val contentStart = index + 1
+                val contentEnd = end - 1
+                val contentRange = MarkdownEditorRange(sourceOffset + contentStart, sourceOffset + contentEnd)
+                MarkdownEditorMarkup(
+                    sourceRange = MarkdownEditorRange(sourceStart, sourceEnd),
+                    syntaxRanges = listOf(
+                        MarkdownEditorRange(sourceStart, sourceOffset + contentStart),
+                        MarkdownEditorRange(sourceOffset + contentEnd, sourceEnd),
+                    ),
+                    styledRanges = listOf(MarkdownEditorStyledRange(contentRange, MarkdownEditorStyle.Emphasis)),
+                ).also {
+                    markdownEditorInlineMarkups(text.substring(contentStart, contentEnd), sourceOffset + contentStart, markups, depth + 1)
+                }
+            }
+
+            is MarkdownSpan.Code -> {
+                val delimiterLength = runLength(text, index, '`')
+                val contentRange = MarkdownEditorRange(sourceStart + delimiterLength, sourceEnd - delimiterLength)
+                MarkdownEditorMarkup(
+                    sourceRange = MarkdownEditorRange(sourceStart, sourceEnd),
+                    syntaxRanges = listOf(
+                        MarkdownEditorRange(sourceStart, contentRange.start),
+                        MarkdownEditorRange(contentRange.endExclusive, sourceEnd),
+                    ),
+                    styledRanges = listOf(MarkdownEditorStyledRange(contentRange, MarkdownEditorStyle.Code)),
+                )
+            }
+
+            is MarkdownSpan.Link -> {
+                val labelEnd = text.indexOf(']', index + 1)
+                val contentRange = MarkdownEditorRange(sourceOffset + index + 1, sourceOffset + labelEnd)
+                MarkdownEditorMarkup(
+                    sourceRange = MarkdownEditorRange(sourceStart, sourceEnd),
+                    syntaxRanges = listOf(
+                        MarkdownEditorRange(sourceStart, contentRange.start),
+                        MarkdownEditorRange(contentRange.endExclusive, sourceEnd),
+                    ),
+                    styledRanges = listOf(MarkdownEditorStyledRange(contentRange, MarkdownEditorStyle.Link)),
+                )
+            }
+
+            is MarkdownSpan.WikiLink -> {
+                val close = end - 2
+                val bar = text.indexOf('|', index + 2).takeIf { it in (index + 2) until close }
+                val targetStart = index + 2
+                val targetEnd = bar ?: close
+                val labelStart = bar?.plus(1) ?: targetStart
+                val targetRange = trimmedMarkdownRange(text, targetStart, targetEnd)
+                val labelRange = trimmedMarkdownRange(text, labelStart, close)
+                val contentRange = if (labelRange.start == labelRange.endExclusive) targetRange else labelRange
+                MarkdownEditorMarkup(
+                    sourceRange = MarkdownEditorRange(sourceStart, sourceEnd),
+                    syntaxRanges = listOf(
+                        MarkdownEditorRange(sourceStart, contentRange.start),
+                        MarkdownEditorRange(contentRange.endExclusive, sourceEnd),
+                    ),
+                    styledRanges = listOf(MarkdownEditorStyledRange(contentRange, MarkdownEditorStyle.Link)),
+                )
+            }
+
+            is MarkdownSpan.FootnoteRef -> {
+                val contentRange = MarkdownEditorRange(sourceStart + 2, sourceEnd - 1)
+                MarkdownEditorMarkup(
+                    sourceRange = MarkdownEditorRange(sourceStart, sourceEnd),
+                    syntaxRanges = listOf(
+                        MarkdownEditorRange(sourceStart, contentRange.start),
+                        MarkdownEditorRange(contentRange.endExclusive, sourceEnd),
+                    ),
+                    styledRanges = listOf(MarkdownEditorStyledRange(contentRange, MarkdownEditorStyle.Link)),
+                )
+            }
+
+            else -> null
+        }
+        if (markup != null) markups += markup
+        index = end
+    }
+}
+
+private fun trimmedMarkdownRange(text: String, start: Int, end: Int): MarkdownEditorRange {
+    var first = start
+    var last = end
+    while (first < last && text[first].isWhitespace()) first += 1
+    while (last > first && text[last - 1].isWhitespace()) last -= 1
+    return MarkdownEditorRange(first, last)
 }

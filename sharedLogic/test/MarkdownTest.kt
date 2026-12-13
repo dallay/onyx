@@ -25,15 +25,76 @@ class MarkdownTest {
 
         assertEquals(
             listOf(
-                MarkdownBlock.Heading(1, listOf(MarkdownSpan.Text("One"))),
-                MarkdownBlock.Heading(2, listOf(MarkdownSpan.Text("Two"))),
-                MarkdownBlock.Heading(3, listOf(MarkdownSpan.Text("Three"))),
-                MarkdownBlock.Heading(4, listOf(MarkdownSpan.Text("Four"))),
-                MarkdownBlock.Heading(5, listOf(MarkdownSpan.Text("Five"))),
-                MarkdownBlock.Heading(6, listOf(MarkdownSpan.Text("Six"))),
+                MarkdownBlock.Heading(1, listOf(MarkdownSpan.Text("One")), line = 0),
+                MarkdownBlock.Heading(2, listOf(MarkdownSpan.Text("Two")), line = 1),
+                MarkdownBlock.Heading(3, listOf(MarkdownSpan.Text("Three")), line = 2),
+                MarkdownBlock.Heading(4, listOf(MarkdownSpan.Text("Four")), line = 3),
+                MarkdownBlock.Heading(5, listOf(MarkdownSpan.Text("Five")), line = 4),
+                MarkdownBlock.Heading(6, listOf(MarkdownSpan.Text("Six")), line = 5),
             ),
             document.blocks,
         )
+    }
+
+    @Test
+    fun `setext headings parse as level one and two headings`() {
+        val document = parseMarkdown("Intro\n\nFirst section\n---\n\nSecond section\n===\n")
+
+        assertEquals(
+            listOf(
+                MarkdownBlock.Paragraph(listOf(MarkdownSpan.Text("Intro"))),
+                MarkdownBlock.Heading(2, listOf(MarkdownSpan.Text("First section")), line = 2),
+                MarkdownBlock.Heading(1, listOf(MarkdownSpan.Text("Second section")), line = 5),
+            ),
+            document.blocks,
+        )
+    }
+
+    @Test
+    fun `outline headings keep source lines and exclude headings in code`() {
+        val document = parseMarkdown(
+            "Intro\n\n# Alpha **bold**\n\nBeta\n---\n\n```md\n# Not a heading\n```\n",
+        )
+
+        assertEquals(
+            listOf(
+                MarkdownOutlineHeading(level = 1, title = "Alpha bold", line = 2),
+                MarkdownOutlineHeading(level = 2, title = "Beta", line = 4),
+            ),
+            markdownOutline(document),
+        )
+    }
+
+    @Test
+    fun `moving an outline heading moves its complete section and preserves other text`() {
+        val source =
+            "# Alpha\nAlpha body.\n\n## Child\nChild body.\n\n# Beta\nBeta body.\n\n# Gamma\nGamma body.\n"
+
+        assertEquals(
+            "# Beta\nBeta body.\n\n# Alpha\nAlpha body.\n\n## Child\nChild body.\n\n# Gamma\nGamma body.\n",
+            moveMarkdownSection(source, fromLine = 0, toLine = 6),
+        )
+        assertEquals(
+            "# Alpha\nAlpha body.\n\n## Child\nChild body.\n\n# Gamma\nGamma body.\n\n# Beta\nBeta body.\n",
+            moveMarkdownSection(source, fromLine = 9, toLine = 6),
+        )
+        assertEquals(source, moveMarkdownSection(source, fromLine = 0, toLine = 3))
+    }
+
+    @Test
+    fun `slides split on horizontal rules but ignore rules inside fenced code`() {
+        val source =
+            "# First\nFirst slide.\n---\n\n# Second\n```md\n---\n```\n---\n# Third\nThird slide.\n"
+
+        assertEquals(
+            listOf(
+                "# First\nFirst slide.",
+                "# Second\n```md\n---\n```",
+                "# Third\nThird slide.",
+            ),
+            markdownSlides(source),
+        )
+        assertEquals(emptyList(), markdownSlides("---\n\n---\n"))
     }
 
     @Test
@@ -506,9 +567,9 @@ class MarkdownTest {
         assertEquals(
             MarkdownDocument(
                 listOf(
-                    MarkdownBlock.Heading(2, listOf(MarkdownSpan.Text("Alpha"))),
+                    MarkdownBlock.Heading(2, listOf(MarkdownSpan.Text("Alpha")), line = 4),
                     MarkdownBlock.Paragraph(listOf(MarkdownSpan.Text("Alpha text."))),
-                    MarkdownBlock.Heading(3, listOf(MarkdownSpan.Text("Deep"))),
+                    MarkdownBlock.Heading(3, listOf(MarkdownSpan.Text("Deep")), line = 8),
                     MarkdownBlock.Paragraph(listOf(MarkdownSpan.Text("Deep text."))),
                 ),
             ),
@@ -523,7 +584,7 @@ class MarkdownTest {
         assertEquals(
             MarkdownDocument(
                 listOf(
-                    MarkdownBlock.Heading(2, listOf(MarkdownSpan.Text("Deep Work"))),
+                    MarkdownBlock.Heading(2, listOf(MarkdownSpan.Text("Deep Work")), line = 0),
                     MarkdownBlock.Paragraph(listOf(MarkdownSpan.Text("The text."))),
                 ),
             ),

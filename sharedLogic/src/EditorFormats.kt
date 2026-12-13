@@ -28,6 +28,13 @@ data class EditorEdit(
     val selection: IntRange,
 )
 
+/** A format edit with a UTF-16 selection range for native editor bridges. */
+data class EditorTextEdit(
+    val text: String,
+    val selectionStart: Int,
+    val selectionLength: Int,
+)
+
 /** One format command: the pure edit it applies to a draft text and selection. */
 typealias EditorFormat = (text: String, selection: IntRange) -> EditorEdit
 
@@ -132,6 +139,45 @@ fun heading6(text: String, selection: IntRange): EditorEdit = applyHeading(text,
 
 /** Removes the heading prefix from every line the selection touches. */
 fun removeHeading(text: String, selection: IntRange): EditorEdit = applyHeading(text, selection, null)
+
+/** Applies one slash-command format id to a UTF-16 selection, or returns `null` when unsupported. */
+fun editorFormatCommand(
+    text: String,
+    selectionStart: Int,
+    selectionLength: Int,
+    commandId: String,
+): EditorTextEdit? {
+    val start = selectionStart.coerceIn(0, text.length)
+    val length = selectionLength.coerceIn(0, text.length - start)
+    val selection = if (length == 0) start..start else start until start + length
+    val edit = when (commandId) {
+        "editor.bold" -> toggleBold(text, selection)
+        "editor.italic" -> toggleItalic(text, selection)
+        "editor.strikethrough" -> toggleStrikethrough(text, selection)
+        "editor.highlight" -> toggleHighlight(text, selection)
+        "editor.inline-code" -> toggleInlineCode(text, selection)
+        "editor.wikilink" -> toggleWikiLink(text, selection)
+        "editor.markdown-link" -> toggleMarkdownLink(text, selection)
+        "editor.blockquote" -> toggleBlockquote(text, selection)
+        "editor.bullet-list" -> toggleBulletList(text, selection)
+        "editor.numbered-list" -> toggleNumberedList(text, selection)
+        "editor.task-checkbox" -> toggleTaskCheckbox(text, selection)
+        "editor.heading-1" -> heading1(text, selection)
+        "editor.heading-2" -> heading2(text, selection)
+        "editor.heading-3" -> heading3(text, selection)
+        "editor.heading-4" -> heading4(text, selection)
+        "editor.heading-5" -> heading5(text, selection)
+        "editor.heading-6" -> heading6(text, selection)
+        "editor.remove-heading" -> removeHeading(text, selection)
+        else -> return null
+    }
+    val resultLength = if (edit.selection.first == edit.selection.last) {
+        0
+    } else {
+        edit.selection.last - edit.selection.first + 1
+    }
+    return EditorTextEdit(edit.text, edit.selection.first, resultLength)
+}
 
 /**
  * Applies the heading [level] — `1`–`6`, or `null` to remove the heading — to every line the

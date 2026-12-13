@@ -96,7 +96,7 @@ class OnyxDesktopStateJvmTest {
         state.select(ALPINE)
         awaitIdle(state)
 
-        assertEquals(listOf("list", "tree", "show", "backlinks"), transport.commands)
+        assertEquals(listOf("list", "tree", "show", "backlinks", "unlinked-mentions"), transport.commands)
         assertEquals(ALPINE, state.selected)
         assertEquals(FRONTMATTER + "\nBody text.\n", state.note?.source)
         assertEquals("Body text.\n", noteBody(state.note?.source.orEmpty()))
@@ -119,6 +119,48 @@ class OnyxDesktopStateJvmTest {
 
         assertEquals(listOf(Backlink(BOREAL, "LINKS")), state.backlinks)
         assertNull(state.backlinksError)
+    }
+
+    @Test
+    fun `the selected note loads unlinked mentions separately from backlinks`() {
+        val transport = ScriptedTransport()
+        transport.results["list"] = notesPayload(ALPINE, BOREAL)
+        transport.results["show"] = shownPayload(source = FRONTMATTER + "\nBody text.\n")
+        transport.results["backlinks"] = backlinksPayload(BOREAL)
+        transport.results["unlinked-mentions"] = unlinkedMentionsPayload(BOREAL to "Alpine")
+        val state = state(transport, newVaultDir())
+
+        state.openVault()
+        awaitIdle(state)
+        state.select(ALPINE)
+        awaitIdle(state)
+
+        assertEquals("unlinked-mentions", transport.commands.last())
+        assertEquals(listOf("boreal.md"), state.unlinkedMentions.map { it.source.path })
+        assertEquals(listOf("Alpine"), state.unlinkedMentions.map { it.term })
+        assertEquals(listOf(Backlink(BOREAL, "LINKS")), state.backlinks)
+        assertNull(state.unlinkedMentionsError)
+        assertFalse(state.unlinkedMentionsBusy)
+    }
+
+    @Test
+    fun `an unlinked mentions failure does not hide backlinks`() {
+        val transport = ScriptedTransport()
+        transport.results["list"] = notesPayload(ALPINE, BOREAL)
+        transport.results["show"] = shownPayload(source = FRONTMATTER + "\nBody text.\n")
+        transport.results["backlinks"] = backlinksPayload(BOREAL)
+        transport.rejected["unlinked-mentions"] = "Scan unavailable"
+        val state = state(transport, newVaultDir())
+
+        state.openVault()
+        awaitIdle(state)
+        state.select(ALPINE)
+        awaitIdle(state)
+
+        assertEquals(listOf(Backlink(BOREAL, "LINKS")), state.backlinks)
+        assertNull(state.backlinksError)
+        assertEquals("The engine rejected unlinked-mentions: Scan unavailable", state.unlinkedMentionsError)
+        assertFalse(state.unlinkedMentionsBusy)
     }
 
     @Test
@@ -183,14 +225,20 @@ class OnyxDesktopStateJvmTest {
         awaitIdle(state)
         state.select(ALPINE)
         awaitIdle(state)
-        assertEquals(listOf("list", "tree", "show", "backlinks"), transport.commands)
+        assertEquals(listOf("list", "tree", "show", "backlinks", "unlinked-mentions"), transport.commands)
 
         // The file changed on disk, so the same query has a different answer.
         transport.results["show"] = shownPayload(source = FRONTMATTER + "\nA new body, written outside the app.\n")
         state.select(ALPINE)
         awaitIdle(state)
 
-        assertEquals(listOf("list", "tree", "show", "backlinks", "show", "backlinks"), transport.commands)
+        assertEquals(
+            listOf(
+                "list", "tree", "show", "backlinks", "unlinked-mentions",
+                "show", "backlinks", "unlinked-mentions",
+            ),
+            transport.commands,
+        )
         assertEquals("A new body, written outside the app.\n", noteBody(state.note?.source.orEmpty()))
         assertEquals(ALPINE, state.selected)
     }
@@ -215,7 +263,10 @@ class OnyxDesktopStateJvmTest {
         awaitIdle(state)
 
         assertEquals(
-            listOf("list", "tree", "show", "backlinks", "list", "tree", "show", "backlinks"),
+            listOf(
+                "list", "tree", "show", "backlinks", "unlinked-mentions",
+                "list", "tree", "show", "backlinks", "unlinked-mentions",
+            ),
             transport.commands,
         )
         assertEquals(listOf(ALPINE, BOREAL), state.notes)
@@ -258,7 +309,7 @@ class OnyxDesktopStateJvmTest {
         assertFalse(state.draft.contains("---"), state.draft)
         assertFalse(state.draft.contains("id: alpine"), state.draft)
         // Seeding is local: no request is sent to open the editor.
-        assertEquals(listOf("list", "tree", "show", "backlinks"), transport.commands)
+        assertEquals(listOf("list", "tree", "show", "backlinks", "unlinked-mentions"), transport.commands)
     }
 
     @Test
@@ -280,7 +331,7 @@ class OnyxDesktopStateJvmTest {
         assertFalse(state.editing)
         assertEquals("", state.draft)
         assertEquals(FRONTMATTER + "\nBody text.\n", state.note?.source)
-        assertEquals(listOf("list", "tree", "show", "backlinks"), transport.commands)
+        assertEquals(listOf("list", "tree", "show", "backlinks", "unlinked-mentions"), transport.commands)
         assertNull(state.error)
     }
 
@@ -302,7 +353,10 @@ class OnyxDesktopStateJvmTest {
         state.save()
         awaitIdle(state)
 
-        assertEquals(listOf("list", "tree", "show", "backlinks", "set-body"), transport.commands)
+        assertEquals(
+            listOf("list", "tree", "show", "backlinks", "unlinked-mentions", "set-body"),
+            transport.commands,
+        )
         val request = transport.sent.last()
         assertEquals("Alpine", request.getValue("note").jsonPrimitive.content)
         assertEquals("Saved body.\n", request.getValue("body").jsonPrimitive.content)
@@ -359,7 +413,7 @@ class OnyxDesktopStateJvmTest {
         assertTrue(state.editing)
         assertEquals("Half-written body.\n", state.draft)
         // Nothing was asked of the engine, so the file behind the editor did not move on.
-        assertEquals(listOf("list", "tree", "show", "backlinks"), transport.commands)
+        assertEquals(listOf("list", "tree", "show", "backlinks", "unlinked-mentions"), transport.commands)
     }
 
     @Test
@@ -405,7 +459,7 @@ class OnyxDesktopStateJvmTest {
         assertTrue(state.editing)
         assertEquals("Half-written body.\n", state.draft)
         assertEquals("Save or cancel the body of Alpine before opening another vault.", state.error)
-        assertEquals(listOf("list", "tree", "show", "backlinks"), transport.commands)
+        assertEquals(listOf("list", "tree", "show", "backlinks", "unlinked-mentions"), transport.commands)
     }
 
     @Test
@@ -879,7 +933,9 @@ class OnyxDesktopStateJvmTest {
         assertEquals(0, state.activeTabIndex)
         assertEquals(
             listOf(
-                "list", "tree", "show", "backlinks", "show", "backlinks", "show", "backlinks",
+                "list", "tree", "show", "backlinks", "unlinked-mentions",
+                "show", "backlinks", "unlinked-mentions",
+                "show", "backlinks", "unlinked-mentions",
             ),
             transport.commands,
         )
@@ -2795,6 +2851,18 @@ internal fun backlinksPayload(vararg sources: NoteRef): JsonObject = buildJsonOb
             addJsonObject {
                 put("source", noteJson(source))
                 put("predicate", "LINKS")
+            }
+        }
+    }
+    putJsonArray("warnings") {}
+}
+
+internal fun unlinkedMentionsPayload(vararg mentions: Pair<NoteRef, String>): JsonObject = buildJsonObject {
+    putJsonArray("mentions") {
+        mentions.forEach { (source, term) ->
+            addJsonObject {
+                put("source", noteJson(source))
+                put("term", term)
             }
         }
     }

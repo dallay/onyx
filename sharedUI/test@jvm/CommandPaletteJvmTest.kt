@@ -75,6 +75,7 @@ class CommandPaletteJvmTest {
     fun `no editor command is available while the editor is closed`() {
         val context = PaletteContext(
             vaultOpen = true,
+            hasNotes = true,
             editing = false,
             hasSelection = true,
             hasNote = true,
@@ -93,6 +94,7 @@ class CommandPaletteJvmTest {
     fun `every editor command is available while editing`() {
         val context = PaletteContext(
             vaultOpen = true,
+            hasNotes = true,
             editing = true,
             hasSelection = true,
             hasNote = true,
@@ -112,9 +114,14 @@ class CommandPaletteJvmTest {
             "editor.heading-1",
             "editor.heading-2",
             "editor.heading-3",
+            "editor.heading-4",
+            "editor.heading-5",
+            "editor.heading-6",
+            "editor.remove-heading",
             "editor.blockquote",
             "editor.bullet-list",
             "editor.numbered-list",
+            "editor.task-checkbox",
             "editor.markdown-link",
             "editor.wikilink",
         )
@@ -126,6 +133,7 @@ class CommandPaletteJvmTest {
     fun `file commands need a vault open`() {
         val context = PaletteContext(
             vaultOpen = false,
+            hasNotes = false,
             editing = false,
             hasSelection = false,
             hasNote = false,
@@ -139,6 +147,24 @@ class CommandPaletteJvmTest {
     }
 
     @Test
+    fun `the random note command is available only when the vault contains notes`() {
+        val command = commandPaletteSpecs().first { it.id == "note.random" }
+        assertEquals("Open random note", command.title)
+
+        val open = PaletteContext(
+            vaultOpen = true,
+            hasNotes = true,
+            editing = false,
+            hasSelection = false,
+            hasNote = false,
+            showingGraph = false,
+            hasTabs = false,
+        )
+        assertTrue(command.available(open))
+        assertFalse(command.available(open.copy(hasNotes = false)))
+    }
+
+    @Test
     fun `ids are unique, so one command cannot shadow another`() {
         val ids = commandPaletteSpecs().map { it.id }
         assertEquals(ids.distinct().size, ids.size)
@@ -148,6 +174,7 @@ class CommandPaletteJvmTest {
     fun `switching vaults is listed with a vault open and not while editing`() {
         val open = PaletteContext(
             vaultOpen = true,
+            hasNotes = true,
             editing = false,
             hasSelection = false,
             hasNote = false,
@@ -181,6 +208,42 @@ class CommandPaletteJvmTest {
         assertTrue(titles.contains("New note"), "missing New note in $titles")
         assertTrue(titles.contains("Open command palette"), "missing the palette itself in $titles")
         assertFalse(titles.contains("Toggle bold"), "editor command while not editing: $titles")
+    }
+
+    @Test
+    fun `running Open random note selects a vault note and closes the palette`() {
+        val state = openVaultState()
+        state.openCommandPalette()
+        state.updateCommandPaletteQuery("Open random note")
+
+        assertEquals(listOf("Open random note"), state.commandPaletteResults().map { it.spec.title })
+
+        state.runCommandPaletteSelection()
+        awaitIdle(state)
+
+        assertEquals(NOTE.path, state.selected?.path)
+        assertEquals(listOf(NOTE.path), state.tabs.map { it.path })
+        assertFalse(state.commandPaletteOpen)
+    }
+
+    @Test
+    fun `random note selection does nothing and does not request an index for an empty vault`() {
+        val state = openVaultState(hasNotes = false)
+        var indexRequested = false
+
+        state.openRandomNote { indexRequested = true; 0 }
+
+        assertFalse(indexRequested)
+        assertNull(state.selected)
+        assertTrue(state.tabs.isEmpty())
+    }
+
+    @Test
+    fun `the random note command is hidden when the open vault has no notes`() {
+        val state = openVaultState(hasNotes = false)
+        state.openCommandPalette()
+
+        assertFalse(state.commandPaletteResults().any { it.spec.title == "Open random note" })
     }
 
     @Test
@@ -301,13 +364,13 @@ class CommandPaletteJvmTest {
     // -- Fixtures -----------------------------------------------------------------------------
 
     /** A state with no vault opened. */
-    private fun state(): OnyxDesktopState =
-        OnyxDesktopState(scope, EngineSessionFactory { OnyxClient(PaletteTransport()) })
+    private fun state(transport: EngineTransport = PaletteTransport()): OnyxDesktopState =
+        OnyxDesktopState(scope, EngineSessionFactory { OnyxClient(transport) })
             .also { it.vaultPath = newVaultDir().toString() }
 
     /** A state whose vault is open, so the palette lists its file commands. */
-    private fun openVaultState(): OnyxDesktopState {
-        val state = state()
+    private fun openVaultState(hasNotes: Boolean = true): OnyxDesktopState {
+        val state = state(PaletteTransport(hasNotes))
         state.openVault()
         awaitIdle(state)
         return state
@@ -348,15 +411,23 @@ private const val SOURCE = "---\nid: welcome\ntitle: Bienvenido\n---\n\nBody tex
 /**
  * The engine a palette test needs: a listing, the structure, one shown note and no backlinks.
  */
-private class PaletteTransport : EngineTransport {
+private class PaletteTransport(private val hasNotes: Boolean = true) : EngineTransport {
     override fun exchange(requestLine: String): String {
         val command = Regex("\"cmd\"\\s*:\\s*\"([^\"]+)\"").find(requestLine)?.groupValues?.get(1)
             ?: error("no command in $requestLine")
         val id = Regex("\"id\"\\s*:\\s*(\\d+)").find(requestLine)?.groupValues?.get(1)
             ?: error("no id in $requestLine")
         val result = when (command) {
-            "list" -> """{"notes":[{"id":"welcome","title":"Bienvenido","kind":"Note","path":"welcome.md","tags":["welcome"]}],"warnings":[]}"""
-            "tree" -> """{"entries":[{"kind":"note","path":"welcome.md"}],"warnings":[]}"""
+            "list" -> if (hasNotes) {
+                """{"notes":[{"id":"welcome","title":"Bienvenido","kind":"Note","path":"welcome.md","tags":["welcome"]}],"warnings":[]}"""
+            } else {
+                """{"notes":[],"warnings":[]}"""
+            }
+            "tree" -> if (hasNotes) {
+                """{"entries":[{"kind":"note","path":"welcome.md"}],"warnings":[]}"""
+            } else {
+                """{"entries":[],"warnings":[]}"""
+            }
             "show" -> """{"id":"welcome","title":"Bienvenido","kind":"Note","path":"welcome.md",""" +
                 """"tags":["welcome"],"source":${jsonString(SOURCE)},""" +
                 """"links":[],"frontmatter":{"id":"welcome","title":"Bienvenido"},"warnings":[]}"""

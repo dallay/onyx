@@ -36,6 +36,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.CancellationException
 import java.nio.file.Path
 
 /** The widest the launcher's reading column gets; wider windows keep the content off the edges. */
@@ -53,9 +54,8 @@ internal const val ONYX_DESKTOP_VERSION: String = "0.1.0"
  * nothing on this screen competes with the two buttons it exists for.
  *
  * A narrow window — a phone — stacks the same two things in one scrolling column instead of putting
- * a 296 dp sidebar beside a launcher that no longer fits. Which of the two ways in the panel offers
- * is the host's business: a host that cannot show a folder chooser says so where the picker would
- * be, rather than offering a button that cannot work.
+ * a 296 dp sidebar beside a launcher that no longer fits. Whether the host opens the selected
+ * folder directly or copies it into private storage is the host's business.
  *
  * Every colour, gap, radius and text style here comes from [Onyx]; the only numbers are layout
  * widths, which are geometry rather than design tokens.
@@ -65,14 +65,16 @@ internal fun StartScreen(state: OnyxDesktopState) {
     var creating by remember { mutableStateOf(false) }
     val scope = rememberCoroutineScope()
     val services = host
-    // One request for both arrangements: the folder comes from the host, and what happens to it is
-    // the state's, exactly as it was when this screen knew about the desktop's chooser.
+    // Both arrangements use the host's vault picker, which answers with a local path.
     val openPickedVault: () -> Unit = {
         scope.launch {
-            services.chooseFolder(
-                title = "Open folder as vault",
-                startIn = startDirectory(state, services),
-            )?.let(state::openVaultAt)
+            try {
+                services.chooseVault()?.let(state::openVaultAt)
+            } catch (failure: CancellationException) {
+                throw failure
+            } catch (failure: Exception) {
+                state.report(failure.message ?: "The vault could not be copied from Files.")
+            }
         }
     }
     BoxWithConstraints(Modifier.fillMaxSize().background(Onyx.colors.window)) {
@@ -244,9 +246,8 @@ private fun VersionBadge() {
  * compact. The descriptions are what makes the two actions distinguishable: an existing folder
  * versus a new workspace.
  *
- * A host that cannot show a folder chooser gets no rows at all and one sentence instead, where the
- * picker would have been: both ways in come down to picking a folder, and a launcher whose buttons
- * cannot work is worse than a launcher that says why.
+ * A host that cannot open a vault gets a sentence instead of a dead button. A host that can open a
+ * vault but cannot choose a folder for a new one shows only the existing-vault action.
  */
 @Composable
 private fun ActionPanel(
@@ -256,7 +257,8 @@ private fun ActionPanel(
 ) {
     val colors = Onyx.colors
     val shape = RoundedCornerShape(Onyx.radius.panel)
-    val canChoose = host.canChooseFolders
+    val canChooseVaults = host.canChooseVaults
+    val canChooseFolders = host.canChooseFolders
     Box(
         modifier = Modifier
             .fillMaxWidth()
@@ -265,7 +267,7 @@ private fun ActionPanel(
             .border(1.dp, colors.border, shape),
     ) {
         Column {
-            if (canChoose) {
+            if (canChooseVaults) {
                 ActionRow(
                     title = "Open a vault",
                     description = "Use a folder of Markdown you already have.",
@@ -274,15 +276,19 @@ private fun ActionPanel(
                     primary = true,
                     buttonLabel = "Open…",
                 )
-                Box(Modifier.padding(horizontal = Onyx.space.xl)) { OnyxDivider() }
-                ActionRow(
-                    title = "Create a vault",
-                    description = "Start a new folder for a fresh workspace.",
-                    enabled = !busy,
-                    onClick = onCreateVault,
-                    primary = false,
-                    buttonLabel = "Create…",
-                )
+                if (canChooseFolders) {
+                    Box(Modifier.padding(horizontal = Onyx.space.xl)) { OnyxDivider() }
+                    ActionRow(
+                        title = "Create a vault",
+                        description = "Start a new folder for a fresh workspace.",
+                        enabled = !busy,
+                        onClick = onCreateVault,
+                        primary = false,
+                        buttonLabel = "Create…",
+                    )
+                } else {
+                    host.folderPickingLimitation?.let { LimitationNote(it) }
+                }
             } else {
                 host.folderPickingLimitation?.let { limitation -> LimitationNote(limitation) }
             }

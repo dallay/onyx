@@ -63,6 +63,85 @@ class EngineClientTest {
     }
 
     @Test
+    fun templatesConfigIsDecodedFromProtocol() {
+        val (client, transport) = client(
+            """{"id":1,"ok":true,"result":{"folder":"Templates","date_format":"YYYY-MM-DD","time_format":"HH:mm"}}""",
+        )
+        val expected = TemplatesConfig()
+
+        assertEquals(expected, client.templatesConfig())
+        assertEquals("""{"id":1,"cmd":"templates-config"}""", transport.requests.single())
+    }
+
+    @Test
+    fun templateListAndReadOperationsMatchProtocol() {
+        val config = TemplatesConfig("Journal", "D/M/YYYY", "h:mm")
+        val source = "Daily {{date}} — café"
+        val (client, transport) = client(
+            """{"id":1,"ok":true,"result":{"folder":"Journal","date_format":"D/M/YYYY","time_format":"h:mm"}}""",
+            """{"id":2,"ok":true,"result":{"templates":["Journal/daily.md"]}}""",
+            """{"id":3,"ok":true,"result":{"path":"Journal/daily.md","source":"$source"}}""",
+        )
+
+        assertEquals(config, client.setTemplatesConfig(config))
+        assertEquals(TemplatesResult(listOf("Journal/daily.md")), client.templates())
+        assertEquals(TemplateResult("Journal/daily.md", source), client.readTemplate("Journal/daily.md"))
+        assertEquals(
+            listOf(
+                """{"id":1,"cmd":"set-templates-config","folder":"Journal","date_format":"D/M/YYYY","time_format":"h:mm"}""",
+                """{"id":2,"cmd":"templates"}""",
+                """{"id":3,"cmd":"read-template","path":"Journal/daily.md"}""",
+            ),
+            transport.requests,
+        )
+    }
+
+    @Test
+    fun dailyNotesConfigAndOpenRequestMatchTheProtocol() {
+        val config = DailyNotesConfig(
+            folder = "Journal/Daily",
+            dateFormat = "DD.MM.YYYY",
+            template = "Templates/daily.md",
+        )
+        val (client, transport) = client(
+            """{"id":1,"ok":true,"result":{"folder":"","date_format":"YYYY-MM-DD","template":null}}""",
+            """{"id":2,"ok":true,"result":{"folder":"Journal/Daily","date_format":"DD.MM.YYYY","template":"Templates/daily.md"}}""",
+            """{"id":3,"ok":true,"result":{"title":"11.12.2026","kind":"Note","path":"Journal/Daily/11.12.2026.md","source":"Expanded body","links":[],"tags":[]}}""",
+        )
+
+        assertEquals(DailyNotesConfig(), client.dailyNotesConfig())
+        assertEquals(config, client.setDailyNotesConfig(config))
+        assertEquals("Journal/Daily/11.12.2026.md", client.dailyNote("11.12.2026", "Expanded body").path)
+        assertEquals(
+            listOf(
+                """{"id":1,"cmd":"daily-notes-config"}""",
+                """{"id":2,"cmd":"set-daily-notes-config","folder":"Journal/Daily","date_format":"DD.MM.YYYY","template":"Templates/daily.md"}""",
+                """{"id":3,"cmd":"daily-note","title":"11.12.2026","date_path":"11.12.2026","body":"Expanded body"}""",
+            ),
+            transport.requests,
+        )
+    }
+
+    @Test
+    fun zkPrefixerConfigSendsTheDocumentedRequestsAndMapsTheSettings() {
+        val config = ZkPrefixerConfig(format = "YYYYMMDD-HHmmss", template = "Templates/Zettel.md")
+        val (client, transport) = client(
+            """{"id":1,"ok":true,"result":{"format":"YYYYMMDDHHmm","template":null}}""",
+            """{"id":2,"ok":true,"result":{"format":"YYYYMMDD-HHmmss","template":"Templates/Zettel.md"}}""",
+        )
+
+        assertEquals(ZkPrefixerConfig(), client.zkPrefixerConfig())
+        assertEquals(config, client.setZkPrefixerConfig(config))
+        assertEquals(
+            listOf(
+                """{"id":1,"cmd":"zk-prefixer-config"}""",
+                """{"id":2,"cmd":"set-zk-prefixer-config","format":"YYYYMMDD-HHmmss","template":"Templates/Zettel.md"}""",
+            ),
+            transport.requests,
+        )
+    }
+
+    @Test
     fun `search sends the query and the optional type`() {
         val (client, transport) = client(
             """{"id":1,"ok":true,"result":{"notes":[],"warnings":[]}}""",
@@ -89,6 +168,27 @@ class EngineClientTest {
         assertEquals(listOf("Boreal"), show.links)
         assertEquals(NoteRef("a", "Alpine", "Note", "a.md", listOf("draft")), show.note)
         assertEquals(emptyList(), show.warnings)
+    }
+
+    @Test
+    fun `set starred uses the vault command and maps its independent state`() {
+        val (client, transport) = client(
+            """{"id":1,"ok":true,"result":{"title":"Starred","kind":"Note","path":"Starred.md","source":"","starred":true}}""",
+            """{"id":2,"ok":true,"result":{"title":"Starred","kind":"Note","path":"Starred.md","source":"","starred":false}}""",
+        )
+
+        val starred = client.setStarred("Starred.md", true)
+        val unstarred = client.setStarred("Starred.md", false)
+
+        assertEquals(true, starred.note.starred)
+        assertEquals(false, unstarred.note.starred)
+        assertEquals(
+            listOf(
+                """{"id":1,"cmd":"set-starred","note":"Starred.md","starred":true}""",
+                """{"id":2,"cmd":"set-starred","note":"Starred.md","starred":false}""",
+            ),
+            transport.requests,
+        )
     }
 
     @Test
@@ -208,6 +308,28 @@ class EngineClientTest {
     }
 
     @Test
+    fun `unlinked mentions sends the note and maps source and term`() {
+        val (client, transport) = client(
+            """
+            {"id":1,"ok":true,"result":{"mentions":[{"source":{"id":"a","title":"Alias note",
+             "kind":"Note","path":"alias.md","tags":[],"starred":false},"term":"Polaris"}],"warnings":[]}}
+            """.trimIndent(),
+        )
+
+        val mentions = client.unlinkedMentions("North Star")
+
+        assertEquals(
+            """{"id":1,"cmd":"unlinked-mentions","note":"North Star"}""",
+            transport.requests.single(),
+        )
+        assertEquals(
+            listOf(UnlinkedMention(NoteRef("a", "Alias note", "Note", "alias.md"), "Polaris")),
+            mentions.mentions,
+        )
+        assertEquals(emptyList(), mentions.warnings)
+    }
+
+    @Test
     fun `shared sends both notes and the filters`() {
         val (client, transport) = client(
             """{"id":1,"ok":true,"result":{"notes":[],"warnings":[]}}""",
@@ -217,6 +339,38 @@ class EngineClientTest {
 
         assertEquals(
             """{"id":1,"cmd":"shared","left":"Alpine","right":"Boreal","predicate":"LINKS","type":"Note"}""",
+            transport.requests.single(),
+        )
+    }
+
+    @Test
+    fun `markdown import sends source and destination and maps imported paths`() {
+        val (client, transport) = client(
+            """{"id":1,"ok":true,"result":{"count":2,"imported":["Imported/a.md","Imported/b.md"]}}""",
+        )
+
+        val imported = client.importMarkdown("/tmp/source.zip", "Imported")
+
+        assertEquals(2, imported.count)
+        assertEquals(listOf("Imported/a.md", "Imported/b.md"), imported.imported)
+        assertEquals(
+            """{"id":1,"cmd":"import-markdown","source":"/tmp/source.zip","destination":"Imported"}""",
+            transport.requests.single(),
+        )
+    }
+
+    @Test
+    fun `create zettel sends prefix and body and maps the generated note`() {
+        val (client, transport) = client(
+            """{"id":1,"ok":true,"result":{"title":"202601011200-1","kind":"Note","path":"202601011200-1.md","source":"---\ntitle: 202601011200-1\n---\n\nBody.\n","starred":false}}""",
+        )
+
+        val created = client.createZettel("202601011200", "Body.\n")
+
+        assertEquals("202601011200-1", created.title)
+        assertEquals("202601011200-1.md", created.path)
+        assertEquals(
+            """{"id":1,"cmd":"create-zettel","prefix":"202601011200","body":"Body.\n"}""",
             transport.requests.single(),
         )
     }

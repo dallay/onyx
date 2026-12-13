@@ -4,6 +4,10 @@ import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.JsonObject
 
+private const val DEFAULT_TEMPLATE_FOLDER = "Templates"
+private const val DEFAULT_TEMPLATE_DATE_FORMAT = "YYYY-MM-DD"
+private const val DEFAULT_TEMPLATE_TIME_FORMAT = "HH:mm"
+
 /**
  * The payloads of the `onyx serve` line protocol, as `engine/README.md` documents them.
  *
@@ -12,7 +16,7 @@ import kotlinx.serialization.json.JsonObject
  * the JSON one to one: nothing is renamed, nothing is dropped.
  */
 
-/** One note as the engine serializes it: `{id, title, kind, path, tags}`. */
+/** One note as the engine serializes it: `{id, title, kind, path, tags, starred}`. */
 @Serializable
 data class NoteRef(
     /** The frontmatter `id`, or `null` when the note does not declare one. */
@@ -22,6 +26,8 @@ data class NoteRef(
     /** Path relative to `notes/`, with `/` as the separator. */
     val path: String,
     val tags: List<String> = emptyList(),
+    /** True when the vault's starred manifest contains this note path. */
+    val starred: Boolean = false,
 )
 
 /** A result that publishes the warnings of the vault snapshot it was built from. */
@@ -85,6 +91,8 @@ data class ShowResult(
      * defaults to empty, so a payload from an engine that predates it still decodes.
      */
     val frontmatter: JsonObject = JsonObject(emptyMap()),
+    /** True when the vault's starred manifest contains [path]. */
+    val starred: Boolean = false,
     /**
      * How many notes had a link that resolved before the rename and does not now.
      *
@@ -114,7 +122,8 @@ data class ShowResult(
     val rewrittenPaths: List<String> = emptyList(),
     override val warnings: List<String> = emptyList(),
 ) : WithWarnings {
-    val note: NoteRef get() = NoteRef(id = id, title = title, kind = kind, path = path, tags = tags)
+    val note: NoteRef
+        get() = NoteRef(id = id, title = title, kind = kind, path = path, tags = tags, starred = starred)
 
     /** [frontmatter] as the rows of the Properties panel, its value shapes preserved. */
     val properties: List<NoteProperty> get() = frontmatter.asNoteProperties()
@@ -204,12 +213,53 @@ data class TreeEntry(
     val path: String,
 )
 
+/** `templates-config`: the vault-relative template folder and its default date/time formats. */
+@Serializable
+data class TemplatesConfig(
+    val folder: String = DEFAULT_TEMPLATE_FOLDER,
+    @SerialName("date_format")
+    val dateFormat: String = DEFAULT_TEMPLATE_DATE_FORMAT,
+    @SerialName("time_format")
+    val timeFormat: String = DEFAULT_TEMPLATE_TIME_FORMAT,
+)
+
+/** `daily-notes-config`: the vault-relative destination, date format, and optional template path. */
+@Serializable
+data class DailyNotesConfig(
+    val folder: String = "",
+    @SerialName("date_format")
+    val dateFormat: String = DEFAULT_TEMPLATE_DATE_FORMAT,
+    val template: String? = null,
+)
+
+/** `zk-prefixer-config`: the format used for new Zettelkasten IDs and an optional template path. */
+@Serializable
+data class ZkPrefixerConfig(
+    val format: String = "YYYYMMDDHHmm",
+    val template: String? = null,
+)
+
+/** `templates`: Markdown paths relative to the notes root, in deterministic order. */
+@Serializable
+data class TemplatesResult(val templates: List<String>)
+
+/** `read-template`: the selected vault-relative path and its original Markdown source. */
+@Serializable
+data class TemplateResult(val path: String, val source: String)
+
 /** `new-folder`: `{path, warnings}`, with the path relative to the notes root. */
 @Serializable
 data class NewFolderResult(
     val path: String,
     override val warnings: List<String> = emptyList(),
 ) : WithWarnings
+
+/** `import-markdown`: the copied paths under the notes root and their count. */
+@Serializable
+data class ImportMarkdownResult(
+    val count: Int,
+    val imported: List<String>,
+)
 
 /**
  * `move`: `{path, previous_path, links_updated, updated_paths, warnings}`.
@@ -249,6 +299,20 @@ data class TrashResult(
 @Serializable
 data class BacklinksResult(
     val backlinks: List<Backlink>,
+    override val warnings: List<String> = emptyList(),
+) : WithWarnings
+
+/** One note whose prose mentions an unlinked title or alias: `{source, term}`. */
+@Serializable
+data class UnlinkedMention(
+    val source: NoteRef,
+    val term: String,
+)
+
+/** `unlinked-mentions`: `{mentions, warnings}`. */
+@Serializable
+data class UnlinkedMentionsResult(
+    val mentions: List<UnlinkedMention>,
     override val warnings: List<String> = emptyList(),
 ) : WithWarnings
 

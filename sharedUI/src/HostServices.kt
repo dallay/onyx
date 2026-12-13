@@ -1,5 +1,6 @@
 package com.dallay.onyx
 
+import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.staticCompositionLocalOf
@@ -24,6 +25,27 @@ data class OnyxChrome(
     /** Whether this is the platform whose file manager is the Finder. */
     val isMac: Boolean,
 )
+
+/** One host recording session. [stop] blocks and must run on an I/O dispatcher. */
+interface AudioRecordingSession {
+    /** The final WAV path after [stop] succeeds. */
+    val destination: Path
+
+    /** Stops capture, writes the WAV header and atomically publishes [destination]. */
+    fun stop(): Path
+
+    /** Stops capture and removes its temporary PCM data without creating the WAV. */
+    fun cancel()
+}
+
+/** The result of starting a host's microphone capture. */
+sealed interface AudioCaptureResult {
+    /** Capture started; the UI retains [session] until Stop or Cancel. */
+    data class Started(val session: AudioRecordingSession) : AudioCaptureResult
+
+    /** Permission, device or filesystem prevented capture. */
+    data class Failure(val message: String) : AudioCaptureResult
+}
 
 /**
  * Everything the shared screen needs from the host it is drawn in, and nothing else.
@@ -62,6 +84,9 @@ interface HostServices {
     /** Whether the host can show a folder chooser. When it cannot, the launcher says why. */
     val canChooseFolders: Boolean
 
+    /** Whether the host can open an existing vault, directly or by importing a private copy. */
+    val canChooseVaults: Boolean get() = canChooseFolders
+
     /**
      * Why the launcher cannot open an arbitrary folder, in the words the user reads, or `null`.
      *
@@ -79,6 +104,21 @@ interface HostServices {
      */
     val autoOpenVault: Path?
 
+    /** Whether this host can record audio to a vault attachment. */
+    val supportsAudioRecording: Boolean get() = false
+
+    /** Whether this host embeds audio and video playback in the note renderer. */
+    val supportsEmbeddedMediaPlayback: Boolean get() = false
+
+    /** Draws the host's player for a verified media file. */
+    @Composable
+    fun EmbeddedMediaPlayer(path: Path, mediaClass: EmbedFileClass, modifier: Modifier = Modifier) {
+        Text(
+            text = "${mediaClass.name} playback is unavailable for ${path.fileName} on this platform.",
+            modifier = modifier,
+        )
+    }
+
     /** Where a folder chooser starts when the screen has no better idea, or `null` for none. */
     fun defaultVaultParent(): Path?
 
@@ -87,6 +127,13 @@ interface HostServices {
      * they cancelled or this host cannot choose ([canChooseFolders]).
      */
     suspend fun chooseFolder(title: String, startIn: Path?): Path?
+
+    /** Opens the folder the user picked as a vault, returning a local filesystem path. */
+    suspend fun chooseVault(): Path? = chooseFolder("Open folder as vault", defaultVaultParent())
+
+    /** Requests microphone access if needed and starts a WAV recording at [destination]. */
+    suspend fun startAudioRecording(destination: Path): AudioCaptureResult =
+        AudioCaptureResult.Failure("Audio recording is not available on this device.")
 
     /**
      * Shows [path] in the platform's file manager. A host whose [revealMenuLabel] is `null` never
@@ -117,6 +164,9 @@ interface HostServices {
      * Runs on the caller's dispatcher, which the embed keeps off the frame.
      */
     fun decodeImage(path: Path, maxWidthPx: Int): ImageBitmap? = null
+
+    /** Decodes already size-limited remote image bytes at [maxWidthPx], or `null` if unsupported. */
+    fun decodeImageBytes(bytes: ByteArray, maxWidthPx: Int): ImageBitmap? = null
 
     /**
      * Draws [content], showing [text] on a tooltip where the platform has a hovering pointer.

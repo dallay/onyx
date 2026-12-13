@@ -21,6 +21,10 @@ struct RootView: View {
     /// The search field's text, which is the engine query it produces.
     @State private var query = ""
 
+    /// Whether the Daily Notes settings form is presented.
+    @State private var dailyNotesSettingsPresented = false
+    @State private var zkPrefixerSettingsPresented = false
+
     var body: some View {
         NavigationStack(path: $path) {
             Group {
@@ -77,11 +81,15 @@ struct RootView: View {
     private enum NoteForm: Identifiable {
         case create
         case rename(NoteSummary)
+        case dailyNotes
+        case zkPrefixer
 
         var id: String {
             switch self {
             case .create: return "create"
             case .rename(let note): return "rename:\(note.path)"
+            case .dailyNotes: return "daily-notes"
+            case .zkPrefixer: return "zk-prefixer"
             }
         }
     }
@@ -89,12 +97,16 @@ struct RootView: View {
     private var form: Binding<NoteForm?> {
         Binding(
             get: {
+                if dailyNotesSettingsPresented { return .dailyNotes }
+                if zkPrefixerSettingsPresented { return .zkPrefixer }
                 if model.creating { return .create }
                 if let target = model.renameTarget { return .rename(target) }
                 return nil
             },
             set: { presented in
                 guard presented == nil else { return }
+                dailyNotesSettingsPresented = false
+                zkPrefixerSettingsPresented = false
                 if model.creating { model.cancelCreate() }
                 if model.renameTarget != nil { model.cancelRename() }
             })
@@ -130,6 +142,9 @@ struct RootView: View {
             if let notice = model.renameNotice {
                 QuietNotice(text: notice) { model.dismissRenameNotice() }
             }
+            if let notice = model.workspaceNotice {
+                QuietNotice(text: notice) { model.dismissWorkspaceNotice() }
+            }
             Divider()
             notes
         }
@@ -142,6 +157,44 @@ struct RootView: View {
         .toolbar {
             ToolbarItem(placement: .topBarLeading) {
                 Menu {
+                    Button {
+                        Task { await model.openDailyNote() }
+                    } label: {
+                        Label("Open today's note", systemImage: "calendar")
+                    }
+                    .disabled(model.editing || model.dailyNoteBusy)
+                    Button {
+                        dailyNotesSettingsPresented = true
+                    } label: {
+                        Label("Daily Notes settings", systemImage: "calendar.badge.gearshape")
+                    }
+                    Button {
+                        Task { await model.openZettel() }
+                    } label: {
+                        Label("New Zettelkasten note", systemImage: "number")
+                    }
+                    .disabled(model.busy || model.editing)
+                    Button {
+                        zkPrefixerSettingsPresented = true
+                    } label: {
+                        Label("ZK Prefixer settings", systemImage: "number.circle")
+                    }
+                    Divider()
+                    Button {
+                        model.saveWorkspace(navigationPath: path)
+                    } label: {
+                        Label("Save workspace", systemImage: "square.and.arrow.down")
+                    }
+                    .disabled(model.busy || model.editing)
+                    Button {
+                        Task {
+                            if let restored = await model.restoreWorkspace() { path = restored }
+                        }
+                    } label: {
+                        Label("Restore workspace", systemImage: "arrow.uturn.backward")
+                    }
+                    .disabled(model.busy || model.editing)
+                    Divider()
                     Button {
                         Task { await model.reopenVault() }
                     } label: {
@@ -165,6 +218,14 @@ struct RootView: View {
                 }
                 .disabled(model.editing)
             }
+            ToolbarItem(placement: .primaryAction) {
+                Button {
+                    Task { await model.openRandomNote() }
+                } label: {
+                    Label("Open random note", systemImage: "shuffle")
+                }
+                .disabled(model.notes.isEmpty || model.editing)
+            }
         }
         .sheet(item: form) { presented in
             switch presented {
@@ -172,6 +233,10 @@ struct RootView: View {
                 NewNoteView(model: model)
             case .rename(let note):
                 RenameNoteView(model: model, note: note)
+            case .dailyNotes:
+                DailyNotesSettingsView(model: model)
+            case .zkPrefixer:
+                ZkPrefixerSettingsView(model: model)
             }
         }
     }

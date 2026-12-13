@@ -1,6 +1,6 @@
 # AgentSync Configuration
 # This file defines how AI agent configurations are synchronized via symbolic links.
-# 
+#
 # Source directory (relative to this config file)
 source_dir = "."
 
@@ -18,8 +18,8 @@ marker = "AI Agent Symlinks"
 # MCP (Model Context Protocol) Configuration
 # =============================================================================
 # Define MCP servers once here, and AgentSync will generate the appropriate
-# config files for each AI agent (Claude, Copilot, Codex, Cursor, Gemini, MiniMax Code, VS Code,
-# OpenCode, and Z-Code).
+# config files for each AI agent (Claude, Copilot, Codex, Cursor, Gemini, Junie, MiniMax Code,
+# VS Code, OpenCode, and Z-Code).
 
 [mcp]
 enabled = true
@@ -28,6 +28,10 @@ merge_strategy = "merge"
 [mcp_servers.compose-hot-reload]
 command = "./kotlin"
 args = ["compose-hot-reload-mcp-server"]
+
+[mcp_servers.klibs]
+type = "http"
+url = "https://api.klibs.io/mcp"
 
 # =============================================================================
 # Agent Configurations
@@ -171,6 +175,13 @@ type = "symlink"
 source = "commands"
 destination = ".opencode/command"
 type = "symlink-contents"
+
+# -----------------------------------------------------------------------------
+# Junie
+# -----------------------------------------------------------------------------
+[agents.junie]
+enabled = true
+description = "Junie - JetBrains AI coding assistant"
 
 # -----------------------------------------------------------------------------
 # Root AGENTS.md

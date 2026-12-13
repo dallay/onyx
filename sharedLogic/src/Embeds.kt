@@ -5,8 +5,8 @@ import com.dallay.onyx.engine.TreeEntry
 
 /**
  * The rules an embed span resolves by: what its target names in the open vault, how a resolved file
- * classifies between an inline image and an embed card, and whether a transclusion may be rendered
- * inside the notes already on the page.
+ * classifies between an inline image, playable media and an embed card, and whether a transclusion
+ * may be rendered inside the notes already on the page.
  *
  * All of it is pure, so the renderer composes it and the tests pin it: the resolution is the
  * engine's own stem rules (bare stem, path with or without `.md`, the listing's titles), read from
@@ -16,9 +16,9 @@ import com.dallay.onyx.engine.TreeEntry
 /** What an embed written in the open vault names, once the vault has resolved it. */
 sealed interface EmbedTarget {
     /** A note, which a transclusion renders inline. */
-    data class Note(val note: NoteRef) : EmbedTarget
+    data class Note(val note: NoteRef, val blockId: String? = null) : EmbedTarget
 
-    /** A file that is not a note: an inline image or an embed card. */
+    /** A file that is not a note: an inline image, playable media or an embed card. */
     data class File(val path: String) : EmbedTarget
 }
 
@@ -26,6 +26,12 @@ sealed interface EmbedTarget {
 enum class EmbedFileClass {
     /** A picture: drawn inline, decoded off the frame at the width it will be shown at. */
     InlineImage,
+
+    /** Audio that the host can render with playback controls. */
+    Audio,
+
+    /** Video that the host can render with playback controls. */
+    Video,
 
     /** Anything else: a card with the file's name and an open-externally action. */
     Card,
@@ -51,8 +57,14 @@ enum class TransclusionVerdict {
  */
 const val MAX_EMBED_DEPTH = 8
 
-/** The extensions an embed renders inline as an image; every other file is an embed card. */
+/** Extensions rendered inline as images, audio and video; every other file remains an embed card. */
 private val IMAGE_EXTENSIONS = setOf("png", "jpg", "jpeg", "gif", "webp", "bmp")
+private val AUDIO_EXTENSIONS = setOf(
+    "3gp", "aac", "aiff", "aif", "amr", "flac", "m4a", "mid", "midi", "mp3", "oga", "ogg", "opus", "wav", "wma",
+)
+private val VIDEO_EXTENSIONS = setOf(
+    "avi", "flv", "m4v", "mkv", "mov", "mp4", "mpeg", "mpg", "mts", "ogv", "ts", "webm", "wmv",
+)
 
 /** Whether [target] names something outside the vault, which is rendered as a plain link. */
 fun isRemoteEmbedTarget(target: String): Boolean {
@@ -62,8 +74,12 @@ fun isRemoteEmbedTarget(target: String): Boolean {
 
 /** The class an embed draws a resolved file as, by the extension it was written with. */
 fun embedFileClass(path: String): EmbedFileClass =
-    if (path.substringAfterLast('.', "").lowercase() in IMAGE_EXTENSIONS) EmbedFileClass.InlineImage
-    else EmbedFileClass.Card
+    when (path.substringAfterLast('.', "").lowercase()) {
+        in IMAGE_EXTENSIONS -> EmbedFileClass.InlineImage
+        in AUDIO_EXTENSIONS -> EmbedFileClass.Audio
+        in VIDEO_EXTENSIONS -> EmbedFileClass.Video
+        else -> EmbedFileClass.Card
+    }
 
 /**
  * Whether a transclusion of [targetPath] may be rendered inside the notes of [chain], the note the
@@ -97,16 +113,19 @@ fun resolveEmbedTarget(
     notes: List<NoteRef>,
     target: String,
 ): EmbedTarget? {
-    val key = target.trim().lowercase()
+    val blockMarker = target.lastIndexOf('^')
+    val blockId = target.substring(blockMarker + 1).takeIf { blockMarker >= 0 && it.isNotBlank() }
+    val noteTarget = if (blockId == null) target else target.substring(0, blockMarker)
+    val key = noteTarget.trim().lowercase()
     if (key.isEmpty()) return null
 
     val notePaths = LinkedHashMap<String, NoteRef>()
     notes.forEach { note -> notePaths[note.path] = note }
     entries.filter { it.kind == TREE_KIND_NOTE }.forEach { entry ->
-        notePaths.putIfAbsent(entry.path, noteRefFor(entry.path))
+        if (entry.path !in notePaths) notePaths[entry.path] = embedNoteRefFor(entry.path)
     }
     val noteMatches = notePaths.values.filter { note -> noteKeys(note).any { it == key } }
-    if (noteMatches.size == 1) return EmbedTarget.Note(noteMatches.single())
+    if (noteMatches.size == 1) return EmbedTarget.Note(noteMatches.single(), blockId)
 
     val fileMatches = entries
         .filter { it.kind == TREE_KIND_FILE }
@@ -139,6 +158,13 @@ private fun fileKeys(path: String): Set<String> = setOf(
 
 /** The file name a relative path ends with, without its extension; the whole name when it has none. */
 private fun stemOf(path: String): String = path.substringAfterLast('/').substringBeforeLast('.')
+
+private fun embedNoteRefFor(path: String): NoteRef = NoteRef(
+    id = null,
+    title = path.substringAfterLast('/').removeSuffix(".md"),
+    kind = "Note",
+    path = path,
+)
 
 /** The `kind` of a `tree` entry this build knows: the structure supplies both kinds as sources. */
 private const val TREE_KIND_NOTE = "note"

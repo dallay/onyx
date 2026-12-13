@@ -93,14 +93,16 @@ struct NoteSummary: Identifiable, Hashable, Sendable {
     /// Path relative to the vault, with `/` as the separator.
     let path: String
     let tags: [String]
+    let starred: Bool
 
     var id: String { path }
 
-    init(title: String, kind: String, path: String, tags: [String]) {
+    init(title: String, kind: String, path: String, tags: [String], starred: Bool = false) {
         self.title = title
         self.kind = kind
         self.path = path
         self.tags = tags
+        self.starred = starred
     }
 
     init(_ reference: NoteRef) {
@@ -108,7 +110,8 @@ struct NoteSummary: Identifiable, Hashable, Sendable {
             title: reference.title,
             kind: reference.kind,
             path: reference.path,
-            tags: reference.tags)
+            tags: reference.tags,
+            starred: reference.starred)
     }
 }
 
@@ -118,6 +121,7 @@ struct NoteDocument: Identifiable, Equatable, Sendable {
     let kind: String
     let path: String
     let tags: [String]
+    let starred: Bool
     /// The note's frontmatter values, kept in the order the engine returned them.
     let properties: [NotePropertyRow]
     /// The `[[...]]` destinations the engine found in the body, in document order.
@@ -144,7 +148,11 @@ struct NotePropertyRow: Identifiable, Equatable, Sendable {
 extension NoteSummary {
     init(_ document: NoteDocument) {
         self.init(
-            title: document.title, kind: document.kind, path: document.path, tags: document.tags)
+            title: document.title,
+            kind: document.kind,
+            path: document.path,
+            tags: document.tags,
+            starred: document.starred)
     }
 
     /// The note as the shared model names it.
@@ -154,7 +162,7 @@ extension NoteSummary {
     /// from the screen's summary to the model's own note, for the calls that need the latter — the
     /// vault's listing a graph marks its unknown neighbours against.
     var reference: NoteRef {
-        NoteRef(id: nil, title: title, kind: kind, path: path, tags: tags)
+        NoteRef(id: nil, title: title, kind: kind, path: path, tags: tags, starred: starred)
     }
 }
 
@@ -164,6 +172,14 @@ struct BacklinkSummary: Identifiable, Hashable, Sendable {
     let predicate: String
 
     var id: String { "\(source.path)|\(predicate)" }
+}
+
+/// One note whose prose mentions an unlinked title or alias of the open note.
+struct UnlinkedMentionSummary: Identifiable, Hashable, Sendable {
+    let source: NoteSummary
+    let term: String
+
+    var id: String { source.path }
 }
 
 /// A rename's answer: the note as it now reads, where it came from, and what followed it.
@@ -189,6 +205,81 @@ struct NoteDeletion: Sendable {
     let trashed: String
 }
 
+/// The per-vault folder and formats used when a Markdown template is expanded.
+struct TemplateConfiguration: Equatable, Sendable {
+    let folder: String
+    let dateFormat: String
+    let timeFormat: String
+
+    static let defaults = TemplateConfiguration(
+        folder: "Templates", dateFormat: "YYYY-MM-DD", timeFormat: "HH:mm")
+
+    init(folder: String, dateFormat: String, timeFormat: String) {
+        self.folder = folder
+        self.dateFormat = dateFormat
+        self.timeFormat = timeFormat
+    }
+
+    init(_ configuration: TemplatesConfig) {
+        self.init(
+            folder: configuration.folder,
+            dateFormat: configuration.dateFormat,
+            timeFormat: configuration.timeFormat)
+    }
+
+    var sharedLogicValue: TemplatesConfig {
+        TemplatesConfig(folder: folder, dateFormat: dateFormat, timeFormat: timeFormat)
+    }
+}
+
+/// The per-vault destination, date format, and optional Markdown template for Daily Notes.
+struct DailyNotesConfiguration: Equatable, Sendable {
+    let folder: String
+    let dateFormat: String
+    let template: String?
+
+    static let defaults = DailyNotesConfiguration(
+        folder: "", dateFormat: "YYYY-MM-DD", template: nil)
+
+    init(folder: String, dateFormat: String, template: String?) {
+        self.folder = folder
+        self.dateFormat = dateFormat
+        self.template = template
+    }
+
+    init(_ configuration: DailyNotesConfig) {
+        self.init(
+            folder: configuration.folder,
+            dateFormat: configuration.dateFormat,
+            template: configuration.template_)
+    }
+
+    var sharedLogicValue: DailyNotesConfig {
+        DailyNotesConfig(folder: folder, dateFormat: dateFormat, template: template)
+    }
+}
+
+/// The per-vault ID format and optional template path for ZK Prefixer.
+struct ZkPrefixerConfiguration: Equatable, Sendable {
+    let format: String
+    let template: String?
+
+    static let defaults = ZkPrefixerConfiguration(format: "YYYYMMDDHHmm", template: nil)
+
+    init(format: String, template: String?) {
+        self.format = format
+        self.template = template
+    }
+
+    init(_ configuration: ZkPrefixerConfig) {
+        self.init(format: configuration.format, template: configuration.template_)
+    }
+
+    var sharedLogicValue: ZkPrefixerConfig {
+        ZkPrefixerConfig(format: format, template: template)
+    }
+}
+
 // MARK: - The engine
 
 /// The engine behind the screen: one client, and the serial queue every query runs on.
@@ -210,6 +301,11 @@ final class VaultEngine: @unchecked Sendable {
         await perform { $0.notes() }
     }
 
+    /// The vault's notes, folders and attachments in the engine's path order.
+    func tree() async -> EngineAnswer<[TreeEntry]> {
+        await perform { $0.tree() }
+    }
+
     /// The note `target` names, or the engine's message.
     func show(_ target: String) async -> EngineAnswer<NoteDocument> {
         await perform { $0.show(target) }
@@ -218,6 +314,11 @@ final class VaultEngine: @unchecked Sendable {
     /// The notes whose relationships point at `target`, or the engine's message.
     func backlinks(_ target: String) async -> EngineAnswer<[BacklinkSummary]> {
         await perform { $0.backlinks(target) }
+    }
+
+    /// Notes whose prose mentions `target`'s title or aliases without a wikilink.
+    func unlinkedMentions(_ target: String) async -> EngineAnswer<[UnlinkedMentionSummary]> {
+        await perform { $0.unlinkedMentions(target) }
     }
 
     /// The directed relationships of `target`, in both directions, or the engine's message.
@@ -235,9 +336,19 @@ final class VaultEngine: @unchecked Sendable {
         await perform { $0.setTextProperty(target, key: key, value: value) }
     }
 
+    /// Updates the vault-level starred manifest, then answers the note as it now reads.
+    func setStarred(_ target: String, starred: Bool) async -> EngineAnswer<NoteDocument> {
+        await perform { $0.setStarred(target, starred: starred) }
+    }
+
     /// Creates a note in the open vault and answers it as it now reads, or the engine's message.
-    func create(title: String, type: String?, tags: [String]) async -> EngineAnswer<NoteDocument> {
-        await perform { $0.create(title: title, type: type, tags: tags) }
+    func create(title: String, type: String?, tags: [String], body: String = "") async -> EngineAnswer<NoteDocument> {
+        await perform { $0.create(title: title, type: type, tags: tags, body: body) }
+    }
+
+    /// Creates a uniquely prefixed Zettelkasten note and answers with its generated name.
+    func createZettel(prefix: String, body: String) async -> EngineAnswer<NoteDocument> {
+        await perform { $0.createZettel(prefix: prefix, body: body) }
     }
 
     /// Retitles `target` and answers the moved note with what followed it, or the engine's message.
@@ -255,6 +366,55 @@ final class VaultEngine: @unchecked Sendable {
         await perform { $0.search(query) }
     }
 
+    /// The open vault's template folder and date/time formats, or the engine's message.
+    func templatesConfig() async -> EngineAnswer<TemplateConfiguration> {
+        await perform { $0.templatesConfig() }
+    }
+
+    /// Saves the template settings for the open vault, or the engine's message.
+    func setTemplatesConfig(_ configuration: TemplateConfiguration) async -> EngineAnswer<TemplateConfiguration> {
+        await perform { $0.setTemplatesConfig(configuration) }
+    }
+
+    /// The Markdown templates in the configured folder, relative to the notes root.
+    func templates() async -> EngineAnswer<[String]> {
+        await perform { $0.templates() }
+    }
+
+    /// Reads the original Markdown of one vault-relative template path.
+    func readTemplate(_ path: String) async -> EngineAnswer<String> {
+        await perform { $0.readTemplate(path) }
+    }
+
+    /// The open vault's Daily Notes folder, date format, and optional template.
+    func dailyNotesConfig() async -> EngineAnswer<DailyNotesConfiguration> {
+        await perform { $0.dailyNotesConfig() }
+    }
+
+    /// Saves the Daily Notes settings for the open vault.
+    func setDailyNotesConfig(
+        _ configuration: DailyNotesConfiguration
+    ) async -> EngineAnswer<DailyNotesConfiguration> {
+        await perform { $0.setDailyNotesConfig(configuration) }
+    }
+
+    /// The open vault's ZK Prefixer format and optional template path.
+    func zkPrefixerConfig() async -> EngineAnswer<ZkPrefixerConfiguration> {
+        await perform { $0.zkPrefixerConfig() }
+    }
+
+    /// Saves the ZK Prefixer format and optional template path for the open vault.
+    func setZkPrefixerConfig(
+        _ configuration: ZkPrefixerConfiguration
+    ) async -> EngineAnswer<ZkPrefixerConfiguration> {
+        await perform { $0.setZkPrefixerConfig(configuration) }
+    }
+
+    /// Opens today's note at the configured path, creating it with `body` only when absent.
+    func dailyNote(title: String, datePath: String, body: String) async -> EngineAnswer<NoteDocument> {
+        await perform { $0.dailyNote(title: title, datePath: datePath, body: body) }
+    }
+
     /// The blocks of one note body, parsed on the engine's own queue.
     ///
     /// `parseMarkdown` is a Swift call into Kotlin that builds the whole block tree, so it belongs
@@ -265,7 +425,27 @@ final class VaultEngine: @unchecked Sendable {
         await perform { _ in
             NoteBlock.blocks(
                 from: MarkdownKt.parseMarkdown(
-                    source: body.trimmingCharacters(in: .whitespacesAndNewlines)))
+                    source: body))
+        }
+    }
+
+    /// Splits a note into presentation slides on the engine's queue.
+    func parseSlides(_ body: String) async -> [String] {
+        await perform { _ in MarkdownKt.markdownSlides(source: body) }
+    }
+
+    /// Parses one transclusion on the engine queue, optionally slicing it to a heading.
+    func parseEmbeddedBlocks(_ body: String, heading: String?, blockId: String?) async -> [NoteBlock]? {
+        await perform { $0.parseEmbeddedBlocks(body, heading: heading, blockId: blockId) }
+    }
+
+    /// Moves a Markdown section away from the screen and answers the rewritten body.
+    func reorderedBody(_ body: String, fromLine: Int, toLine: Int) async -> String {
+        await perform { _ in
+            MarkdownKt.moveMarkdownSection(
+                source: body,
+                fromLine: Int32(fromLine),
+                toLine: Int32(toLine))
         }
     }
 
@@ -315,6 +495,76 @@ private final class EngineCore: @unchecked Sendable {
         }
     }
 
+    func tree() -> EngineAnswer<[TreeEntry]> {
+        answer { client in try client.tree().entries }
+    }
+
+    func parseEmbeddedBlocks(_ body: String, heading: String?, blockId: String?) -> [NoteBlock]? {
+        if let blockId {
+            guard let slice = MarkdownKt.markdownBlockSlice(source: body, id: blockId) else { return nil }
+            return NoteBlock.blocks(from: MarkdownKt.parseMarkdown(source: slice))
+        }
+        let document = MarkdownKt.parseMarkdown(source: body)
+        let selected: MarkdownDocument
+        if let heading {
+            guard let section = MarkdownKt.markdownSliceToSection(document: document, heading: heading) else { return nil }
+            selected = section
+        } else {
+            selected = document
+        }
+        return NoteBlock.blocks(from: selected)
+    }
+
+    func templatesConfig() -> EngineAnswer<TemplateConfiguration> {
+        answer { client in TemplateConfiguration(try client.templatesConfig()) }
+    }
+
+    func dailyNotesConfig() -> EngineAnswer<DailyNotesConfiguration> {
+        answer { client in DailyNotesConfiguration(try client.dailyNotesConfig()) }
+    }
+
+    func setDailyNotesConfig(
+        _ configuration: DailyNotesConfiguration
+    ) -> EngineAnswer<DailyNotesConfiguration> {
+        answer { client in
+            DailyNotesConfiguration(
+                try client.setDailyNotesConfig(config: configuration.sharedLogicValue))
+        }
+    }
+
+    func zkPrefixerConfig() -> EngineAnswer<ZkPrefixerConfiguration> {
+        answer { client in ZkPrefixerConfiguration(try client.zkPrefixerConfig()) }
+    }
+
+    func setZkPrefixerConfig(
+        _ configuration: ZkPrefixerConfiguration
+    ) -> EngineAnswer<ZkPrefixerConfiguration> {
+        answer { client in
+            ZkPrefixerConfiguration(
+                try client.setZkPrefixerConfig(config: configuration.sharedLogicValue))
+        }
+    }
+
+    func dailyNote(title: String, datePath: String, body: String) -> EngineAnswer<NoteDocument> {
+        answer { client in
+            NoteDocument(try client.dailyNote(title: title, body: body, datePath: datePath))
+        }
+    }
+
+    func setTemplatesConfig(_ configuration: TemplateConfiguration) -> EngineAnswer<TemplateConfiguration> {
+        answer { client in
+            TemplateConfiguration(try client.setTemplatesConfig(config: configuration.sharedLogicValue))
+        }
+    }
+
+    func templates() -> EngineAnswer<[String]> {
+        answer { client in try client.templates().templates }
+    }
+
+    func readTemplate(_ path: String) -> EngineAnswer<String> {
+        answer { client in try client.readTemplate(path: path).source }
+    }
+
     func show(_ target: String) -> EngineAnswer<NoteDocument> {
         answer { client in NoteDocument(try client.show(note: target)) }
     }
@@ -323,6 +573,14 @@ private final class EngineCore: @unchecked Sendable {
         answer { client in
             try client.backlinks(note: target).backlinks.map {
                 BacklinkSummary(source: NoteSummary($0.source), predicate: $0.predicate)
+            }
+        }
+    }
+
+    func unlinkedMentions(_ target: String) -> EngineAnswer<[UnlinkedMentionSummary]> {
+        answer { client in
+            try client.unlinkedMentions(note: target).mentions.map {
+                UnlinkedMentionSummary(source: NoteSummary($0.source), term: $0.term)
             }
         }
     }
@@ -337,15 +595,25 @@ private final class EngineCore: @unchecked Sendable {
         }
     }
 
+    func setStarred(_ target: String, starred: Bool) -> EngineAnswer<NoteDocument> {
+        answer { client in
+            NoteDocument(try client.setStarred(note: target, starred: starred))
+        }
+    }
+
     /// Creates a note and answers the file the engine wrote, not a guess at it.
     ///
     /// The title is validated by the screen before this is called, so the engine's own refusal here
     /// is the one thing the form cannot check: a title nothing can be named after, or a vault that
     /// refuses the write. Both arrive as the engine's message.
-    func create(title: String, type: String?, tags: [String]) -> EngineAnswer<NoteDocument> {
+    func create(title: String, type: String?, tags: [String], body: String = "") -> EngineAnswer<NoteDocument> {
         answer { client in
-            NoteDocument(try client.create(title: title, type: type, tags: tags, body: nil))
+            NoteDocument(try client.create(title: title, type: type, tags: tags, body: body))
         }
+    }
+
+    func createZettel(prefix: String, body: String) -> EngineAnswer<NoteDocument> {
+        answer { client in NoteDocument(try client.createZettel(prefix: prefix, body: body)) }
     }
 
     /// Retitles a note and answers the moved note with the paths and counts only a rename publishes.
@@ -432,6 +700,7 @@ extension NoteDocument {
         kind = shown.kind
         path = shown.path
         tags = shown.tags
+        starred = shown.note.starred
         properties = shown.properties.map { property in
             NotePropertyRow(key: property.key, value: property.value.compact, dateValue: property.dateValue)
         }

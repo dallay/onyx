@@ -8,6 +8,7 @@
 
 /* Begin PBXFileReference section */
 		A49CFD63DEA202D2D91DB9D3 /* onyx.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = onyx.app; sourceTree = BUILT_PRODUCTS_DIR; };
+		F72C11A881D54BA7A2391AF0 /* appTests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = appTests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
 		B5CA0C6D31B66EF4CF7614F8 /* Info.plist */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = text.plist.info; name = Info.plist; path = src/Info.plist; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
@@ -30,10 +31,22 @@
 			path = src;
 			sourceTree = SOURCE_ROOT;
 		};
+		E2F31BC5271D4B5DB3E20F02 /* tests */ = {
+			isa = PBXFileSystemSynchronizedRootGroup;
+			path = tests;
+			sourceTree = SOURCE_ROOT;
+		};
 /* End PBXFileSystemSynchronizedRootGroup section */
 
 /* Begin PBXFrameworksBuildPhase section */
 		02E8D6E0720B90BB6ED7B9B4 /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		A8D9F0C1B2E34A56A7B8C9D0 /* Frameworks */ = {
 			isa = PBXFrameworksBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
@@ -49,6 +62,7 @@
 				94B4317B4C9F889501505013 /* Products */,
 				B5CA0C6D31B66EF4CF7614F8 /* Info.plist */,
 				21A598F0A89A5FBE9878140A /* src */,
+				E2F31BC5271D4B5DB3E20F02 /* tests */,
 			);
 			sourceTree = "<group>";
 		};
@@ -56,11 +70,30 @@
 			isa = PBXGroup;
 			children = (
 				A49CFD63DEA202D2D91DB9D3 /* onyx.app */,
+				F72C11A881D54BA7A2391AF0 /* appTests.xctest */,
 			);
 			name = Products;
 			sourceTree = "<group>";
 		};
 /* End PBXGroup section */
+
+/* Begin PBXContainerItemProxy section */
+		B1C2D3E4F5A6478899A0B1C2 /* PBXContainerItemProxy */ = {
+			isa = PBXContainerItemProxy;
+			containerPortal = 5C428D8D49DE9B4FE92CA3DF /* Project object */;
+			proxyType = 1;
+			remoteGlobalIDString = EBADC742E15BFA0F64A10094;
+			remoteInfo = app;
+		};
+/* End PBXContainerItemProxy section */
+
+/* Begin PBXTargetDependency section */
+		C2D3E4F5A6B7488990A1B2C3 /* PBXTargetDependency */ = {
+			isa = PBXTargetDependency;
+			target = EBADC742E15BFA0F64A10094 /* app */;
+			targetProxy = B1C2D3E4F5A6478899A0B1C2 /* PBXContainerItemProxy */;
+		};
+/* End PBXTargetDependency section */
 
 /* Begin PBXNativeTarget section */
 		EBADC742E15BFA0F64A10094 /* app */ = {
@@ -84,6 +117,27 @@
 			productReference = A49CFD63DEA202D2D91DB9D3 /* onyx.app */;
 			productType = "com.apple.product-type.application";
 		};
+		6A2B3C4D5E6F708192A3B4C5 /* appTests */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = D3E4F5A6B7C8490A1B2C3D4E /* Build configuration list for PBXNativeTarget "appTests" */;
+			buildPhases = (
+				D4F5A6B7C8D940E1A2B3C4D5 /* Sources */,
+				A8D9F0C1B2E34A56A7B8C9D0 /* Frameworks */,
+				C3E4F5A6B7C849D0A1B2C3D4 /* Resources */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+				C2D3E4F5A6B7488990A1B2C3 /* PBXTargetDependency */,
+			);
+			fileSystemSynchronizedGroups = (
+				E2F31BC5271D4B5DB3E20F02 /* tests */,
+			);
+			name = appTests;
+			productName = appTests;
+			productReference = F72C11A881D54BA7A2391AF0 /* appTests.xctest */;
+			productType = "com.apple.product-type.bundle.unit-test";
+		};
 /* End PBXNativeTarget section */
 
 /* Begin PBXProject section */
@@ -93,6 +147,11 @@
 				BuildIndependentTargetsInParallel = 1;
 				LastSwiftUpdateCheck = 2630;
 				LastUpgradeCheck = 2700;
+				TargetAttributes = {
+					6A2B3C4D5E6F708192A3B4C5 = {
+						TestTargetID = EBADC742E15BFA0F64A10094;
+					};
+				};
 			};
 			buildConfigurationList = CB5A5C54E118B231298A7105 /* Build configuration list for PBXProject "module" */;
 			developmentRegion = en;
@@ -109,12 +168,20 @@
 			projectRoot = "";
 			targets = (
 				EBADC742E15BFA0F64A10094 /* app */,
+				6A2B3C4D5E6F708192A3B4C5 /* appTests */,
 			);
 		};
 /* End PBXProject section */
 
 /* Begin PBXResourcesBuildPhase section */
 		B1068CD70AF81464D0EF2C59 /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		C3E4F5A6B7C849D0A1B2C3D4 /* Resources */ = {
 			isa = PBXResourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
@@ -143,6 +210,13 @@
 
 /* Begin PBXSourcesBuildPhase section */
 		19D2F8FC52971908865C3460 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		D4F5A6B7C8D940E1A2B3C4D5 /* Sources */ = {
 			isa = PBXSourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
@@ -353,6 +427,42 @@
 			};
 			name = Debug;
 		};
+		E4F5A6B7C8490A1B2C3D4E5F /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				BUNDLE_LOADER = "$(TEST_HOST)";
+				GENERATE_INFOPLIST_FILE = YES;
+				IPHONEOS_DEPLOYMENT_TARGET = 18.0;
+				PRODUCT_BUNDLE_IDENTIFIER = com.dallay.onyx.tests;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SKIP_INSTALL = YES;
+				SDKROOT = iphoneos;
+				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
+				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = "1,2";
+				TEST_HOST = "$(BUILT_PRODUCTS_DIR)/onyx.app/onyx";
+				TEST_TARGET_NAME = app;
+			};
+			name = Debug;
+		};
+		F5A6B7C8D940E1A2B3C4D5E6 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				BUNDLE_LOADER = "$(TEST_HOST)";
+				GENERATE_INFOPLIST_FILE = YES;
+				IPHONEOS_DEPLOYMENT_TARGET = 18.0;
+				PRODUCT_BUNDLE_IDENTIFIER = com.dallay.onyx.tests;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SKIP_INSTALL = YES;
+				SDKROOT = iphoneos;
+				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
+				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = "1,2";
+				TEST_HOST = "$(BUILT_PRODUCTS_DIR)/onyx.app/onyx";
+				TEST_TARGET_NAME = app;
+			};
+			name = Release;
+		};
 /* End XCBuildConfiguration section */
 
 /* Begin XCConfigurationList section */
@@ -361,6 +471,15 @@
 			buildConfigurations = (
 				0FD5E7EEE286A5FAF63D1539 /* Debug */,
 				32E3F5C4A9879D9D3A791DD8 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		D3E4F5A6B7C8490A1B2C3D4E /* Build configuration list for PBXNativeTarget "appTests" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				E4F5A6B7C8490A1B2C3D4E5F /* Debug */,
+				F5A6B7C8D940E1A2B3C4D5E6 /* Release */,
 			);
 			defaultConfigurationIsVisible = 0;
 			defaultConfigurationName = Release;

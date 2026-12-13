@@ -16,8 +16,15 @@ import com.dallay.onyx.engine.OnyxClient
 import com.dallay.onyx.engine.PropertyOperation
 import com.dallay.onyx.engine.ShowResult
 import com.dallay.onyx.engine.SnapshotEntry
+import com.dallay.onyx.engine.TemplateProcessor
+import com.dallay.onyx.engine.TemplatesConfig
 import com.dallay.onyx.engine.TreeEntry
+import com.dallay.onyx.engine.UnlinkedMention
+import com.dallay.onyx.engine.ZkPrefixerConfig
+import com.dallay.onyx.engine.ZkPrefixerProcessor
+import com.dallay.onyx.engine.insertTemplateText
 import com.dallay.onyx.engine.notesInPaneOrder
+import com.dallay.onyx.engine.uniqueZkPrefix
 import com.dallay.onyx.graphmodel.LocalNoteGraph
 import com.dallay.onyx.graphmodel.WholeVaultQueryMatches
 import com.dallay.onyx.graphmodel.WholeVaultFilters
@@ -54,6 +61,7 @@ import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.JsonUnquotedLiteral
+import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.buildJsonArray
 import java.io.IOException
 import java.nio.file.Files
@@ -88,7 +96,6 @@ const val QUICK_SWITCHER_DEBOUNCE_MS: Long = 140L
  * file needs and short enough that a wedged write is not felt as a hang.
  */
 private const val RECENTS_FLUSH_TIMEOUT_MS: Long = 2_000L
-
 /** Time represented by one deterministic whole-vault timelapse frame. */
 private const val WHOLE_VAULT_TIMELAPSE_FRAME_MS: Long = 16L
 
@@ -334,6 +341,17 @@ enum class NotePaneMode {
     WholeVault,
 }
 
+/** One request to move the note body's scroll position to a heading line. */
+internal data class OutlineJumpRequest(val path: String, val line: Int, val sequence: Int)
+
+/** A read-only deck made from one note's Markdown body. */
+internal data class SlidePresentation(
+    val path: String,
+    val title: String,
+    val slides: List<String>,
+    val index: Int,
+)
+
 /**
  * Owns the state of the single desktop window: the start screen while no vault is open, and the
  * engine session of the vault that is.
@@ -445,6 +463,22 @@ class OnyxDesktopState(
     var tabs by mutableStateOf<List<NoteRef>>(emptyList())
         private set
 
+    /** Whether a workspace snapshot is being read or written. */
+    var workspaceBusy by mutableStateOf(false)
+        private set
+
+    /** Success message from the last workspace action. */
+    var workspaceNotice by mutableStateOf<String?>(null)
+        private set
+
+    /** Error from the last workspace action. */
+    var workspaceError by mutableStateOf<String?>(null)
+        private set
+
+    private var workspaceGeneration = 0
+    private var pendingWorkspacePaneMode: NotePaneMode? = null
+    private var pendingWorkspacePath: String? = null
+
     /** The position of the active tab in [tabs], or `-1` when no tab is open. */
     val activeTabIndex: Int
         get() = selected?.let { active -> tabs.indexOfFirst { it.path == active.path } } ?: -1
@@ -453,8 +487,30 @@ class OnyxDesktopState(
     var note by mutableStateOf<ShowResult?>(null)
         private set
 
+    /** Top-level Markdown headings for the note currently shown in the document pane. */
+    var outlineHeadings by mutableStateOf<List<MarkdownOutlineHeading>>(emptyList())
+        private set
+
+    /** The read-only slide deck currently presented, or `null` when presentation mode is closed. */
+    internal var slidePresentation by mutableStateOf<SlidePresentation?>(null)
+        private set
+
+    /** Number of slides in the current note's parsed body, or zero when it has none. */
+    var slideCount by mutableStateOf(0)
+        private set
+
+    /** The latest outline navigation request, or `null` when the outline has not requested a jump. */
+    internal var outlineJumpRequest by mutableStateOf<OutlineJumpRequest?>(null)
+        private set
+
+    private var outlineJumpSequence = 0
+
     /** The notes whose relationships point at [selected]. */
     var backlinks by mutableStateOf<List<Backlink>>(emptyList())
+        private set
+
+    /** Notes whose prose mentions [selected]'s title or aliases without a wikilink. */
+    var unlinkedMentions by mutableStateOf<List<UnlinkedMention>>(emptyList())
         private set
 
     /**
@@ -654,8 +710,20 @@ class OnyxDesktopState(
     var backlinksError by mutableStateOf<String?>(null)
         private set
 
+    /** Whether the selected note's unlinked mentions are still being read. */
+    var unlinkedMentionsBusy by mutableStateOf(false)
+        private set
+
+    /** Why the unlinked-mentions section is empty although a note is selected, if it failed. */
+    var unlinkedMentionsError by mutableStateOf<String?>(null)
+        private set
+
     /** Whether a query of the current [generation] is still running. */
     var busy by mutableStateOf(false)
+        private set
+
+    /** Whether today's note is being read or created. */
+    var dailyNoteBusy by mutableStateOf(false)
         private set
 
     /** Whether the note pane is editing the body of [selected] instead of rendering it. */
@@ -681,14 +749,105 @@ class OnyxDesktopState(
      */
     var draftSelection by mutableStateOf(0..0)
 
+    /** The slash token under the draft caret, or `null` when the slash menu is closed. */
+    var slashCommandContext by mutableStateOf<SlashCommandContext?>(null)
+        private set
+
+    /** The highlighted row in [slashCommandOptions], or zero when no menu is open. */
+    var slashCommandSelection by mutableStateOf(0)
+        private set
+
+    /** Whether microphone start or stop is still running. */
+    var audioRecordingBusy by mutableStateOf(false)
+        private set
+
+    /** Why this host could not start or finish the last recording. */
+    var audioRecordingError by mutableStateOf<String?>(null)
+        private set
+
+    /** Whether the editor currently owns a microphone capture session. */
+    val audioRecording: Boolean get() = audioRecordingSession != null
+
+    private var audioRecordingSession: AudioRecordingSession? = null
+    private var audioRecordingRelativePath: String? = null
+    private val pendingAudioPaths = mutableListOf<String>()
+    private var audioRecordingGeneration = 0
+
+    /** Whether the editor's template selector is open. */
+    var templateDialogOpen by mutableStateOf(false)
+        private set
+
+    /** Whether the selector is showing its folder and date/time format settings. */
+    var templateSettingsOpen by mutableStateOf(false)
+        private set
+
+    /** The vault's configured template folder and date/time formats. */
+    var templatesConfig by mutableStateOf(TemplatesConfig())
+        private set
+
+    /** The available templates, as vault-relative paths in display order. */
+    var templatePaths by mutableStateOf<List<String>>(emptyList())
+        private set
+
+    /** Whether the selector is loading its list or a selected template. */
+    var templateBusy by mutableStateOf(false)
+        private set
+
+    /** Whether the settings form is being saved. */
+    var templateSaving by mutableStateOf(false)
+        private set
+
+    /** Why the last template load, read or configuration save failed. */
+    var templateError by mutableStateOf<String?>(null)
+        private set
+
+    /** Whether the ZK Prefixer settings dialog is open. */
+    var zkPrefixerSettingsOpen by mutableStateOf(false)
+        private set
+
+    /** The editable ID format and optional template path in the ZK Prefixer settings dialog. */
+    var zkPrefixerFormat by mutableStateOf("YYYYMMDDHHmm")
+        private set
+    var zkPrefixerTemplate by mutableStateOf<String?>(null)
+        private set
+    var zkPrefixerTemplates by mutableStateOf<List<String>>(emptyList())
+        private set
+
+    /** Whether the ZK Prefixer configuration is being loaded or saved. */
+    var zkPrefixerSettingsBusy by mutableStateOf(false)
+        private set
+
+    /** Why the ZK Prefixer configuration could not be loaded or saved. */
+    var zkPrefixerSettingsError by mutableStateOf<String?>(null)
+        private set
+
     /** What [startEdit] put in [draft], so an untouched editor is not reported as unsaved. */
     private var seededDraft = ""
+
+    private var dismissedSlashCommand: Pair<String, SlashCommandContext>? = null
 
     /** The path of the note [draft] belongs to, or `null` while nothing is being edited. */
     private var editedPath: String? = null
 
+    private var savedTemplatesConfig = TemplatesConfig()
+    private var templateConfigVaultPath: Path? = null
+    private var templateGeneration = 0
+    private var zkPrefixerGeneration = 0
+
     /** Whether [draft] holds text that has not reached the file yet. */
     val hasUnsavedDraft: Boolean get() = editing && draft != seededDraft
+
+    /** Editor commands matching the slash query and available in the current window context. */
+    internal val slashCommandOptions: List<PaletteCommand>
+        get() {
+            val context = slashCommandContext ?: return emptyList()
+            val available = commandPaletteCommands().associateBy { it.spec.id }
+            return slashCommandResults(context.query).mapNotNull { result ->
+                available[result.id]?.let { command ->
+                    command.copy(spec = command.spec.copy(title = result.title))
+                }
+            }
+        }
 
     /**
      * The Properties sections the user opened or closed, by note path; a path that is absent here
@@ -709,13 +868,28 @@ class OnyxDesktopState(
     var selectedTag by mutableStateOf<String?>(null)
         private set
 
+    /** Whether the notes pane is showing only paths in the vault's starred manifest. */
+    var starredFilterEnabled by mutableStateOf(false)
+        private set
+
+    /** Why the current note's starred state could not be written. */
+    var starredError by mutableStateOf<String?>(null)
+        private set
+
     /** Whether the Tags section of the notes pane is expanded; the user's choice for the session. */
     var tagsExpanded by mutableStateOf(true)
         private set
 
-    /** The notes the notes pane lists: every note of the vault, or only those [selectedTag] tags. */
+    /** The notes whose paths appear in the vault's starred manifest. */
+    val starredNotes: List<NoteRef>
+        get() = notes.filter { it.starred }
+
+    /** The notes the pane lists after its optional tag and starred filters. */
     val visibleNotes: List<NoteRef>
-        get() = selectedTag?.let { notesTagged(notes, it) } ?: notes
+        get() {
+            val tagged = selectedTag?.let { notesTagged(notes, it) } ?: notes
+            return if (starredFilterEnabled) tagged.filter { it.starred } else tagged
+        }
 
     /**
      * The Properties row the inline editor is open on, or `null` when no row is being edited.
@@ -763,6 +937,10 @@ class OnyxDesktopState(
      * says what exists, the listing says what each note is called.
      */
     var vaultEntries by mutableStateOf<List<TreeEntry>>(emptyList())
+        private set
+
+    /** A short confirmation after Markdown files have been copied into this vault. */
+    var importNotice by mutableStateOf<String?>(null)
         private set
 
     /** The vault-relative path of the note-creation form's target folder, or `null` while closed. */
@@ -895,12 +1073,16 @@ class OnyxDesktopState(
 
     private var client: OnyxClient? = null
     private var generation = 0
+    private var dailyNoteGeneration = 0
 
     /** Bumped by every history query, so an answer for a closed browser is never published. */
     private var snapshotsGeneration = 0
 
     /** Bumped by every graph query, so an answer for a note the user left is dropped. */
     private var graphGeneration = 0
+
+    /** Bumped by every unlinked-mentions query, independently of other pane requests. */
+    private var unlinkedMentionsGeneration = 0
 
     private val wholeVaultStateLock = Any()
 
@@ -1013,6 +1195,8 @@ class OnyxDesktopState(
     fun closeVault() {
         if (refuseWhileEditing("leaving this vault")) return
         generation += 1
+        dailyNoteGeneration += 1
+        dailyNoteBusy = false
         val mine = generation
         busy = false
         val active = synchronized(wholeVaultStateLock) {
@@ -1028,9 +1212,12 @@ class OnyxDesktopState(
         tabs = emptyList()
         backlinks = emptyList()
         backlinksError = null
+        clearUnlinkedMentions()
         error = null
         notePaneMode = NotePaneMode.Document
         selectedTag = null
+        starredFilterEnabled = false
+        starredError = null
         clearGraph()
         clearWholeVault()
         closeQuickSwitcher()
@@ -1128,6 +1315,14 @@ class OnyxDesktopState(
      * and [vault] is still the session the user wants.
      */
     private fun start(vault: Path, create: Boolean) {
+        dailyNoteGeneration += 1
+        dailyNoteBusy = false
+        workspaceGeneration += 1
+        workspaceBusy = false
+        workspaceNotice = null
+        workspaceError = null
+        pendingWorkspacePaneMode = null
+        pendingWorkspacePath = null
         val previous = client
         val mine = begin()
         scope.launch {
@@ -1166,9 +1361,12 @@ class OnyxDesktopState(
                 tabs = emptyList()
                 backlinks = emptyList()
                 backlinksError = null
+                clearUnlinkedMentions()
                 error = null
                 notePaneMode = NotePaneMode.Document
                 selectedTag = null
+                starredFilterEnabled = false
+                starredError = null
                 clearGraph()
                 clearWholeVault()
                 localGraphOptions = preferencesToApply.localGraphOptions
@@ -1412,10 +1610,15 @@ class OnyxDesktopState(
      */
     fun select(target: NoteRef) {
         if (client == null) return
+        if (pendingWorkspacePath != null && pendingWorkspacePath != target.path) {
+            pendingWorkspacePaneMode = null
+            pendingWorkspacePath = null
+        }
         // The note being edited keeps the pane until Save or Cancel, so a click in the list can
         // never drop a draft the user never sent. Refresh still re-reads the file; it never touches
         // the draft either.
         if (editing) return
+        starredError = null
         val sameNote = selected?.path == target.path
         if (sameNote && busy) return
 
@@ -1429,7 +1632,12 @@ class OnyxDesktopState(
             clearPropertyEdit()
             clearPropertyDrafts()
             note = null
+            outlineHeadings = emptyList()
+            outlineJumpRequest = null
+            slidePresentation = null
+            slideCount = 0
             backlinks = emptyList()
+            clearUnlinkedMentions()
             // The browser shows the history of the note it was opened for: a restore it confirms
             // names that note, so it closes rather than restoring one the pane no longer shows.
             if (snapshotsOpen) cancelSnapshots()
@@ -1442,10 +1650,26 @@ class OnyxDesktopState(
             notePaneMode = NotePaneMode.Document
             clearGraph()
         }
-        launchQuery { active, mine -> load(active, open, mine) }
-        // The graph is the pane's other view of the same note, so it follows the same selection:
-        // a click in the notes list or on a node re-centres it on the note that is now open.
-        if (notePaneMode == NotePaneMode.Graph) loadGraph()
+        launchQuery { active, mine ->
+            load(active, open, mine)
+            if (!isCurrent(mine)) return@launchQuery
+            val restoredMode = pendingWorkspacePaneMode
+            if (pendingWorkspacePath == open.path && restoredMode != null) {
+                pendingWorkspacePaneMode = null
+                pendingWorkspacePath = null
+                applyWorkspacePaneMode(restoredMode)
+            } else if (notePaneMode == NotePaneMode.Graph) {
+                // The graph is the pane's other view of the same note, so it follows the same
+                // selection and only starts after the note payload is current.
+                loadGraph()
+            }
+        }
+    }
+
+    /** Selects a uniformly chosen note from the open vault, if it has any. */
+    internal fun openRandomNote(nextIndex: (Int) -> Int = { kotlin.random.Random.Default.nextInt(it) }) {
+        if (client == null || editing) return
+        chooseRandomNote(notes, nextIndex)?.let(::select)
     }
 
     /**
@@ -1488,6 +1712,53 @@ class OnyxDesktopState(
         if (notePaneMode == NotePaneMode.Document) return
         notePaneMode = NotePaneMode.Document
         clearGraph()
+    }
+
+    private fun applyWorkspacePaneMode(mode: NotePaneMode) {
+        when (mode) {
+            NotePaneMode.Document -> showDocument()
+            NotePaneMode.Graph -> showGraph()
+            NotePaneMode.WholeVault -> showWholeVault()
+        }
+    }
+
+    /** Publishes headings only when [body] still belongs to the shown note at [path]. */
+    fun publishOutline(path: String, body: String, document: MarkdownDocument) {
+        if (selected?.path != path || note?.path != path || noteBody(note?.source.orEmpty()) != body) return
+        outlineHeadings = markdownOutline(document)
+    }
+
+    /** Shows the document and asks its heading at [line] to scroll into view. */
+    fun jumpToHeading(path: String, line: Int) {
+        if (editing || selected?.path != path || outlineHeadings.none { it.line == line }) return
+        if (notePaneMode != NotePaneMode.Document) showDocument()
+        outlineJumpSequence += 1
+        outlineJumpRequest = OutlineJumpRequest(path, line, outlineJumpSequence)
+    }
+
+    /** Opens the currently shown note as read-only slides, split at horizontal rules. */
+    fun startPresentation() {
+        val shown = note ?: return
+        val path = selected?.path ?: return
+        if (editing || busy || shown.path != path) return
+        val body = noteBody(shown.source)
+        scope.launch {
+            val slides = withContext(Dispatchers.Default) { markdownSlides(body) }
+            if (selected?.path != path || note?.path != path || slides.isEmpty()) return@launch
+            slidePresentation = SlidePresentation(path, shown.title, slides, index = 0)
+        }
+    }
+
+    /** Moves to a valid slide index; the deck never changes the note body. */
+    fun movePresentation(delta: Int) {
+        val deck = slidePresentation ?: return
+        val index = (deck.index + delta).coerceIn(0, deck.slides.lastIndex)
+        slidePresentation = deck.copy(index = index)
+    }
+
+    /** Closes the read-only slide deck. */
+    fun closePresentation() {
+        slidePresentation = null
     }
 
     /**
@@ -2153,6 +2424,49 @@ class OnyxDesktopState(
         selectedTag = null
     }
 
+    /** Shows only manifest-starred notes, or returns to the current tag-filtered list. */
+    fun toggleStarredFilter() {
+        if (client == null) return
+        starredFilterEnabled = !starredFilterEnabled
+    }
+
+    /** Updates the vault-level starred manifest without changing the note's frontmatter. */
+    fun toggleStarred() {
+        val active = client ?: return
+        val shown = note ?: return
+        if (refusePropertyWhileEditing("changing its starred state") || busy || propertyBusy) return
+
+        val shouldStar = !shown.note.starred
+        val mine = begin()
+        starredError = null
+        scope.launch {
+            try {
+                val saved = withContext(Dispatchers.IO) {
+                    active.setStarred(shown.path, shouldStar)
+                }
+                if (!isCurrent(mine)) return@launch
+                note = saved
+                notes = notes.map { listed -> if (listed.path == saved.path) saved.note else listed }
+                selected = saved.note
+                refreshTab(saved.path, saved.note)
+
+                val refreshed = withContext(Dispatchers.IO) { active.list() }
+                if (!isCurrent(mine)) return@launch
+                notes = refreshed.notes
+                val fresh = notes.firstOrNull { it.path == saved.path } ?: saved.note
+                selected = fresh
+                refreshTab(saved.path, fresh)
+                if (notePaneMode == NotePaneMode.Graph) loadGraph()
+            } catch (failure: CancellationException) {
+                throw failure
+            } catch (failure: Exception) {
+                if (isCurrent(mine)) starredError = describe(failure)
+            } finally {
+                end(mine)
+            }
+        }
+    }
+
     /**
      * The rows the pane draws for the shown note: the note's frontmatter with the panel's staged
      * rows over it.
@@ -2431,6 +2745,7 @@ class OnyxDesktopState(
                 propertyEditor = null
                 propertyError = null
                 propertyBusy = false
+                reloadUnlinkedMentions(active, fresh)
                 // The graph is the pane's other view of the same note, so its labels follow.
                 if (notePaneMode == NotePaneMode.Graph) loadGraph()
             } catch (failure: CancellationException) {
@@ -2494,6 +2809,7 @@ class OnyxDesktopState(
                 propertyEditor = null
                 propertyError = null
                 propertyBusy = false
+                reloadUnlinkedMentions(active, fresh)
                 // The graph is the pane's other view of the same note, so its labels follow.
                 if (notePaneMode == NotePaneMode.Graph) loadGraph()
             } catch (failure: CancellationException) {
@@ -2579,6 +2895,7 @@ class OnyxDesktopState(
         note = null
         backlinks = emptyList()
         backlinksError = null
+        clearUnlinkedMentions()
         clearGraph()
         clearEdit()
         clearPropertyEdit()
@@ -2625,6 +2942,118 @@ class OnyxDesktopState(
         if (reloadsVault) loadWholeVault()
     }
 
+    /** Saves the current tab, pane and note-list filters beside the open vault. */
+    fun saveWorkspace() {
+        if (refuseWhileEditing("saving a workspace") || busy || workspaceBusy) return
+        val vault = openedVault ?: return
+        val snapshot = WorkspaceSnapshot(
+            tabs = tabs.map { it.path },
+            selectedPath = selected?.path,
+            paneMode = notePaneMode.name,
+            selectedTag = selectedTag,
+            starredOnly = starredFilterEnabled,
+        )
+        val mine = ++workspaceGeneration
+        workspaceBusy = true
+        workspaceNotice = null
+        workspaceError = null
+        scope.launch {
+            try {
+                withContext(Dispatchers.IO) { WorkspaceStore.save(vault, snapshot) }
+                if (isCurrentWorkspaceOperation(mine, vault)) workspaceNotice = "Workspace saved."
+            } catch (failure: CancellationException) {
+                throw failure
+            } catch (failure: Exception) {
+                if (isCurrentWorkspaceOperation(mine, vault)) workspaceError = describe(failure)
+            } finally {
+                if (mine == workspaceGeneration) workspaceBusy = false
+            }
+        }
+    }
+
+    /** Restores a validated workspace snapshot without applying stale paths to the current vault. */
+    fun restoreWorkspace() {
+        if (refuseWhileEditing("restoring a workspace") || busy || workspaceBusy) return
+        val vault = openedVault ?: return
+        val mine = ++workspaceGeneration
+        workspaceBusy = true
+        workspaceNotice = null
+        workspaceError = null
+        scope.launch {
+            try {
+                val saved = withContext(Dispatchers.IO) { WorkspaceStore.load(vault) }
+                if (!isCurrentWorkspaceOperation(mine, vault)) return@launch
+                if (saved == null) {
+                    workspaceNotice = "No saved workspace for this vault."
+                    return@launch
+                }
+                val restored = normalizeWorkspace(saved, notes)
+                val restoredTabs = restored.tabs.mapNotNull { path -> notes.firstOrNull { it.path == path } }
+                val restoredSelection = restored.selectedPath?.let { path -> notes.firstOrNull { it.path == path } }
+                val mode = NotePaneMode.valueOf(restored.paneMode)
+                tabs = restoredTabs
+                selectedTag = restored.selectedTag
+                starredFilterEnabled = restored.starredOnly
+                workspaceNotice = "Workspace restored."
+
+                if (restoredSelection == null) {
+                    selected = null
+                    note = null
+                    notePaneMode = NotePaneMode.Document
+                    clearGraph()
+                    if (mode == NotePaneMode.WholeVault) showWholeVault()
+                } else if (selected?.path == restoredSelection.path && note?.path == restoredSelection.path && !busy) {
+                    applyWorkspacePaneMode(mode)
+                } else {
+                    pendingWorkspacePaneMode = mode
+                    pendingWorkspacePath = restoredSelection.path
+                    notePaneMode = NotePaneMode.Document
+                    select(restoredSelection)
+                }
+            } catch (failure: CancellationException) {
+                throw failure
+            } catch (failure: Exception) {
+                if (isCurrentWorkspaceOperation(mine, vault)) workspaceError = describe(failure)
+            } finally {
+                if (mine == workspaceGeneration) workspaceBusy = false
+            }
+        }
+    }
+
+    /** Dismisses the last workspace confirmation or error. */
+    fun dismissWorkspaceMessage() {
+        workspaceNotice = null
+        workspaceError = null
+    }
+
+    /** Imports Markdown files from [source] into [destination] without changing existing vault files. */
+    fun importMarkdown(source: Path, destination: String) {
+        if (editing) {
+            error = "Save or cancel the body of ${selected?.title ?: "the note"} before importing files."
+            return
+        }
+        val active = client ?: return
+        importNotice = null
+        launchQuery { active, mine ->
+            val imported = withContext(Dispatchers.IO) {
+                active.importMarkdown(source.toString(), destination)
+            }
+            if (!isCurrent(mine)) return@launchQuery
+            val listed = withContext(Dispatchers.IO) { active.list() }
+            if (!isCurrent(mine)) return@launchQuery
+            val tree = withContext(Dispatchers.IO) { active.tree() }
+            if (!isCurrent(mine)) return@launchQuery
+            notes = notesInPaneOrder(listed.notes)
+            vaultEntries = tree.entries
+            importNotice = "Imported ${imported.count} Markdown files."
+        }
+    }
+
+    /** Dismisses the last import confirmation. */
+    fun dismissImportNotice() {
+        importNotice = null
+    }
+
     /**
      * Starts editing the body of the shown note: [draft] is seeded from the file **without** its
      * frontmatter block.
@@ -2640,7 +3069,57 @@ class OnyxDesktopState(
         seededDraft = draft
         editedPath = shown.path
         draftSelection = 0..0
+        audioRecordingError = null
+        clearSlashCommandState()
         editing = true
+    }
+
+    /** Updates the body and caret from the editor, and detects an active slash token. */
+    fun updateDraft(text: String, selection: IntRange) {
+        draft = text
+        draftSelection = selection
+        val detected = slashCommandContext(text, selection.first, selection.last)
+        val dismissed = dismissedSlashCommand
+        val next = if (dismissed != null && dismissed.first == text && dismissed.second == detected) {
+            null
+        } else {
+            detected
+        }
+        if (next != slashCommandContext) slashCommandSelection = 0
+        if (dismissed != null && (detected != dismissed.second || text != dismissed.first)) {
+            dismissedSlashCommand = null
+        }
+        slashCommandContext = next
+    }
+
+    private fun clearSlashCommandState() {
+        slashCommandContext = null
+        slashCommandSelection = 0
+        dismissedSlashCommand = null
+    }
+
+    /** Moves the highlighted slash command by [delta], wrapping around the available results. */
+    fun moveSlashCommandSelection(delta: Int) {
+        val count = slashCommandOptions.size
+        if (count == 0) return
+        slashCommandSelection = (slashCommandSelection + delta).mod(count)
+    }
+
+    /** Closes the menu for the current text/caret without changing the draft. */
+    fun dismissSlashCommand() {
+        val context = slashCommandContext ?: return
+        dismissedSlashCommand = draft to context
+        slashCommandContext = null
+        slashCommandSelection = 0
+    }
+
+    /** Removes the current slash token and runs the matching editor command. */
+    fun runSlashCommand(id: String) {
+        val command = slashCommandOptions.firstOrNull { it.spec.id == id } ?: return
+        val context = slashCommandContext ?: return
+        val edit = removeSlashCommandInput(draft, context) ?: return
+        updateDraft(edit.text, edit.selection..edit.selection)
+        command.run()
     }
 
     /**
@@ -2654,6 +3133,438 @@ class OnyxDesktopState(
         clearEdit()
     }
 
+    /** Starts a WAV capture and stores the host session until Stop or Cancel. */
+    fun startAudioRecording(services: HostServices) {
+        if (!editing || busy || audioRecordingBusy || audioRecording) return
+        if (!services.supportsAudioRecording) {
+            audioRecordingError = "Audio recording is not available on this device."
+            return
+        }
+        val vault = openedVault ?: return
+        val notePath = editedPath ?: return
+        val relative = nextAudioAttachmentPath(vault)
+        if (relative == null) {
+            audioRecordingError = "The vault's Audio folder is not a regular directory."
+            return
+        }
+        val destination = vault.resolve(relative)
+        val mine = ++audioRecordingGeneration
+        audioRecordingBusy = true
+        audioRecordingError = null
+        scope.launch {
+            try {
+                when (val result = services.startAudioRecording(destination)) {
+                    is AudioCaptureResult.Failure -> {
+                        if (isCurrentAudioRecording(mine, vault, notePath)) audioRecordingError = result.message
+                    }
+
+                    is AudioCaptureResult.Started -> {
+                        if (!isCurrentAudioRecording(mine, vault, notePath)) {
+                            withContext(Dispatchers.IO) { result.session.cancel() }
+                            return@launch
+                        }
+                        audioRecordingSession = result.session
+                        audioRecordingRelativePath = relative
+                    }
+                }
+            } catch (failure: CancellationException) {
+                throw failure
+            } catch (failure: Exception) {
+                if (isCurrentAudioRecording(mine, vault, notePath)) {
+                    audioRecordingError = failure.message ?: "Audio recording could not start."
+                }
+            } finally {
+                if (mine == audioRecordingGeneration) audioRecordingBusy = false
+            }
+        }
+    }
+
+    /** Stops capture, adds a wikilink at the draft caret and refreshes the explorer. */
+    fun stopAudioRecording() {
+        val session = audioRecordingSession ?: return
+        val relative = audioRecordingRelativePath ?: return
+        val active = client ?: return
+        val vault = openedVault ?: return
+        val notePath = editedPath ?: return
+        val mine = ++audioRecordingGeneration
+        audioRecordingBusy = true
+        audioRecordingError = null
+        scope.launch {
+            try {
+                withContext(Dispatchers.IO) { session.stop() }
+                if (!isCurrentAudioRecording(mine, vault, notePath)) {
+                    withContext(Dispatchers.IO) { Files.deleteIfExists(session.destination) }
+                    return@launch
+                }
+                insertAudioAttachmentLink(relative)
+                audioRecordingSession = null
+                audioRecordingRelativePath = null
+                pendingAudioPaths += relative
+                val tree = withContext(Dispatchers.IO) { active.tree() }
+                if (isCurrentAudioRecording(mine, vault, notePath)) vaultEntries = tree.entries
+            } catch (failure: CancellationException) {
+                throw failure
+            } catch (failure: Exception) {
+                if (isCurrentAudioRecording(mine, vault, notePath)) {
+                    audioRecordingError = failure.message ?: "Audio recording could not be saved."
+                    runCatching { withContext(Dispatchers.IO) { session.cancel() } }
+                    audioRecordingSession = null
+                    audioRecordingRelativePath = null
+                }
+            } finally {
+                if (mine == audioRecordingGeneration) audioRecordingBusy = false
+            }
+        }
+    }
+
+    /** Cancels capture without adding an embed link. */
+    fun cancelAudioRecording() {
+        audioRecordingGeneration += 1
+        val session = audioRecordingSession
+        audioRecordingSession = null
+        audioRecordingRelativePath = null
+        audioRecordingBusy = false
+        if (session != null) scope.launch(Dispatchers.IO) { session.cancel() }
+    }
+
+    /** Inserts a link to a saved WAV in the active draft at its current caret or selection. */
+    fun insertAudioAttachmentLink(relativePath: String) {
+        if (!editing) return
+        val first = minOf(draftSelection.first, draftSelection.last)
+        val last = maxOf(draftSelection.first, draftSelection.last)
+        val selectionLength = if (first == last) 0 else last - first + 1
+        val edit = audioAttachmentEdit(draft, first, selectionLength, relativePath)
+        if (edit == null) {
+            audioRecordingError = "The audio attachment path is invalid."
+            return
+        }
+        updateDraft(edit.text, edit.selectionStart..edit.selectionStart)
+    }
+
+    /** Opens today's configured note, creating it only when the engine finds no existing file. */
+    fun openDailyNote() {
+        if (refuseWhileEditing("opening today's note") || busy || dailyNoteBusy) return
+        val active = client ?: return
+        val targetVault = openedVault ?: return
+        val mine = ++dailyNoteGeneration
+        val vaultGeneration = generation
+        dailyNoteBusy = true
+        error = null
+        scope.launch {
+            try {
+                val config = withContext(Dispatchers.IO) { active.dailyNotesConfig() }
+                if (!isCurrentDailyNote(mine, active, targetVault, vaultGeneration)) return@launch
+                val datePath = TemplateProcessor().expand(
+                    template = "{{date:${config.dateFormat}}}",
+                    title = "",
+                    config = TemplatesConfig(dateFormat = config.dateFormat),
+                )
+                val title = datePath.substringAfterLast('/')
+                val body = config.template?.let { templatePath ->
+                    withContext(Dispatchers.IO) {
+                        val templateConfig = active.templatesConfig()
+                        val template = active.readTemplate(templatePath)
+                        TemplateProcessor().expand(template.source, title, templateConfig)
+                    }
+                } ?: ""
+                if (!isCurrentDailyNote(mine, active, targetVault, vaultGeneration)) return@launch
+
+                val opened = withContext(Dispatchers.IO) { active.dailyNote(title, body, datePath) }
+                if (!isCurrentDailyNote(mine, active, targetVault, vaultGeneration)) return@launch
+                val (listed, tree) = withContext(Dispatchers.IO) {
+                    active.list() to active.tree()
+                }
+                if (!isCurrentDailyNote(mine, active, targetVault, vaultGeneration)) return@launch
+                notes = notesInPaneOrder(listed.notes)
+                vaultEntries = tree.entries
+                select(opened.note)
+            } catch (failure: CancellationException) {
+                throw failure
+            } catch (failure: Exception) {
+                if (isCurrentDailyNote(mine, active, targetVault, vaultGeneration)) {
+                    error = describe(failure)
+                }
+            } finally {
+                if (mine == dailyNoteGeneration && client === active && openedVault == targetVault) {
+                    dailyNoteBusy = false
+                }
+            }
+        }
+    }
+
+    /** Creates a uniquely prefixed Zettelkasten note, optionally expanded from its configured template. */
+    fun createZettel() {
+        if (refuseWhileEditing("creating a Zettelkasten note")) return
+        val active = client ?: return
+        launchQuery { active, mine ->
+            val config = withContext(Dispatchers.IO) { active.zkPrefixerConfig() }
+            if (!isCurrent(mine)) return@launchQuery
+            val templatesConfig = withContext(Dispatchers.IO) { active.templatesConfig() }
+            if (!isCurrent(mine)) return@launchQuery
+            val processor = ZkPrefixerProcessor()
+            val prefix = processor.prefix(config, templatesConfig)
+            val title = uniqueZkPrefix(prefix, notes.map { it.path }.toSet())
+            val templateSource = config.template?.let { path ->
+                val template = withContext(Dispatchers.IO) { active.readTemplate(path) }
+                if (!isCurrent(mine)) return@launchQuery
+                template.source
+            }
+            val body = templateSource?.let { processor.expandTemplate(it, title, templatesConfig) }.orEmpty()
+            var created = withContext(Dispatchers.IO) { active.createZettel(prefix, body) }
+            if (!isCurrent(mine)) return@launchQuery
+            if (created.title != title && templateSource != null) {
+                val updatedBody = processor.expandTemplate(templateSource, created.title, templatesConfig)
+                created = withContext(Dispatchers.IO) { active.setBody(created.path, updatedBody) }
+                if (!isCurrent(mine)) return@launchQuery
+            }
+            val (listed, tree) = withContext(Dispatchers.IO) { active.list() to active.tree() }
+            if (!isCurrent(mine)) return@launchQuery
+            notes = notesInPaneOrder(listed.notes)
+            vaultEntries = tree.entries
+            select(created.note)
+        }
+    }
+
+    /** Opens the ZK Prefixer settings and loads the vault's format and template choices. */
+    fun openZkPrefixerSettings() {
+        if (refuseWhileEditing("editing ZK Prefixer settings") || busy || zkPrefixerSettingsBusy) return
+        val active = client ?: return
+        val targetVault = openedVault ?: return
+        val mine = ++zkPrefixerGeneration
+        val vaultGeneration = generation
+        zkPrefixerSettingsOpen = true
+        zkPrefixerSettingsBusy = true
+        zkPrefixerSettingsError = null
+        scope.launch {
+            try {
+                val config = withContext(Dispatchers.IO) { active.zkPrefixerConfig() }
+                if (!isCurrentZkPrefixerSettings(mine, active, targetVault, vaultGeneration)) return@launch
+                val templates = withContext(Dispatchers.IO) { active.templates().templates.sorted() }
+                if (!isCurrentZkPrefixerSettings(mine, active, targetVault, vaultGeneration)) return@launch
+                zkPrefixerFormat = config.format
+                zkPrefixerTemplate = config.template
+                zkPrefixerTemplates = templates
+            } catch (failure: CancellationException) {
+                throw failure
+            } catch (failure: Exception) {
+                if (isCurrentZkPrefixerSettings(mine, active, targetVault, vaultGeneration)) {
+                    zkPrefixerSettingsError = describe(failure)
+                }
+            } finally {
+                if (mine == zkPrefixerGeneration) zkPrefixerSettingsBusy = false
+            }
+        }
+    }
+
+    /** Updates the unsaved ZK ID format in the settings dialog. */
+    fun updateZkPrefixerFormat(format: String) {
+        if (!zkPrefixerSettingsOpen || zkPrefixerSettingsBusy) return
+        zkPrefixerFormat = format
+        zkPrefixerSettingsError = null
+    }
+
+    /** Selects a template path, or `null` to create an empty body. */
+    fun updateZkPrefixerTemplate(template: String?) {
+        if (!zkPrefixerSettingsOpen || zkPrefixerSettingsBusy) return
+        zkPrefixerTemplate = template
+        zkPrefixerSettingsError = null
+    }
+
+    /** Saves the ZK ID format and optional template path to the current vault. */
+    fun saveZkPrefixerSettings() {
+        if (!zkPrefixerSettingsOpen || zkPrefixerSettingsBusy) return
+        val active = client ?: return
+        val targetVault = openedVault ?: return
+        val config = ZkPrefixerConfig(zkPrefixerFormat, zkPrefixerTemplate)
+        val mine = ++zkPrefixerGeneration
+        val vaultGeneration = generation
+        zkPrefixerSettingsBusy = true
+        zkPrefixerSettingsError = null
+        scope.launch {
+            try {
+                val saved = withContext(Dispatchers.IO) { active.setZkPrefixerConfig(config) }
+                if (!isCurrentZkPrefixerSettings(mine, active, targetVault, vaultGeneration)) return@launch
+                zkPrefixerFormat = saved.format
+                zkPrefixerTemplate = saved.template
+                zkPrefixerSettingsOpen = false
+            } catch (failure: CancellationException) {
+                throw failure
+            } catch (failure: Exception) {
+                if (isCurrentZkPrefixerSettings(mine, active, targetVault, vaultGeneration)) {
+                    zkPrefixerSettingsError = describe(failure)
+                }
+            } finally {
+                if (mine == zkPrefixerGeneration) zkPrefixerSettingsBusy = false
+            }
+        }
+    }
+
+    /** Closes the settings dialog without saving its edits. */
+    fun closeZkPrefixerSettings() {
+        zkPrefixerGeneration += 1
+        zkPrefixerSettingsOpen = false
+        zkPrefixerSettingsBusy = false
+        zkPrefixerSettingsError = null
+    }
+
+    /** Opens the selector and reads the current vault's template settings and relative paths. */
+    fun openTemplateSelector() {
+        if (!editing) return
+        val active = client ?: return
+        val targetPath = editedPath ?: return
+        val configVaultPath = openedVault ?: return
+        val mine = ++templateGeneration
+        val vaultGeneration = generation
+        if (templateConfigVaultPath != configVaultPath) {
+            templateConfigVaultPath = configVaultPath
+            savedTemplatesConfig = TemplatesConfig()
+        }
+        templateDialogOpen = true
+        templateSettingsOpen = false
+        templateBusy = true
+        templateError = null
+        templatePaths = emptyList()
+        templatesConfig = savedTemplatesConfig
+        scope.launch {
+            try {
+                val config = withContext(Dispatchers.IO) { active.templatesConfig() }
+                if (!isCurrentTemplateOperation(mine, active, vaultGeneration, targetPath)) return@launch
+                templatesConfig = config
+                savedTemplatesConfig = config
+                val paths = withContext(Dispatchers.IO) { active.templates().templates.sorted() }
+                if (!isCurrentTemplateOperation(mine, active, vaultGeneration, targetPath)) return@launch
+                templatePaths = paths
+            } catch (failure: CancellationException) {
+                throw failure
+            } catch (failure: Exception) {
+                recordTemplateError(
+                    mine = mine,
+                    active = active,
+                    vaultGeneration = vaultGeneration,
+                    targetPath = targetPath,
+                    failure = failure,
+                )
+            } finally {
+                if (mine == templateGeneration) templateBusy = false
+            }
+        }
+    }
+
+    /** Opens the selector's configuration form. */
+    fun openTemplateSettings() {
+        if (!templateDialogOpen) return
+        templateSettingsOpen = true
+        templateError = null
+    }
+
+    /** Updates the configuration form without writing to the vault. */
+    fun updateTemplatesConfig(config: TemplatesConfig) {
+        if (!templateSettingsOpen) return
+        templatesConfig = config
+        templateError = null
+    }
+
+    /** Saves the settings to the vault; a rejected write leaves the form values in place. */
+    fun saveTemplatesConfig() {
+        if (!templateDialogOpen || !templateSettingsOpen || templateSaving) return
+        val active = client ?: return
+        val targetPath = editedPath ?: return
+        val configVaultPath = openedVault ?: return
+        val config = templatesConfig
+        val mine = ++templateGeneration
+        val vaultGeneration = generation
+        templateSaving = true
+        templateError = null
+        scope.launch {
+            try {
+                val saved = withContext(Dispatchers.IO) { active.setTemplatesConfig(config) }
+                if (!isCurrentTemplateOperation(mine, active, vaultGeneration, targetPath)) return@launch
+                templatesConfig = saved
+                savedTemplatesConfig = saved
+                templateConfigVaultPath = configVaultPath
+                templateSettingsOpen = false
+                templatePaths = emptyList()
+                templateBusy = true
+                val paths = withContext(Dispatchers.IO) { active.templates().templates.sorted() }
+                if (!isCurrentTemplateOperation(mine, active, vaultGeneration, targetPath)) return@launch
+                templatePaths = paths
+            } catch (failure: CancellationException) {
+                throw failure
+            } catch (failure: Exception) {
+                recordTemplateError(
+                    mine = mine,
+                    active = active,
+                    vaultGeneration = vaultGeneration,
+                    targetPath = targetPath,
+                    failure = failure,
+                )
+            } finally {
+                if (mine == templateGeneration) {
+                    templateSaving = false
+                    templateBusy = false
+                }
+            }
+        }
+    }
+
+    /** Discards unsubmitted settings edits and returns to the template list. */
+    fun closeTemplateSettings() {
+        if (!templateSettingsOpen) return
+        templatesConfig = savedTemplatesConfig
+        templateSettingsOpen = false
+        templateError = null
+    }
+
+    /** Closes the selector and makes any reply already in flight stale. */
+    fun closeTemplateSelector() {
+        templateGeneration += 1
+        templateDialogOpen = false
+        templateSettingsOpen = false
+        templateBusy = false
+        templateSaving = false
+        templateError = null
+        templatesConfig = savedTemplatesConfig
+    }
+
+    /** Reads, expands and inserts [path] into the draft without sending a note-write request. */
+    fun insertTemplate(path: String) {
+        if (!editing || !templateDialogOpen || templateBusy || path !in templatePaths) return
+        val active = client ?: return
+        val targetPath = editedPath ?: return
+        val mine = ++templateGeneration
+        val vaultGeneration = generation
+        val config = templatesConfig
+        templateBusy = true
+        templateError = null
+        scope.launch {
+            try {
+                val template = withContext(Dispatchers.IO) { active.readTemplate(path) }
+                if (!isCurrentTemplateOperation(mine, active, vaultGeneration, targetPath)) return@launch
+                val title = selected?.takeIf { it.path == targetPath }?.title ?: return@launch
+                val expanded = TemplateProcessor().expand(template.source, title, config)
+                val first = minOf(draftSelection.first, draftSelection.last)
+                val last = maxOf(draftSelection.first, draftSelection.last)
+                val end = if (first == last) last else last + 1
+                val insertion = insertTemplateText(draft, expanded, first, end)
+                updateDraft(insertion.text, insertion.cursorUtf16..insertion.cursorUtf16)
+                templateDialogOpen = false
+                templateSettingsOpen = false
+            } catch (failure: CancellationException) {
+                throw failure
+            } catch (failure: Exception) {
+                recordTemplateError(
+                    mine = mine,
+                    active = active,
+                    vaultGeneration = vaultGeneration,
+                    targetPath = targetPath,
+                    failure = failure,
+                )
+            } finally {
+                if (mine == templateGeneration) templateBusy = false
+            }
+        }
+    }
+
     /**
      * Sends [draft] as the body of [selected] with `set-body` and shows the note the engine answers.
      *
@@ -2664,6 +3575,10 @@ class OnyxDesktopState(
      */
     fun save() {
         if (!editing) return
+        if (audioRecording || audioRecordingBusy) {
+            audioRecordingError = "Stop or cancel the recording before saving the note."
+            return
+        }
         // The draft is only ever written back to the note it was seeded from.
         val path = editedPath ?: return
         val target = selected?.takeIf { it.path == path } ?: return
@@ -2673,11 +3588,13 @@ class OnyxDesktopState(
             val saved = withContext(Dispatchers.IO) { active.setBody(target.title, body) }
             if (!isCurrent(mine)) return@launchQuery
             note = saved
+            slideCount = withContext(Dispatchers.Default) { markdownSlides(noteBody(saved.source)).size }
+            if (!isCurrent(mine)) return@launchQuery
             // A note retitled on disk is listed under its new title; the list stays the truth.
             val fresh = notes.firstOrNull { it.path == saved.path } ?: saved.note
             selected = fresh
             refreshTab(saved.path, fresh)
-            clearEdit()
+            clearEdit(deletePendingAudio = false)
         }
     }
 
@@ -2705,11 +3622,36 @@ class OnyxDesktopState(
             val saved = withContext(Dispatchers.IO) { active.setBody(shown.title, updated) }
             if (!isCurrent(mine)) return@launchQuery
             note = saved
+            slideCount = withContext(Dispatchers.Default) { markdownSlides(noteBody(saved.source)).size }
+            if (!isCurrent(mine)) return@launchQuery
             // A note retitled on disk is listed under its new title; the list stays the truth.
             val fresh = notes.firstOrNull { it.path == saved.path } ?: saved.note
             selected = fresh
             refreshTab(saved.path, fresh)
             if (notePaneMode == NotePaneMode.Graph) loadGraph()
+        }
+    }
+
+    /** Moves an outline section to [toLine] and refreshes the note from the engine's answer. */
+    fun moveOutlineHeading(path: String, fromLine: Int, toLine: Int) {
+        val active = client ?: return
+        val shown = note ?: return
+        if (editing || busy || selected?.path != path || shown.path != path) return
+        val body = noteBody(shown.source)
+        launchQuery { client, mine ->
+            val updated = withContext(Dispatchers.Default) {
+                moveMarkdownSection(body, fromLine, toLine)
+            }
+            if (updated == body || !isCurrent(mine)) return@launchQuery
+            backlinksError = null
+            val saved = withContext(Dispatchers.IO) { client.setBody(shown.path, updated) }
+            if (!isCurrent(mine)) return@launchQuery
+            note = saved
+            val fresh = notes.firstOrNull { it.path == saved.path } ?: saved.note
+            selected = fresh
+            refreshTab(saved.path, fresh)
+            reloadBacklinks(client, fresh, mine)
+            reloadUnlinkedMentions(client, fresh, saved.title)
         }
     }
 
@@ -2794,9 +3736,11 @@ class OnyxDesktopState(
                 // A note that did not exist a moment ago cannot have backlinks yet.
                 backlinks = emptyList()
                 backlinksError = null
+                clearUnlinkedMentions()
                 creating = false
                 createBusy = false
                 createError = null
+                reloadUnlinkedMentions(active, fresh)
                 // The pane keeps its view: a create from the graph replaces what it is centred on.
                 if (notePaneMode == NotePaneMode.Graph) loadGraph()
             } catch (failure: CancellationException) {
@@ -2900,7 +3844,13 @@ class OnyxDesktopState(
                 renameTarget = null
                 renameBusy = false
                 renameNotice = renamedNotice(renamed.title, renamed.rewritten, renamed.brokenLinks)
-                if (wasActive) reloadBacklinks(active, fresh, mine)
+                if (wasActive) {
+                    clearUnlinkedMentions()
+                    reloadBacklinks(active, fresh, mine)
+                    reloadUnlinkedMentions(active, fresh)
+                } else {
+                    selected?.let { reloadUnlinkedMentions(active, it) }
+                }
                 // The graph is the pane's other view of the same note, so its labels follow.
                 if (notePaneMode == NotePaneMode.Graph) loadGraph()
             } catch (failure: CancellationException) {
@@ -2950,7 +3900,10 @@ class OnyxDesktopState(
                 if (!wasActive) {
                     // The deleted note may have been one of the notes pointing at the one on
                     // screen, so that panel is re-read instead of keeping a row that cannot open.
-                    selected?.let { reloadBacklinks(active, it, mine) }
+                    selected?.let {
+                        reloadBacklinks(active, it, mine)
+                        reloadUnlinkedMentions(active, it)
+                    }
                     return@launch
                 }
                 // The tab that was on the right takes over, then the one on the left, as closing a
@@ -3169,6 +4122,7 @@ class OnyxDesktopState(
                 val fresh = notes.firstOrNull { it.path == restored.path } ?: restored.note
                 selected = fresh
                 refreshTab(restored.path, fresh)
+                reloadUnlinkedMentions(active, fresh)
                 restoreTarget = null
                 restoreBusy = false
                 restoreError = null
@@ -3261,9 +4215,11 @@ class OnyxDesktopState(
                 // A note that did not exist a moment ago cannot have backlinks yet.
                 backlinks = emptyList()
                 backlinksError = null
+                clearUnlinkedMentions()
                 creatingNoteFolder = null
                 createNoteInBusy = false
                 createNoteInError = null
+                reloadUnlinkedMentions(active, fresh)
                 // The pane keeps its view: a create from the graph replaces what it is centred on.
                 if (notePaneMode == NotePaneMode.Graph) loadGraph()
             } catch (failure: CancellationException) {
@@ -3602,6 +4558,8 @@ class OnyxDesktopState(
                 // The file the pane was reading has a new path now, so the note and its backlinks
                 // are read again where it is.
                 load(active, fresh, mine)
+            } else {
+                reloadUnlinkedMentions(active, fresh)
             }
             return
         }
@@ -3812,6 +4770,26 @@ class OnyxDesktopState(
      */
     fun close() {
         generation += 1
+        dailyNoteGeneration += 1
+        audioRecordingGeneration += 1
+        val recording = audioRecordingSession
+        audioRecordingSession = null
+        audioRecordingRelativePath = null
+        audioRecordingBusy = false
+        recording?.let { session ->
+            try {
+                session.cancel()
+            } catch (failure: Exception) {
+                error = describe(failure)
+            }
+        }
+        workspaceGeneration += 1
+        workspaceBusy = false
+        workspaceNotice = null
+        workspaceError = null
+        pendingWorkspacePaneMode = null
+        pendingWorkspacePath = null
+        dailyNoteBusy = false
         busy = false
         pauseWholeVaultTimelapse()
         val active = client
@@ -3888,6 +4866,8 @@ class OnyxDesktopState(
         val shown = withContext(Dispatchers.IO) { active.show(target.title) }
         if (!isCurrent(mine)) return
         note = shown
+        slideCount = withContext(Dispatchers.Default) { markdownSlides(noteBody(shown.source)).size }
+        if (!isCurrent(mine)) return
         try {
             val incoming = withContext(Dispatchers.IO) { active.backlinks(shown.title) }
             if (!isCurrent(mine)) return
@@ -3898,6 +4878,7 @@ class OnyxDesktopState(
             // The note is already readable; only the backlinks panel is missing its data.
             if (isCurrent(mine)) backlinksError = describe(failure)
         }
+        if (isCurrent(mine)) reloadUnlinkedMentions(active, target, shown.title)
     }
 
     /**
@@ -3921,6 +4902,41 @@ class OnyxDesktopState(
         }
     }
 
+    /** Re-reads the selected note's title and aliases without changing the backlink result. */
+    private suspend fun reloadUnlinkedMentions(
+        active: OnyxClient,
+        target: NoteRef,
+        title: String = target.title,
+    ) {
+        val mine = ++unlinkedMentionsGeneration
+        unlinkedMentionsBusy = true
+        unlinkedMentionsError = null
+        try {
+            val incoming = withContext(Dispatchers.IO) { active.unlinkedMentions(title) }
+            if (!isCurrentUnlinkedMentions(mine, active, target)) return
+            unlinkedMentions = incoming.mentions
+        } catch (failure: CancellationException) {
+            throw failure
+        } catch (failure: Exception) {
+            if (isCurrentUnlinkedMentions(mine, active, target)) {
+                unlinkedMentionsError = describe(failure)
+            }
+        } finally {
+            if (mine == unlinkedMentionsGeneration) unlinkedMentionsBusy = false
+        }
+    }
+
+    /** Forgets answers that belong to a note the pane no longer shows. */
+    private fun clearUnlinkedMentions() {
+        unlinkedMentionsGeneration += 1
+        unlinkedMentions = emptyList()
+        unlinkedMentionsBusy = false
+        unlinkedMentionsError = null
+    }
+
+    private fun isCurrentUnlinkedMentions(mine: Int, active: OnyxClient, target: NoteRef): Boolean =
+        mine == unlinkedMentionsGeneration && client === active && selected?.path == target.path
+
     /**
      * Replaces the open tab of [path] with [fresh], keeping its place in the strip.
      *
@@ -3933,12 +4949,86 @@ class OnyxDesktopState(
     }
 
     /** Leaves edit mode and forgets the draft; a save, a cancel or leaving the vault reaches here. */
-    private fun clearEdit() {
+    private fun clearEdit(deletePendingAudio: Boolean = true) {
+        cancelAudioRecording()
+        if (deletePendingAudio) {
+            openedVault?.let { vault ->
+                pendingAudioPaths.forEach { path -> runCatching { Files.deleteIfExists(vault.resolve(path)) } }
+            }
+        }
+        pendingAudioPaths.clear()
+        closeTemplateSelector()
         editing = false
         editedPath = null
         draft = ""
         seededDraft = ""
         draftSelection = 0..0
+        clearSlashCommandState()
+    }
+
+    private fun isCurrentTemplateOperation(
+        mine: Int,
+        active: OnyxClient,
+        vaultGeneration: Int,
+        targetPath: String,
+    ): Boolean =
+        mine == templateGeneration &&
+            generation == vaultGeneration &&
+            client === active &&
+            editing &&
+            editedPath == targetPath
+
+    private fun isCurrentZkPrefixerSettings(
+        mine: Int,
+        active: OnyxClient,
+        targetVault: Path,
+        vaultGeneration: Int,
+    ): Boolean =
+        mine == zkPrefixerGeneration &&
+            generation == vaultGeneration &&
+            client === active &&
+            openedVault == targetVault
+
+    private fun isCurrentWorkspaceOperation(mine: Int, vault: Path): Boolean =
+        mine == workspaceGeneration && openedVault == vault
+
+    private fun nextAudioAttachmentPath(vault: Path): String? {
+        val audioDirectory = vault.resolve("Audio")
+        if (Files.isSymbolicLink(audioDirectory) ||
+            (Files.exists(audioDirectory) && !Files.isDirectory(audioDirectory))
+        ) {
+            return null
+        }
+        val stamp = TemplateProcessor().expand(
+            template = "{{date:YYYYMMDDHHmmss}}",
+            title = "",
+            config = TemplatesConfig(),
+        )
+        var suffix = 0
+        var relative = "Audio/Recording-$stamp.wav"
+        while (Files.exists(vault.resolve(relative))) {
+            suffix += 1
+            relative = "Audio/Recording-$stamp-$suffix.wav"
+        }
+        return relative
+    }
+
+    private fun isCurrentAudioRecording(mine: Int, vault: Path, notePath: String): Boolean =
+        mine == audioRecordingGeneration &&
+            openedVault == vault &&
+            editing &&
+            editedPath == notePath
+
+    private fun recordTemplateError(
+        mine: Int,
+        active: OnyxClient,
+        vaultGeneration: Int,
+        targetPath: String,
+        failure: Exception,
+    ) {
+        if (isCurrentTemplateOperation(mine, active, vaultGeneration, targetPath)) {
+            templateError = describe(failure)
+        }
     }
 
     /**
@@ -3953,8 +5043,7 @@ class OnyxDesktopState(
     fun applyEditorFormat(format: EditorFormat) {
         if (!editing) return
         val edit = format(draft, draftSelection)
-        draft = edit.text
-        draftSelection = edit.selection
+        updateDraft(edit.text, edit.selection)
     }
 
     private fun begin(): Int {
@@ -3965,6 +5054,17 @@ class OnyxDesktopState(
     }
 
     private fun isCurrent(mine: Int): Boolean = mine == generation
+
+    private fun isCurrentDailyNote(
+        mine: Int,
+        active: OnyxClient,
+        targetVault: Path,
+        vaultGeneration: Int,
+    ): Boolean =
+        mine == dailyNoteGeneration &&
+            generation == vaultGeneration &&
+            client === active &&
+            openedVault == targetVault
 
     private fun end(mine: Int) {
         if (isCurrent(mine)) busy = false

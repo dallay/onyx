@@ -18,6 +18,8 @@
         <string>$(MARKETING_VERSION)</string>
         <key>CFBundleVersion</key>
         <string>$(CURRENT_PROJECT_VERSION)</string>
+        <key>NSMicrophoneUsageDescription</key>
+        <string>Onyx records audio notes inside the open vault.</string>
         <key>UILaunchScreen</key>
         <dict/>
         <key>UIApplicationSupportsIndirectInputEvents</key>

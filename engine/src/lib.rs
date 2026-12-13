@@ -10,15 +10,83 @@ use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 use std::error::Error;
 use std::fs;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::ops::Range;
 use std::path::{Component, Path, PathBuf};
+use std::sync::LazyLock;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use tempfile::NamedTempFile;
 use uuid::Uuid;
 use walkdir::WalkDir;
+use zip::ZipArchive;
 
 pub type Result<T> = std::result::Result<T, Box<dyn Error>>;
+
+const DEFAULT_TEMPLATE_FOLDER: &str = "Templates";
+const DEFAULT_TEMPLATE_DATE_FORMAT: &str = "YYYY-MM-DD";
+const DEFAULT_TEMPLATE_TIME_FORMAT: &str = "HH:mm";
+const TEMPLATES_CONFIG_PATH: &str = ".onyx/templates.json";
+const DAILY_NOTES_CONFIG_PATH: &str = ".onyx/daily-notes.json";
+const STARRED_CONFIG_PATH: &str = ".onyx/starred.json";
+const ZK_PREFIXER_CONFIG_PATH: &str = ".onyx/zk-prefixer.json";
+const DEFAULT_ZK_ID_FORMAT: &str = "YYYYMMDDHHmm";
+const MAX_MARKDOWN_IMPORT_FILES: usize = 20_000;
+const MAX_MARKDOWN_IMPORT_FILE_BYTES: u64 = 32 * 1024 * 1024;
+const MAX_MARKDOWN_IMPORT_TOTAL_BYTES: u64 = 256 * 1024 * 1024;
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct TemplatesConfig {
+    pub folder: String,
+    pub date_format: String,
+    pub time_format: String,
+}
+
+impl Default for TemplatesConfig {
+    fn default() -> Self {
+        Self {
+            folder: DEFAULT_TEMPLATE_FOLDER.to_owned(),
+            date_format: DEFAULT_TEMPLATE_DATE_FORMAT.to_owned(),
+            time_format: DEFAULT_TEMPLATE_TIME_FORMAT.to_owned(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct DailyNotesConfig {
+    pub folder: String,
+    pub date_format: String,
+    #[serde(default)]
+    pub template: Option<String>,
+}
+
+impl Default for DailyNotesConfig {
+    fn default() -> Self {
+        Self {
+            folder: String::new(),
+            date_format: DEFAULT_TEMPLATE_DATE_FORMAT.to_owned(),
+            template: None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ZkPrefixerConfig {
+    pub format: String,
+    #[serde(default)]
+    pub template: Option<String>,
+}
+
+impl Default for ZkPrefixerConfig {
+    fn default() -> Self {
+        Self {
+            format: DEFAULT_ZK_ID_FORMAT.to_owned(),
+            template: None,
+        }
+    }
+}
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct Relation {
@@ -51,6 +119,7 @@ pub struct Note {
     pub relative_path: String,
     pub title: String,
     pub kind: String,
+    pub starred: bool,
     pub source: String,
     body_range: Range<usize>,
     pub created_at: Option<i64>,
@@ -105,6 +174,7 @@ impl Note {
             relative_path,
             title,
             kind,
+            starred: false,
             source,
             body_range,
             created_at: None,
@@ -448,6 +518,7 @@ pub struct Vault {
     workspace: PathBuf,
     notes_root: PathBuf,
     cache: BTreeMap<String, CachedNote>,
+    starred_paths: BTreeSet<String>,
     graph: Graph,
     /// Warnings produced before indexing, kept to detect a change without reindexing.
     warnings: Vec<String>,
@@ -468,6 +539,7 @@ impl Vault {
             workspace: workspace.to_path_buf(),
             notes_root: notes_root.to_path_buf(),
             cache: BTreeMap::new(),
+            starred_paths: BTreeSet::new(),
             graph: Graph::default(),
             warnings: Vec::new(),
             initialized: false,
@@ -492,6 +564,142 @@ impl Vault {
     /// The notes root relative to the workspace, as the session received it.
     pub fn notes_root(&self) -> &Path {
         &self.notes_root
+    }
+
+    fn templates_config(&self) -> Result<TemplatesConfig> {
+        let path = templates_config_path(&self.root)?;
+        let config = match fs::read_to_string(path) {
+            Ok(contents) => serde_json::from_str(&contents)?,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                TemplatesConfig::default()
+            }
+            Err(error) => return Err(error.into()),
+        };
+        validate_templates_config(&config)?;
+        Ok(config)
+    }
+
+    fn set_templates_config(&self, config: TemplatesConfig) -> Result<()> {
+        validate_templates_config(&config)?;
+        let path = templates_config_path(&self.root)?;
+        let directory = path
+            .parent()
+            .ok_or("templates config has no parent directory")?;
+        match fs::symlink_metadata(directory) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                fs::create_dir(directory)?;
+            }
+            Err(error) => return Err(error.into()),
+            Ok(_) => {}
+        }
+
+        let path = templates_config_path(&self.root)?;
+        write_templates_config(directory, path, &config)
+    }
+
+    fn daily_notes_config(&self) -> Result<DailyNotesConfig> {
+        let path = daily_notes_config_path(&self.root)?;
+        let config = match fs::read_to_string(path) {
+            Ok(contents) => serde_json::from_str(&contents)?,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                DailyNotesConfig::default()
+            }
+            Err(error) => return Err(error.into()),
+        };
+        validate_daily_notes_config(&config, &self.templates_config()?.folder)?;
+        Ok(config)
+    }
+
+    fn set_daily_notes_config(&self, config: DailyNotesConfig) -> Result<()> {
+        validate_daily_notes_config(&config, &self.templates_config()?.folder)?;
+        let path = daily_notes_config_path(&self.root)?;
+        let directory = path
+            .parent()
+            .ok_or("daily notes config has no parent directory")?;
+        match fs::symlink_metadata(directory) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                fs::create_dir(directory)?;
+            }
+            Err(error) => return Err(error.into()),
+            Ok(_) => {}
+        }
+        let path = daily_notes_config_path(&self.root)?;
+        write_daily_notes_config(directory, path, &config)
+    }
+
+    pub fn zk_prefixer_config(&self) -> Result<ZkPrefixerConfig> {
+        let path = zk_prefixer_config_path(&self.root)?;
+        let config = match fs::read_to_string(path) {
+            Ok(contents) => serde_json::from_str(&contents)?,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                ZkPrefixerConfig::default()
+            }
+            Err(error) => return Err(error.into()),
+        };
+        validate_zk_prefixer_config(&config)?;
+        Ok(config)
+    }
+
+    pub fn set_zk_prefixer_config(&self, config: ZkPrefixerConfig) -> Result<()> {
+        validate_zk_prefixer_config(&config)?;
+        let path = zk_prefixer_config_path(&self.root)?;
+        let directory = path
+            .parent()
+            .ok_or("ZK Prefixer config has no parent directory")?;
+        match fs::symlink_metadata(directory) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                fs::create_dir(directory)?;
+            }
+            Err(error) => return Err(error.into()),
+            Ok(_) => {}
+        }
+        let path = zk_prefixer_config_path(&self.root)?;
+        write_zk_prefixer_config(directory, path, &config)
+    }
+
+    fn templates(&self) -> Result<Vec<String>> {
+        let config = self.templates_config()?;
+        let components = templates_path_components(&config.folder)?;
+        let Some(folder) = existing_template_folder(&self.root, &components)? else {
+            return Ok(Vec::new());
+        };
+        let mut pending = vec![(folder, config.folder)];
+        let mut templates = Vec::new();
+        while let Some((directory, relative_directory)) = pending.pop() {
+            for entry in fs::read_dir(directory)? {
+                let entry = entry?;
+                let name = entry.file_name();
+                let Some(name) = name.to_str() else {
+                    continue;
+                };
+                if name.starts_with('.') {
+                    continue;
+                }
+                let file_type = entry.file_type()?;
+                if file_type.is_symlink() {
+                    continue;
+                }
+                let relative = format!("{relative_directory}/{name}");
+                if file_type.is_dir() {
+                    pending.push((entry.path(), relative));
+                } else if file_type.is_file() && is_template_markdown_path(&relative) {
+                    templates.push(relative);
+                }
+            }
+        }
+        templates.sort();
+        Ok(templates)
+    }
+
+    fn read_template(&self, relative_path: &str) -> Result<TemplateResponse> {
+        let config = self.templates_config()?;
+        let components = selected_template_components(&config.folder, relative_path)?;
+        let path = checked_template_file(&self.root, &components)?;
+        let source = fs::read_to_string(path)?;
+        Ok(TemplateResponse {
+            path: components.join("/"),
+            source,
+        })
     }
 
     /// Drop one note from the cache so the next `refresh` re-reads it even when its
@@ -601,6 +809,11 @@ impl Vault {
             }
         }
 
+        let starred_paths = read_starred_paths(&root)?;
+        if starred_paths != self.starred_paths {
+            self.starred_paths = starred_paths;
+            changed = true;
+        }
         if attachments != self.graph.attachments {
             changed = true;
         }
@@ -618,8 +831,10 @@ impl Vault {
 
         let mut notes = Vec::with_capacity(order.len());
         for relative in &order {
-            if let Ok(note) = &self.cache[relative].parsed {
-                notes.push(note.clone());
+            if let Ok(cached) = &self.cache[relative].parsed {
+                let mut note = cached.clone();
+                note.starred = self.starred_paths.contains(relative);
+                notes.push(note);
             }
         }
         self.warnings = warnings.clone();
@@ -707,6 +922,17 @@ impl Vault {
                     &changed,
                     &untouched(),
                 ));
+            }
+            let starred_paths = remap_starred_paths(&self.starred_paths, &previous_path, &new_path);
+            if let Err(error) = self.persist_starred_paths(starred_paths) {
+                let message = error.to_string();
+                if let Err(rollback) = fs::rename(root.join(&new_path), root.join(&previous_path)) {
+                    return Err(format!(
+                        "Cannot update starred paths after renaming {previous_path:?}: {message}; moving the note back also failed: {rollback}"
+                    )
+                    .into());
+                }
+                return Err(message.into());
             }
             changed.push(new_path.clone());
         }
@@ -812,6 +1038,19 @@ impl Vault {
         // A delete that is refused writes nothing, because nothing left the vault.
         let content = fs::read_to_string(self.root.join(&path))?;
         let trashed = trash(self.workspace(), self.notes_root(), &path)?;
+        let starred_paths = remove_starred_subtree(&self.starred_paths, &path);
+        if let Err(error) = self.persist_starred_paths(starred_paths) {
+            let message = error.to_string();
+            if let Err(rollback) =
+                fs::rename(self.workspace.join(&trashed.trashed), self.root.join(&path))
+            {
+                return Err(format!(
+                    "Cannot update starred paths after deleting {path:?}: {message}; restoring the note also failed: {rollback}"
+                )
+                .into());
+            }
+            return Err(message.into());
+        }
         write_snapshot(self.workspace(), &path, &content, "delete")?;
         self.invalidate(&path);
         self.refresh()?;
@@ -922,6 +1161,49 @@ impl Vault {
         Ok(Created { path: relative })
     }
 
+    /// Creates a uniquely titled Zettelkasten note and answers with its vault-relative path.
+    pub fn create_zettel(&mut self, prefix: &str, body: &str) -> Result<String> {
+        self.refresh()?;
+        for suffix in 0..MAX_NAME_ATTEMPTS {
+            let title = if suffix == 0 {
+                prefix.to_owned()
+            } else {
+                format!("{prefix}-{suffix}")
+            };
+            let file_name = note_file_name(&title)?;
+            let target = self.root.join(format!("{file_name}.md"));
+            let metadata = Frontmatter {
+                id: Some(Uuid::new_v4().to_string()),
+                title: Some(title),
+                kind: Some("Note".to_owned()),
+                ..Frontmatter::default()
+            };
+            let yaml = serde_saphyr::to_string(&metadata)?;
+            let mut temporary = NamedTempFile::new_in(&self.root)?;
+            write!(
+                temporary,
+                "---\n{}\n---\n\n{body}",
+                yaml.trim_end_matches('\n')
+            )?;
+            temporary.as_file().sync_all()?;
+            match temporary.persist_noclobber(&target) {
+                Ok(_) => {
+                    let relative = target
+                        .strip_prefix(&self.root)?
+                        .to_str()
+                        .ok_or("The created Zettelkasten path is not UTF-8")?
+                        .replace('\\', "/");
+                    self.invalidate(&relative);
+                    self.refresh()?;
+                    return Ok(relative);
+                }
+                Err(error) if error.error.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(error) => return Err(error.error.into()),
+            }
+        }
+        Err(format!("Cannot find a free ZK Prefixer name for {prefix:?}").into())
+    }
+
     /// Create the folder [path] names, creating the folders above it on the way.
     ///
     /// A path a file or a folder already occupies is refused, and the file that occupies
@@ -938,6 +1220,111 @@ impl Vault {
         fs::create_dir_all(&target)?;
         Ok(Created {
             path: components.join("/"),
+        })
+    }
+
+    /// Copies Markdown files from a file, directory tree or ZIP archive into the notes root.
+    ///
+    /// The bytes are preserved, hidden paths are ignored, and any destination collision aborts
+    /// the complete import before it writes. Imported paths are reported in stable path order.
+    pub fn import_markdown(
+        &mut self,
+        source: &Path,
+        destination: &str,
+    ) -> Result<ImportMarkdownResult> {
+        self.refresh()?;
+        let root = fs::canonicalize(&self.root)?;
+        let source = fs::canonicalize(source)?;
+        if source.starts_with(&root) || root.starts_with(&source) {
+            return Err("The import source cannot be inside or contain the vault".into());
+        }
+        let destination = import_destination(destination)?;
+        validate_import_destination(&root, &destination)?;
+
+        let metadata = fs::symlink_metadata(&source)?;
+        let mut files = BTreeMap::new();
+        let mut total_bytes = 0;
+        if metadata.is_dir() {
+            collect_markdown_directory(&source, &destination, &mut files, &mut total_bytes)?;
+        } else if metadata.is_file() {
+            if is_markdown_path(&source) {
+                let name = source
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .ok_or("The Markdown import filename is not UTF-8")?;
+                let relative = import_relative_path(&destination, name)?;
+                collect_markdown_file(&source, &relative, &mut files, &mut total_bytes)?;
+            } else if is_zip_path(&source) {
+                collect_markdown_zip(&source, "", &destination, &mut files, &mut total_bytes)?;
+            } else {
+                return Err(
+                    "The import source must be a Markdown file, directory or ZIP archive".into(),
+                );
+            }
+        } else {
+            return Err("The import source must be a regular file or directory".into());
+        }
+        if files.is_empty() {
+            return Err("The import source contains no Markdown files".into());
+        }
+
+        let imported = files.keys().cloned().collect::<Vec<_>>();
+        let mut conflicts = Vec::new();
+        for path in &imported {
+            validate_import_parent(&root, path)?;
+            match fs::symlink_metadata(root.join(path)) {
+                Ok(_) => conflicts.push(path.clone()),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
+        if !conflicts.is_empty() {
+            return Err(format!(
+                "Import conflicts with existing vault paths: {}",
+                conflicts.join(", ")
+            )
+            .into());
+        }
+
+        let mut created_files = Vec::new();
+        let mut created_directories = Vec::new();
+        for (relative, contents) in files {
+            if let Err(error) = create_import_parent(&root, &relative, &mut created_directories) {
+                rollback_import(&created_files, &created_directories);
+                return Err(error);
+            }
+            let target = root.join(&relative);
+            let mut output = match fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&target)
+            {
+                Ok(output) => output,
+                Err(error) => {
+                    rollback_import(&created_files, &created_directories);
+                    return Err(format!("Cannot create imported note {relative:?}: {error}").into());
+                }
+            };
+            created_files.push(target);
+            let write_result = output.write_all(&contents).and_then(|()| output.sync_all());
+            drop(output);
+            if let Err(error) = write_result {
+                rollback_import(&created_files, &created_directories);
+                return Err(error.into());
+            }
+            self.invalidate(&relative);
+        }
+        if let Err(error) = self.refresh() {
+            for path in &imported {
+                self.invalidate(path);
+            }
+            rollback_import(&created_files, &created_directories);
+            let _ = self.refresh();
+            return Err(error);
+        }
+        Ok(ImportMarkdownResult {
+            count: imported.len(),
+            imported,
         })
     }
 
@@ -1082,6 +1469,18 @@ impl Vault {
         // A rename, never a copy: the bytes are not rewritten, and a failed move leaves
         // them where they were instead of half-way through a copy.
         fs::rename(&source, &destination)?;
+        let starred_paths =
+            remap_starred_paths(&self.starred_paths, &previous_relative, &new_relative);
+        if let Err(error) = self.persist_starred_paths(starred_paths) {
+            let message = error.to_string();
+            if let Err(rollback) = fs::rename(&destination, &source) {
+                return Err(format!(
+                    "Cannot update starred paths after moving {previous_relative:?}: {message}; moving the entry back also failed: {rollback}"
+                )
+                .into());
+            }
+            return Err(message.into());
+        }
 
         // Snapshot, before any rewrite changes a byte: every note the move relocated,
         // keyed to the path it arrived at, and every note whose references are about to
@@ -1170,8 +1569,21 @@ impl Vault {
                 })
                 .collect::<Result<Vec<_>>>()?
         };
-        let trashed = os_trash(&target)
-            .map_err(|cause| format!("Cannot move {path:?} to the OS trash: {cause}"))?;
+        let previous_starred_paths = self.starred_paths.clone();
+        let starred_paths = remove_starred_subtree(&previous_starred_paths, &relative);
+        self.persist_starred_paths(starred_paths)?;
+        let trashed = match os_trash(&target) {
+            Ok(trashed) => trashed,
+            Err(cause) => {
+                if let Err(rollback) = self.persist_starred_paths(previous_starred_paths) {
+                    return Err(format!(
+                        "Cannot move {path:?} to the OS trash: {cause}; restoring its starred paths also failed: {rollback}"
+                    )
+                    .into());
+                }
+                return Err(format!("Cannot move {path:?} to the OS trash: {cause}").into());
+            }
+        };
         for (note, content) in &contents {
             write_snapshot(self.workspace(), note, content, "trash")?;
         }
@@ -1240,6 +1652,33 @@ impl Vault {
         write_atomically(&path, &rewritten)?;
         self.invalidate(relative);
         self.refresh()
+    }
+
+    /// Marks [reference] as starred in the vault sidecar, leaving its Markdown unchanged.
+    pub fn set_starred(&mut self, reference: &str, starred: bool) -> Result<()> {
+        self.refresh()?;
+        let relative = {
+            let graph = self.graph();
+            graph.notes[graph.resolve(reference)?].relative_path.clone()
+        };
+        let mut paths = self.starred_paths.clone();
+        if starred {
+            paths.insert(relative);
+        } else {
+            paths.remove(&relative);
+        }
+        self.persist_starred_paths(paths)?;
+        self.refresh()
+    }
+
+    fn persist_starred_paths(&mut self, paths: BTreeSet<String>) -> Result<()> {
+        if paths == self.starred_paths {
+            return Ok(());
+        }
+        write_starred_manifest(&self.root, &paths)?;
+        self.starred_paths = paths;
+        self.dirty = true;
+        Ok(())
     }
 
     /// The snapshots the store keeps for one note, newest first.
@@ -1513,6 +1952,13 @@ pub struct TreeEntry {
 /// The vault structure one [`Vault::tree`] answer lists.
 pub struct TreeListing {
     pub entries: Vec<TreeEntry>,
+}
+
+/// The Markdown paths copied by one import operation.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct ImportMarkdownResult {
+    pub count: usize,
+    pub imported: Vec<String>,
 }
 
 /// The one directory deletions write to: `<vault>/.trash`, which the indexer skips because it is a
@@ -1889,6 +2335,684 @@ fn note_relative_path(path: &str) -> Result<String> {
     Ok(components.join("/"))
 }
 
+fn import_destination(destination: &str) -> Result<String> {
+    if destination.is_empty() {
+        return Ok(String::new());
+    }
+    if destination.starts_with('/') || destination.contains('\\') {
+        return Err("The import destination must be relative to the notes root".into());
+    }
+    let destination = destination.trim_end_matches('/');
+    if destination.is_empty() {
+        return Ok(String::new());
+    }
+    Ok(vault_path_components(destination)?.join("/"))
+}
+
+fn validate_import_destination(root: &Path, destination: &str) -> Result<()> {
+    let mut current = root.to_path_buf();
+    for component in destination
+        .split('/')
+        .filter(|component| !component.is_empty())
+    {
+        current.push(component);
+        match fs::symlink_metadata(&current) {
+            Ok(metadata) if metadata.file_type().is_symlink() => {
+                return Err(format!(
+                    "The import destination cannot traverse a symlink: {destination:?}"
+                )
+                .into());
+            }
+            Ok(metadata) if !metadata.is_dir() => {
+                return Err(
+                    format!("The import destination is not a directory: {destination:?}").into(),
+                );
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(error.into()),
+            Ok(_) => {}
+        }
+    }
+    Ok(())
+}
+
+fn validate_import_parent(root: &Path, relative: &str) -> Result<()> {
+    let components = vault_path_components(relative)?;
+    let mut current = root.to_path_buf();
+    for component in components.iter().take(components.len().saturating_sub(1)) {
+        current.push(component);
+        match fs::symlink_metadata(&current) {
+            Ok(metadata) if metadata.file_type().is_symlink() => {
+                return Err(
+                    format!("The import path cannot traverse a symlink: {relative:?}").into(),
+                );
+            }
+            Ok(metadata) if !metadata.is_dir() => {
+                return Err(
+                    format!("The import path parent is not a directory: {relative:?}").into(),
+                );
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(error.into()),
+            Ok(_) => {}
+        }
+    }
+    Ok(())
+}
+
+fn create_import_parent(
+    root: &Path,
+    relative: &str,
+    created_directories: &mut Vec<PathBuf>,
+) -> Result<PathBuf> {
+    let components = vault_path_components(relative)?;
+    let mut current = root.to_path_buf();
+    for component in components.iter().take(components.len().saturating_sub(1)) {
+        current.push(component);
+        match fs::symlink_metadata(&current) {
+            Ok(metadata) if metadata.file_type().is_symlink() => {
+                return Err(
+                    format!("The import path cannot traverse a symlink: {relative:?}").into(),
+                );
+            }
+            Ok(metadata) if !metadata.is_dir() => {
+                return Err(
+                    format!("The import path parent is not a directory: {relative:?}").into(),
+                );
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                fs::create_dir(&current)?;
+                created_directories.push(current.clone());
+            }
+            Err(error) => return Err(error.into()),
+            Ok(_) => {}
+        }
+    }
+    Ok(current)
+}
+
+fn rollback_import(files: &[PathBuf], directories: &[PathBuf]) {
+    for file in files.iter().rev() {
+        let _ = fs::remove_file(file);
+    }
+    for directory in directories.iter().rev() {
+        let _ = fs::remove_dir(directory);
+    }
+}
+
+fn collect_markdown_directory(
+    source: &Path,
+    destination: &str,
+    files: &mut BTreeMap<String, Vec<u8>>,
+    total_bytes: &mut u64,
+) -> Result<()> {
+    let walker = WalkDir::new(source)
+        .follow_links(false)
+        .sort_by_file_name()
+        .into_iter()
+        .filter_entry(|entry| {
+            entry.depth() == 0 || !entry.file_name().to_string_lossy().starts_with('.')
+        });
+    for entry in walker {
+        let entry = entry?;
+        if entry.depth() == 0 || !entry.file_type().is_file() || entry.file_type().is_symlink() {
+            continue;
+        }
+        let source_relative = path_to_slash(entry.path().strip_prefix(source)?)?;
+        if is_markdown_name(&source_relative) {
+            let relative = import_relative_path(destination, &source_relative)?;
+            collect_markdown_file(entry.path(), &relative, files, total_bytes)?;
+        } else if is_zip_name(&source_relative) {
+            let archive_parent = Path::new(&source_relative)
+                .parent()
+                .map(path_to_slash)
+                .transpose()?
+                .filter(|parent| parent != ".")
+                .unwrap_or_default();
+            collect_markdown_zip(
+                entry.path(),
+                &archive_parent,
+                destination,
+                files,
+                total_bytes,
+            )?;
+        }
+    }
+    Ok(())
+}
+
+fn collect_markdown_file(
+    source: &Path,
+    relative: &str,
+    files: &mut BTreeMap<String, Vec<u8>>,
+    total_bytes: &mut u64,
+) -> Result<()> {
+    let mut contents = Vec::new();
+    fs::File::open(source)?
+        .take(MAX_MARKDOWN_IMPORT_FILE_BYTES + 1)
+        .read_to_end(&mut contents)?;
+    insert_markdown_import(relative, contents, files, total_bytes)
+}
+
+fn collect_markdown_zip(
+    source: &Path,
+    archive_parent: &str,
+    destination: &str,
+    files: &mut BTreeMap<String, Vec<u8>>,
+    total_bytes: &mut u64,
+) -> Result<()> {
+    let mut archive = ZipArchive::new(fs::File::open(source)?)?;
+    for index in 0..archive.len() {
+        let entry = archive.by_index(index)?;
+        let raw_path = entry.name()?.into_owned();
+        let Some(archive_relative) = safe_archive_path(&raw_path)? else {
+            continue;
+        };
+        if entry.is_dir() {
+            continue;
+        }
+        if entry
+            .unix_mode()
+            .is_some_and(|mode| mode & 0o170000 == 0o120000)
+        {
+            return Err(format!(
+                "unsafe archive path {raw_path:?}: symbolic links are not imported"
+            )
+            .into());
+        }
+        if !is_markdown_name(&archive_relative) {
+            continue;
+        }
+        let source_relative = if archive_parent.is_empty() {
+            archive_relative
+        } else {
+            format!("{archive_parent}/{archive_relative}")
+        };
+        let relative = import_relative_path(destination, &source_relative)?;
+        let declared_size = entry.size();
+        if declared_size > MAX_MARKDOWN_IMPORT_FILE_BYTES {
+            return Err(format!(
+                "The Markdown file {raw_path:?} exceeds the import file size limit"
+            )
+            .into());
+        }
+        let mut contents = Vec::with_capacity(declared_size as usize);
+        entry
+            .take(MAX_MARKDOWN_IMPORT_FILE_BYTES + 1)
+            .read_to_end(&mut contents)?;
+        if contents.len() as u64 != declared_size {
+            return Err(format!("The ZIP entry {raw_path:?} has an invalid declared size").into());
+        }
+        insert_markdown_import(&relative, contents, files, total_bytes)?;
+    }
+    Ok(())
+}
+
+fn insert_markdown_import(
+    relative: &str,
+    contents: Vec<u8>,
+    files: &mut BTreeMap<String, Vec<u8>>,
+    total_bytes: &mut u64,
+) -> Result<()> {
+    if contents.len() as u64 > MAX_MARKDOWN_IMPORT_FILE_BYTES {
+        return Err(
+            format!("The Markdown file {relative:?} exceeds the import file size limit").into(),
+        );
+    }
+    std::str::from_utf8(&contents)
+        .map_err(|error| format!("The Markdown file {relative:?} is not valid UTF-8: {error}"))?;
+    if files.contains_key(relative) {
+        return Err(
+            format!("The import source contains the path more than once: {relative:?}").into(),
+        );
+    }
+    if files.len() >= MAX_MARKDOWN_IMPORT_FILES {
+        return Err("The import source exceeds the Markdown file count limit".into());
+    }
+    *total_bytes = total_bytes
+        .checked_add(contents.len() as u64)
+        .ok_or("The import source exceeds the total size limit")?;
+    if *total_bytes > MAX_MARKDOWN_IMPORT_TOTAL_BYTES {
+        return Err("The import source exceeds the total size limit".into());
+    }
+    files.insert(relative.to_owned(), contents);
+    Ok(())
+}
+
+fn import_relative_path(destination: &str, source_relative: &str) -> Result<String> {
+    let path = if destination.is_empty() {
+        source_relative.to_owned()
+    } else {
+        format!("{destination}/{source_relative}")
+    };
+    note_relative_path(&path)
+}
+
+fn path_to_slash(path: &Path) -> Result<String> {
+    let components = path
+        .components()
+        .map(|component| match component {
+            Component::Normal(name) => {
+                let name = name.to_str().ok_or_else(|| {
+                    String::from("The import path contains a non-UTF-8 component")
+                })?;
+                if name.contains('\\') {
+                    return Err(
+                        String::from("The import path contains a backslash component").into(),
+                    );
+                }
+                Ok(name.to_owned())
+            }
+            _ => Err(String::from("The import path is not a normal relative path").into()),
+        })
+        .collect::<Result<Vec<_>>>()?;
+    Ok(components.join("/"))
+}
+
+fn safe_archive_path(path: &str) -> Result<Option<String>> {
+    let normalized = path.replace('\\', "/");
+    if normalized.starts_with('/') {
+        return Err(format!("unsafe archive path {path:?}").into());
+    }
+    let trimmed = normalized.trim_end_matches('/');
+    if trimmed.is_empty() {
+        return Err(format!("unsafe archive path {path:?}").into());
+    }
+    let components = trimmed.split('/').collect::<Vec<_>>();
+    let mut hidden = false;
+    for (index, component) in components.iter().enumerate() {
+        if component.is_empty()
+            || *component == "."
+            || *component == ".."
+            || component.chars().any(char::is_control)
+            || component.contains(':')
+        {
+            return Err(format!("unsafe archive path {path:?}").into());
+        }
+        hidden |= component.starts_with('.');
+        if index == 0 && component.contains(':') {
+            return Err(format!("unsafe archive path {path:?}").into());
+        }
+    }
+    if hidden {
+        return Ok(None);
+    }
+    Ok(Some(components.join("/")))
+}
+
+fn is_markdown_path(path: &Path) -> bool {
+    path.extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("md"))
+}
+
+fn is_markdown_name(path: &str) -> bool {
+    is_markdown_path(Path::new(path))
+}
+
+fn is_zip_path(path: &Path) -> bool {
+    path.extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("zip"))
+}
+
+fn is_zip_name(path: &str) -> bool {
+    is_zip_path(Path::new(path))
+}
+
+fn remap_starred_paths(paths: &BTreeSet<String>, from: &str, to: &str) -> BTreeSet<String> {
+    let prefix = format!("{from}/");
+    paths
+        .iter()
+        .map(|path| {
+            if path == from {
+                to.to_owned()
+            } else if path.starts_with(&prefix) {
+                format!("{to}{}", &path[from.len()..])
+            } else {
+                path.clone()
+            }
+        })
+        .collect()
+}
+
+fn remove_starred_subtree(paths: &BTreeSet<String>, path: &str) -> BTreeSet<String> {
+    let prefix = format!("{path}/");
+    paths
+        .iter()
+        .filter(|starred| *starred != path && !starred.starts_with(&prefix))
+        .cloned()
+        .collect()
+}
+
+fn templates_config_path(root: &Path) -> Result<PathBuf> {
+    let path = root.join(TEMPLATES_CONFIG_PATH);
+    let directory = path
+        .parent()
+        .ok_or("templates config has no parent directory")?;
+    match fs::symlink_metadata(directory) {
+        Ok(metadata) if metadata.file_type().is_symlink() => {
+            return Err("The templates config directory cannot be a symlink".into());
+        }
+        Ok(metadata) if !metadata.is_dir() => {
+            return Err("The templates config parent is not a directory".into());
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(path),
+        Err(error) => return Err(error.into()),
+        Ok(_) => {}
+    }
+    match fs::symlink_metadata(&path) {
+        Ok(metadata) if metadata.file_type().is_symlink() => {
+            Err("The templates config file cannot be a symlink".into())
+        }
+        Ok(metadata) if !metadata.is_file() => {
+            Err("The templates config path is not a file".into())
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(path),
+        Err(error) => Err(error.into()),
+        Ok(_) => Ok(path),
+    }
+}
+
+fn starred_config_path(root: &Path) -> Result<PathBuf> {
+    let path = root.join(STARRED_CONFIG_PATH);
+    let directory = path
+        .parent()
+        .ok_or("starred config has no parent directory")?;
+    match fs::symlink_metadata(directory) {
+        Ok(metadata) if metadata.file_type().is_symlink() => {
+            return Err("The starred config directory cannot be a symlink".into());
+        }
+        Ok(metadata) if !metadata.is_dir() => {
+            return Err("The starred config parent is not a directory".into());
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(path),
+        Err(error) => return Err(error.into()),
+        Ok(_) => {}
+    }
+    match fs::symlink_metadata(&path) {
+        Ok(metadata) if metadata.file_type().is_symlink() => {
+            Err("The starred config file cannot be a symlink".into())
+        }
+        Ok(metadata) if !metadata.is_file() => Err("The starred config path is not a file".into()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(path),
+        Err(error) => Err(error.into()),
+        Ok(_) => Ok(path),
+    }
+}
+
+fn read_starred_paths(root: &Path) -> Result<BTreeSet<String>> {
+    let directory = root.join(".onyx");
+    match fs::symlink_metadata(&directory) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(BTreeSet::new());
+        }
+        Err(error) => return Err(error.into()),
+        Ok(metadata) if metadata.file_type().is_symlink() || !metadata.is_dir() => {
+            return Ok(BTreeSet::new());
+        }
+        Ok(_) => {}
+    }
+    let path = root.join(STARRED_CONFIG_PATH);
+    match fs::symlink_metadata(&path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(BTreeSet::new());
+        }
+        Err(error) => return Err(error.into()),
+        Ok(metadata) if metadata.file_type().is_symlink() || !metadata.is_file() => {
+            return Ok(BTreeSet::new());
+        }
+        Ok(_) => {}
+    }
+    let contents = fs::read_to_string(path)?;
+    let entries: Vec<String> = serde_json::from_str(&contents)?;
+    let mut paths = BTreeSet::new();
+    for path in entries {
+        if note_relative_path(&path)? != path {
+            return Err(format!("The starred path is not canonical: {path:?}").into());
+        }
+        if !paths.insert(path.clone()) {
+            return Err(format!("The starred manifest repeats {path:?}").into());
+        }
+    }
+    Ok(paths)
+}
+
+fn write_starred_manifest(root: &Path, paths: &BTreeSet<String>) -> Result<()> {
+    for path in paths {
+        if note_relative_path(path)? != *path {
+            return Err(format!("The starred path is not canonical: {path:?}").into());
+        }
+    }
+    let path = starred_config_path(root)?;
+    let directory = path
+        .parent()
+        .ok_or("starred config has no parent directory")?;
+    match fs::symlink_metadata(directory) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            fs::create_dir(directory)?;
+        }
+        Err(error) => return Err(error.into()),
+        Ok(_) => {}
+    }
+    let path = starred_config_path(root)?;
+    let directory = path
+        .parent()
+        .ok_or("starred config has no parent directory")?;
+    let mut temporary = NamedTempFile::new_in(directory)?;
+    serde_json::to_writer(&mut temporary, paths)?;
+    temporary.write_all(b"\n")?;
+    temporary.as_file().sync_all()?;
+    temporary.persist(path).map_err(|error| error.error)?;
+    Ok(())
+}
+
+fn daily_notes_config_path(root: &Path) -> Result<PathBuf> {
+    let path = root.join(DAILY_NOTES_CONFIG_PATH);
+    let directory = path
+        .parent()
+        .ok_or("daily notes config has no parent directory")?;
+    match fs::symlink_metadata(directory) {
+        Ok(metadata) if metadata.file_type().is_symlink() => {
+            return Err("The daily notes config directory cannot be a symlink".into());
+        }
+        Ok(metadata) if !metadata.is_dir() => {
+            return Err("The daily notes config parent is not a directory".into());
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(path),
+        Err(error) => return Err(error.into()),
+        Ok(_) => {}
+    }
+    match fs::symlink_metadata(&path) {
+        Ok(metadata) if metadata.file_type().is_symlink() => {
+            Err("The daily notes config file cannot be a symlink".into())
+        }
+        Ok(metadata) if !metadata.is_file() => {
+            Err("The daily notes config path is not a file".into())
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(path),
+        Err(error) => Err(error.into()),
+        Ok(_) => Ok(path),
+    }
+}
+
+fn zk_prefixer_config_path(root: &Path) -> Result<PathBuf> {
+    let path = root.join(ZK_PREFIXER_CONFIG_PATH);
+    let directory = path
+        .parent()
+        .ok_or("ZK Prefixer config has no parent directory")?;
+    match fs::symlink_metadata(directory) {
+        Ok(metadata) if metadata.file_type().is_symlink() => {
+            return Err("The ZK Prefixer config directory cannot be a symlink".into());
+        }
+        Ok(metadata) if !metadata.is_dir() => {
+            return Err("The ZK Prefixer config parent is not a directory".into());
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(path),
+        Err(error) => return Err(error.into()),
+        Ok(_) => {}
+    }
+    match fs::symlink_metadata(&path) {
+        Ok(metadata) if metadata.file_type().is_symlink() => {
+            Err("The ZK Prefixer config file cannot be a symlink".into())
+        }
+        Ok(metadata) if !metadata.is_file() => {
+            Err("The ZK Prefixer config path is not a file".into())
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(path),
+        Err(error) => Err(error.into()),
+        Ok(_) => Ok(path),
+    }
+}
+
+fn validate_templates_config(config: &TemplatesConfig) -> Result<()> {
+    templates_path_components(&config.folder)?;
+    Ok(())
+}
+
+fn validate_daily_notes_config(config: &DailyNotesConfig, template_folder: &str) -> Result<()> {
+    if config.date_format.trim().is_empty() {
+        return Err("A daily notes date format must be a non-empty file name format".into());
+    }
+    templates_path_components(&config.date_format)?;
+    if !config.folder.is_empty() {
+        templates_path_components(&config.folder)?;
+    }
+    if let Some(template) = &config.template {
+        selected_template_components(template_folder, template)?;
+    }
+    Ok(())
+}
+
+fn validate_zk_prefixer_config(config: &ZkPrefixerConfig) -> Result<()> {
+    if config.format.trim().is_empty() || config.format.len() > 128 {
+        return Err("A ZK Prefixer format must contain 1 to 128 characters".into());
+    }
+    if config
+        .format
+        .chars()
+        .any(|character| character == '/' || character == '\\' || character.is_control())
+    {
+        return Err(
+            "A ZK Prefixer format cannot contain path separators or control characters".into(),
+        );
+    }
+    if let Some(template) = &config.template
+        && !is_template_markdown_path(template)
+    {
+        return Err(format!(
+            "A ZK Prefixer template must be a vault-relative Markdown path: {template:?}"
+        )
+        .into());
+    }
+    Ok(())
+}
+
+fn templates_path_components(path: &str) -> Result<Vec<String>> {
+    let bytes = path.as_bytes();
+    let has_windows_drive_prefix =
+        bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':';
+    if path.contains('\\') || has_windows_drive_prefix {
+        return Err(format!("A templates path must be vault-relative: {path:?}").into());
+    }
+    vault_path_components(path)
+}
+
+fn is_template_markdown_path(path: &str) -> bool {
+    is_markdown_file(path) && templates_path_components(path).is_ok()
+}
+
+fn is_markdown_file(path: &str) -> bool {
+    Path::new(path)
+        .extension()
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("md"))
+}
+
+fn selected_template_components(folder: &str, relative_path: &str) -> Result<Vec<String>> {
+    let folder_components = templates_path_components(folder)?;
+    let components = templates_path_components(relative_path)?;
+    if !is_markdown_file(relative_path)
+        || components.len() <= folder_components.len()
+        || components.get(..folder_components.len()) != Some(folder_components.as_slice())
+    {
+        return Err(format!("A template path must name a Markdown file under {folder:?}").into());
+    }
+    Ok(components)
+}
+
+fn existing_template_folder(root: &Path, components: &[String]) -> Result<Option<PathBuf>> {
+    let mut path = root.to_path_buf();
+    for component in components {
+        path.push(component);
+        match fs::symlink_metadata(&path) {
+            Ok(metadata) if metadata.file_type().is_symlink() => {
+                return Err(format!("A templates folder cannot be a symlink: {path:?}").into());
+            }
+            Ok(metadata) if !metadata.is_dir() => {
+                return Err(format!("A templates folder is not a directory: {path:?}").into());
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error.into()),
+            Ok(_) => {}
+        }
+    }
+    Ok(Some(path))
+}
+
+fn checked_template_file(root: &Path, components: &[String]) -> Result<PathBuf> {
+    let mut path = root.to_path_buf();
+    for (index, component) in components.iter().enumerate() {
+        path.push(component);
+        let metadata = fs::symlink_metadata(&path)?;
+        if metadata.file_type().is_symlink() {
+            return Err(format!("A template path cannot contain a symlink: {path:?}").into());
+        }
+        if index + 1 == components.len() {
+            if !metadata.is_file() {
+                return Err(format!("A template path is not a file: {path:?}").into());
+            }
+        } else if !metadata.is_dir() {
+            return Err(format!("A template path component is not a directory: {path:?}").into());
+        }
+    }
+    Ok(path)
+}
+
+fn write_templates_config(directory: &Path, path: PathBuf, config: &TemplatesConfig) -> Result<()> {
+    let mut temporary = NamedTempFile::new_in(directory)?;
+    serde_json::to_writer(&mut temporary, config)?;
+    temporary.write_all(b"\n")?;
+    temporary.as_file().sync_all()?;
+    temporary.persist(path).map_err(|error| error.error)?;
+    Ok(())
+}
+
+fn write_daily_notes_config(
+    directory: &Path,
+    path: PathBuf,
+    config: &DailyNotesConfig,
+) -> Result<()> {
+    let mut temporary = NamedTempFile::new_in(directory)?;
+    serde_json::to_writer(&mut temporary, config)?;
+    temporary.write_all(b"\n")?;
+    temporary.as_file().sync_all()?;
+    temporary.persist(path).map_err(|error| error.error)?;
+    Ok(())
+}
+
+fn write_zk_prefixer_config(
+    directory: &Path,
+    path: PathBuf,
+    config: &ZkPrefixerConfig,
+) -> Result<()> {
+    let mut temporary = NamedTempFile::new_in(directory)?;
+    serde_json::to_writer(&mut temporary, config)?;
+    temporary.write_all(b"\n")?;
+    temporary.as_file().sync_all()?;
+    temporary.persist(path).map_err(|error| error.error)?;
+    Ok(())
+}
+
 /// [path] made absolute against the current directory, with `.` and `..` collapsed lexically.
 ///
 /// Symlinks are deliberately not resolved: this compares two paths the engine already holds, not a
@@ -2199,6 +3323,207 @@ fn body_links(body: &str) -> Vec<String> {
         }
     }
     links
+}
+
+fn unlinked_mentions_payload<'a>(graph: &'a Graph, note: &str) -> Result<Payload<'a>> {
+    let target = graph.resolve(note)?;
+    let terms = unlinked_mention_terms(&graph.notes[target]);
+    let mut matches = graph
+        .notes
+        .iter()
+        .enumerate()
+        .filter(|(index, _)| *index != target)
+        .filter_map(|(_, source)| {
+            first_unlinked_mention(source.body(), &terms).map(|term| (source, term))
+        })
+        .collect::<Vec<_>>();
+    matches.sort_by(|(left, _), (right, _)| left.relative_path.cmp(&right.relative_path));
+
+    Ok(Payload::UnlinkedMentions(UnlinkedMentionsResponse {
+        mentions: matches
+            .into_iter()
+            .map(|(source, term)| UnlinkedMentionJson {
+                source: NoteJson::of(source),
+                term,
+            })
+            .collect(),
+        warnings: &graph.warnings,
+    }))
+}
+
+fn unlinked_mention_terms(note: &Note) -> Vec<String> {
+    let mut candidates = vec![note.title.clone()];
+    if let Some(aliases) = note.frontmatter.get("aliases") {
+        match aliases {
+            Value::String(alias) => candidates.push(alias.clone()),
+            Value::Array(aliases) => {
+                candidates.extend(aliases.iter().filter_map(Value::as_str).map(str::to_owned))
+            }
+            _ => {}
+        }
+    }
+
+    let mut seen = HashSet::new();
+    candidates
+        .into_iter()
+        .map(|term| term.trim().to_owned())
+        .filter(|term| !term.is_empty() && seen.insert(normalize(term)))
+        .collect()
+}
+
+fn first_unlinked_mention(body: &str, terms: &[String]) -> Option<String> {
+    let body = normalize(&prose_without_code_and_wikilinks(body));
+    terms
+        .iter()
+        .enumerate()
+        .filter_map(|(order, term)| {
+            let normalized = normalize(term);
+            phrase_position(&body, &normalized).map(|position| (position, order, term.clone()))
+        })
+        .min_by_key(|(position, order, _)| (*position, *order))
+        .map(|(_, _, term)| term)
+}
+
+fn phrase_position(text: &str, phrase: &str) -> Option<usize> {
+    if phrase.is_empty() {
+        return None;
+    }
+
+    let mut cursor = 0;
+    while let Some(offset) = text.get(cursor..)?.find(phrase) {
+        let start = cursor + offset;
+        let end = start + phrase.len();
+        let preceded_by_word = text[..start]
+            .chars()
+            .next_back()
+            .is_some_and(is_word_character);
+        let followed_by_word = text[end..].chars().next().is_some_and(is_word_character);
+        if !preceded_by_word && !followed_by_word {
+            return Some(start);
+        }
+        cursor = start + text[start..].chars().next()?.len_utf8();
+    }
+    None
+}
+
+fn is_word_character(character: char) -> bool {
+    static COMBINING_MARK: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"^\p{M}$").expect("valid Unicode mark expression"));
+
+    let mut buffer = [0; 4];
+    character.is_alphanumeric()
+        || character == '_'
+        || COMBINING_MARK.is_match(character.encode_utf8(&mut buffer))
+}
+
+fn prose_without_code_and_wikilinks(body: &str) -> String {
+    let bytes = body.as_bytes();
+    let mut visible = vec![true; bytes.len()];
+    let mut fence = None;
+    let mut line_start = 0;
+
+    for line in body.split_inclusive('\n') {
+        let content = line.strip_suffix('\n').unwrap_or(line);
+        let marker = code_fence_marker(content);
+        if let Some((character, length)) = fence {
+            visible[line_start..line_start + content.len()].fill(false);
+            if marker.is_some_and(|(closing, closing_length, info)| {
+                closing == character && closing_length >= length && info.trim().is_empty()
+            }) {
+                fence = None;
+            }
+        } else if let Some((character, length, _)) = marker {
+            visible[line_start..line_start + content.len()].fill(false);
+            fence = Some((character, length));
+        }
+        line_start += line.len();
+    }
+
+    let mut code_runs = BTreeMap::<(usize, usize), Vec<Range<usize>>>::new();
+    let mut region = 0;
+    let mut cursor = 0;
+    while cursor < bytes.len() {
+        if !visible[cursor] {
+            while cursor < bytes.len() && !visible[cursor] {
+                cursor += 1;
+            }
+            region += 1;
+        } else if bytes[cursor] == b'`' {
+            let start = cursor;
+            while cursor < bytes.len() && visible[cursor] && bytes[cursor] == b'`' {
+                cursor += 1;
+            }
+            code_runs
+                .entry((region, cursor - start))
+                .or_default()
+                .push(start..cursor);
+        } else {
+            cursor += 1;
+        }
+    }
+    for runs in code_runs.values() {
+        for pair in runs.chunks_exact(2) {
+            visible[pair[0].start..pair[1].end].fill(false);
+        }
+    }
+
+    let mut line_start = 0;
+    for line in body.split_inclusive('\n') {
+        let content_end = line_start + line.strip_suffix('\n').unwrap_or(line).len();
+        let mut cursor = line_start;
+        while cursor + 1 < content_end {
+            if !visible[cursor] {
+                cursor += 1;
+            } else if bytes[cursor] == b'[' && bytes[cursor + 1] == b'[' {
+                let close = (cursor + 2..content_end.saturating_sub(1))
+                    .find(|index| bytes[*index] == b']' && bytes[*index + 1] == b']');
+                if let Some(close) = close {
+                    visible[cursor..close + 2].fill(false);
+                    cursor = close + 2;
+                } else {
+                    cursor += 2;
+                }
+            } else {
+                cursor += 1;
+            }
+        }
+        line_start += line.len();
+    }
+
+    String::from_utf8(
+        bytes
+            .iter()
+            .enumerate()
+            .map(|(index, byte)| if visible[index] { *byte } else { 0 })
+            .collect(),
+    )
+    .expect("masking Markdown spans preserves UTF-8")
+}
+
+fn code_fence_marker(line: &str) -> Option<(u8, usize, &str)> {
+    let indentation = line
+        .as_bytes()
+        .iter()
+        .take_while(|byte| **byte == b' ')
+        .count();
+    if indentation > 3 {
+        return None;
+    }
+    let content = &line[indentation..];
+    let marker = *content.as_bytes().first()?;
+    if marker != b'`' && marker != b'~' {
+        return None;
+    }
+    let length = content
+        .as_bytes()
+        .iter()
+        .take_while(|byte| **byte == marker)
+        .count();
+    if length < 3 {
+        return None;
+    }
+    let info = &content[length..];
+    (marker != b'`' || !info.contains('`')).then_some((marker, length, info))
 }
 
 /// Replace the body of an existing note, preserving its frontmatter block byte-for-byte.
@@ -3389,6 +4714,7 @@ pub struct NoteJson<'a> {
     kind: &'a str,
     path: &'a str,
     tags: &'a [String],
+    starred: bool,
 }
 
 impl<'a> NoteJson<'a> {
@@ -3404,6 +4730,7 @@ impl<'a> NoteJson<'a> {
             kind: &note.kind,
             path: &note.relative_path,
             tags: &note.metadata.tags,
+            starred: note.starred,
         }
     }
 }
@@ -3469,6 +4796,18 @@ pub struct BacklinkJson<'a> {
 #[derive(Serialize)]
 pub struct BacklinksResponse<'a> {
     backlinks: Vec<BacklinkJson<'a>>,
+    warnings: &'a [String],
+}
+
+#[derive(Serialize)]
+pub struct UnlinkedMentionJson<'a> {
+    source: NoteJson<'a>,
+    term: String,
+}
+
+#[derive(Serialize)]
+pub struct UnlinkedMentionsResponse<'a> {
+    mentions: Vec<UnlinkedMentionJson<'a>>,
     warnings: &'a [String],
 }
 
@@ -3634,15 +4973,33 @@ pub enum Payload<'a> {
     Graph(GraphResponse<'a>),
     LocalGraph(LocalGraphResponse<'a>),
     Backlinks(BacklinksResponse<'a>),
+    UnlinkedMentions(UnlinkedMentionsResponse<'a>),
     Rename(RenameResponse<'a>),
     Delete(DeleteResponse<'a>),
     Tree(TreeResponse<'a>),
     Created(CreatedResponse<'a>),
+    ImportMarkdown(ImportMarkdownResult),
     Moved(MoveResponse<'a>),
     Snapshots(SnapshotsResponse<'a>),
     VaultGraph(VaultGraphResponse<'a>),
     GraphQuery(GraphQueryResponse),
     Layout(LayoutResponse),
+    TemplatesConfig(TemplatesConfig),
+    DailyNotesConfig(DailyNotesConfig),
+    ZkPrefixerConfig(ZkPrefixerConfig),
+    Templates(TemplatesResponse),
+    Template(TemplateResponse),
+}
+
+#[derive(Serialize)]
+pub struct TemplatesResponse {
+    pub templates: Vec<String>,
+}
+
+#[derive(Serialize)]
+pub struct TemplateResponse {
+    pub path: String,
+    pub source: String,
 }
 
 /// The whole graph compactly: the graph-node list in graph order, the predicates, and the triples.
@@ -4082,19 +5439,37 @@ fn answer(vault: &mut Vault, request: &Value, id: &Value) -> Result<String> {
     match request.get("cmd").and_then(Value::as_str) {
         Some("set-body") => return write_body(vault, request, id),
         Some("set-property") => return write_property(vault, request, id),
+        Some("set-starred") => return write_starred(vault, request, id),
         Some("set-properties") => return write_properties(vault, request, id),
+        Some("templates-config") => return templates_config_line(vault, id),
+        Some("set-templates-config") => return set_templates_config_line(vault, request, id),
+        Some("daily-notes-config") => return daily_notes_config_line(vault, id),
+        Some("set-daily-notes-config") => {
+            return set_daily_notes_config_line(vault, request, id);
+        }
+        Some("daily-note") => return daily_note(vault, request, id),
+        Some("zk-prefixer-config") => return zk_prefixer_config_line(vault, id),
+        Some("set-zk-prefixer-config") => return set_zk_prefixer_config_line(vault, request, id),
+        Some("templates") => return templates_line(vault, id),
+        Some("read-template") => return read_template_line(vault, request, id),
         Some("create") => return create(vault, request, id),
+        Some("create-zettel") => return create_zettel_line(vault, request, id),
         Some("rename") => return rename(vault, request, id),
         Some("delete") => return delete(vault, request, id),
         Some("tree") => return tree_line(vault, id),
         Some("new-note") => return new_note_line(vault, request, id),
         Some("new-folder") => return new_folder_line(vault, request, id),
+        Some("import-markdown") => return import_markdown_line(vault, request, id),
         Some("move") => return move_line(vault, request, id),
         Some("trash") => return trash_line(vault, request, id),
         Some("snapshots") => return snapshots_line(vault, request, id),
         Some("restore-snapshot") => return restore_snapshot_line(vault, request, id),
         Some("graph-all") => return vault_graph_line(vault, id),
         Some("graph-query") => return graph_query_line(vault, request, id),
+        Some("unlinked-mentions") => {
+            let note = required(request, "unlinked-mentions", "note")?;
+            return line_with_payload(id, unlinked_mentions_payload(vault.graph(), &note)?);
+        }
         Some("layout") => return layout_line(vault, request, id),
         _ => {}
     }
@@ -4147,6 +5522,19 @@ fn write_property(vault: &mut Vault, request: &Value, id: &Value) -> Result<Stri
         .position(|note| note.relative_path == relative)
         .ok_or_else(|| format!("the note {relative} is missing from the vault"))?;
     show_line(vault.graph(), &vault.graph().notes[index], id)
+}
+
+/// Set a note's vault-level starred state and answer with the note as it now reads.
+fn write_starred(vault: &mut Vault, request: &Value, id: &Value) -> Result<String> {
+    let note = required(request, "set-starred", "note")?;
+    let starred = request
+        .get("starred")
+        .and_then(Value::as_bool)
+        .ok_or("a set-starred request needs a boolean `starred` value")?;
+    vault.set_starred(&note, starred)?;
+    let graph = vault.graph();
+    let index = graph.resolve(&note)?;
+    show_line(graph, &graph.notes[index], id)
 }
 
 /// Set, remove and rename several frontmatter keys in one atomic write and answer with the note
@@ -4297,6 +5685,132 @@ fn create(vault: &mut Vault, request: &Value, id: &Value) -> Result<String> {
     show_line(vault.graph(), &vault.graph().notes[index], id)
 }
 
+/// Create a Zettelkasten note with an atomic unique suffix and answer with its final title and path.
+fn create_zettel_line(vault: &mut Vault, request: &Value, id: &Value) -> Result<String> {
+    let prefix = required(request, "create-zettel", "prefix")?;
+    let body = text(request, "body")?.unwrap_or_default();
+    let relative = vault.create_zettel(&prefix, &body)?;
+    let index = vault
+        .graph()
+        .notes
+        .iter()
+        .position(|note| note.relative_path == relative)
+        .ok_or_else(|| {
+            format!("the created Zettelkasten note {relative} is missing from the vault")
+        })?;
+    show_line(vault.graph(), &vault.graph().notes[index], id)
+}
+
+/// Open the note for [title], creating its configured path only when no file exists there.
+fn daily_note(vault: &mut Vault, request: &Value, id: &Value) -> Result<String> {
+    let title = required(request, "daily-note", "title")?;
+    let date_path = text(request, "date_path")?.unwrap_or_else(|| title.clone());
+    let body = text(request, "body")?.unwrap_or_default();
+    let config = vault.daily_notes_config()?;
+    note_file_name(&title)?;
+    let mut date_components = templates_path_components(&date_path)?;
+    let file_name = date_components
+        .pop()
+        .ok_or("A daily note date path must name a file")?;
+    let mut components = if config.folder.is_empty() {
+        Vec::new()
+    } else {
+        templates_path_components(&config.folder)?
+    };
+    components.append(&mut date_components);
+    components.push(format!("{file_name}.md"));
+    let relative = note_relative_path(&components.join("/"))?;
+    let directory = ensure_daily_note_directory(&vault.root, &components[..components.len() - 1])?;
+    let path = directory.join(&components[components.len() - 1]);
+
+    match fs::symlink_metadata(&path) {
+        Ok(metadata) if metadata.file_type().is_symlink() => {
+            return Err(format!("A daily note path cannot be a symlink: {path:?}").into());
+        }
+        Ok(metadata) if !metadata.is_file() => {
+            return Err(format!("A daily note path is not a file: {path:?}").into());
+        }
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            create_daily_note_file(&path, &title, &body)?;
+        }
+        Err(error) => return Err(error.into()),
+    }
+
+    vault.invalidate(&relative);
+    vault.refresh()?;
+    let index = vault
+        .graph()
+        .notes
+        .iter()
+        .position(|note| note.relative_path == relative)
+        .ok_or_else(|| format!("the daily note {relative} is missing from the vault"))?;
+    show_line(vault.graph(), &vault.graph().notes[index], id)
+}
+
+fn ensure_daily_note_directory(root: &Path, components: &[String]) -> Result<PathBuf> {
+    let root_metadata = fs::symlink_metadata(root)?;
+    if root_metadata.file_type().is_symlink() || !root_metadata.is_dir() {
+        return Err(format!("The notes root is not a safe directory: {root:?}").into());
+    }
+    let mut directory = root.to_path_buf();
+    for component in components {
+        directory.push(component);
+        match fs::symlink_metadata(&directory) {
+            Ok(metadata) if metadata.file_type().is_symlink() => {
+                return Err(
+                    format!("A daily notes folder cannot be a symlink: {directory:?}").into(),
+                );
+            }
+            Ok(metadata) if !metadata.is_dir() => {
+                return Err(
+                    format!("A daily notes folder is not a directory: {directory:?}").into(),
+                );
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                match fs::create_dir(&directory) {
+                    Ok(()) => {}
+                    Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+                    Err(error) => return Err(error.into()),
+                }
+                let metadata = fs::symlink_metadata(&directory)?;
+                if metadata.file_type().is_symlink() || !metadata.is_dir() {
+                    return Err(format!(
+                        "A daily notes folder is not a safe directory: {directory:?}"
+                    )
+                    .into());
+                }
+            }
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Ok(directory)
+}
+
+fn create_daily_note_file(path: &Path, title: &str, body: &str) -> Result<()> {
+    let parent = path.parent().ok_or("daily note has no parent directory")?;
+    let mut temporary = NamedTempFile::new_in(parent)?;
+    let metadata = Frontmatter {
+        id: Some(Uuid::new_v4().to_string()),
+        title: Some(title.to_owned()),
+        kind: Some("Note".to_owned()),
+        ..Default::default()
+    };
+    let yaml = serde_saphyr::to_string(&metadata)?;
+    writeln!(
+        temporary,
+        "---\n{}\n---\n\n{body}",
+        yaml.trim_end_matches('\n')
+    )?;
+    temporary.as_file().sync_all()?;
+    match temporary.persist_noclobber(path) {
+        Ok(_) => Ok(()),
+        Err(error) if error.error.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
+        Err(error) => Err(error.error.into()),
+    }
+}
+
 /// Rename one note through the same path the CLI uses and answer with the note as it now reads,
 /// in the `show` shape plus where its file moved from and the notes that followed it.
 fn rename(vault: &mut Vault, request: &Value, id: &Value) -> Result<String> {
@@ -4348,6 +5862,61 @@ fn tree_line(vault: &mut Vault, id: &Value) -> Result<String> {
     line_with_payload(id, tree_payload(&listing, &vault.graph().warnings))
 }
 
+fn templates_config_line(vault: &Vault, id: &Value) -> Result<String> {
+    line_with_payload(id, Payload::TemplatesConfig(vault.templates_config()?))
+}
+
+fn set_templates_config_line(vault: &Vault, request: &Value, id: &Value) -> Result<String> {
+    let config = TemplatesConfig {
+        folder: required(request, "set-templates-config", "folder")?,
+        date_format: required(request, "set-templates-config", "date_format")?,
+        time_format: required(request, "set-templates-config", "time_format")?,
+    };
+    vault.set_templates_config(config.clone())?;
+    line_with_payload(id, Payload::TemplatesConfig(config))
+}
+
+fn daily_notes_config_line(vault: &Vault, id: &Value) -> Result<String> {
+    line_with_payload(id, Payload::DailyNotesConfig(vault.daily_notes_config()?))
+}
+
+fn set_daily_notes_config_line(vault: &Vault, request: &Value, id: &Value) -> Result<String> {
+    let config = DailyNotesConfig {
+        folder: required(request, "set-daily-notes-config", "folder")?,
+        date_format: required(request, "set-daily-notes-config", "date_format")?,
+        template: text(request, "template")?,
+    };
+    vault.set_daily_notes_config(config.clone())?;
+    line_with_payload(id, Payload::DailyNotesConfig(config))
+}
+
+fn zk_prefixer_config_line(vault: &Vault, id: &Value) -> Result<String> {
+    line_with_payload(id, Payload::ZkPrefixerConfig(vault.zk_prefixer_config()?))
+}
+
+fn set_zk_prefixer_config_line(vault: &mut Vault, request: &Value, id: &Value) -> Result<String> {
+    let config = ZkPrefixerConfig {
+        format: required(request, "set-zk-prefixer-config", "format")?,
+        template: text(request, "template")?,
+    };
+    vault.set_zk_prefixer_config(config.clone())?;
+    line_with_payload(id, Payload::ZkPrefixerConfig(config))
+}
+
+fn templates_line(vault: &Vault, id: &Value) -> Result<String> {
+    line_with_payload(
+        id,
+        Payload::Templates(TemplatesResponse {
+            templates: vault.templates()?,
+        }),
+    )
+}
+
+fn read_template_line(vault: &Vault, request: &Value, id: &Value) -> Result<String> {
+    let path = required(request, "read-template", "path")?;
+    line_with_payload(id, Payload::Template(vault.read_template(&path)?))
+}
+
 /// Create an empty Markdown note at the requested path and answer with it in the `show`
 /// shape, so a client needs no follow-up request after it creates.
 fn new_note_line(vault: &mut Vault, request: &Value, id: &Value) -> Result<String> {
@@ -4361,6 +5930,17 @@ fn new_folder_line(vault: &mut Vault, request: &Value, id: &Value) -> Result<Str
     let path = required(request, "new-folder", "path")?;
     let created = vault.new_folder(&path)?;
     line_with_payload(id, created_payload(&created, &vault.graph().warnings))
+}
+
+/// Copy Markdown files from a folder, a Markdown file or a ZIP archive into the vault.
+fn import_markdown_line(vault: &mut Vault, request: &Value, id: &Value) -> Result<String> {
+    let source = required(request, "import-markdown", "source")?;
+    let destination = request
+        .get("destination")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let imported = vault.import_markdown(Path::new(&source), destination)?;
+    line_with_payload(id, Payload::ImportMarkdown(imported))
 }
 
 /// Move the entry at the requested path and answer with where it went and where it was.

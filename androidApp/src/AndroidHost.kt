@@ -2,14 +2,33 @@ package com.dallay.onyx
 
 import android.content.Context
 import android.content.Intent
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.media.AudioFormat
+import android.media.AudioRecord
+import android.media.MediaRecorder
 import android.net.Uri
+import android.provider.DocumentsContract
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.unit.Dp
 import com.dallay.onyx.engine.NativeEngineTransport
 import com.dallay.onyx.engine.OnyxClient
+import com.dallay.onyx.recents.decodeRecentVaults
 import java.io.File
+import java.io.IOException
+import java.nio.file.Files
 import java.nio.file.Path
+import java.nio.file.Paths
+import java.nio.file.StandardCopyOption.ATOMIC_MOVE
+import java.nio.file.StandardOpenOption.CREATE_NEW
+import java.nio.file.StandardOpenOption.WRITE
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 
 /**
  * Where the Android app keeps its vault and its recent-vaults file.
@@ -60,32 +79,34 @@ fun prepareAndroidVault(context: Context): AndroidVaultSetup {
  *
  * The transport is the one the probe already proved works — the same `libonyx_cli.so`, the same
  * [OnyxClient] and payload types as the desktop, which is the whole reason the screen can be shared.
- * The workspace is the vault's parent, so the engine's own bookkeeping stays beside the notes
- * directory rather than inside it.
+ * The workspace is app-private storage. The selected vault may be under `vault/` or
+ * `selected-vaults/<name>/`; [open] derives the notes root relative to this workspace.
  */
 class AndroidEngineSessions(context: Context) : EngineSessionFactory {
-    private val workspace = context.filesDir.absolutePath
+    private val workspace = context.filesDir.toPath().toAbsolutePath().normalize()
 
     override fun open(vault: Path): OnyxClient {
-        val notesRoot = vault.fileName?.toString() ?: VAULT_DIRECTORY
-        return OnyxClient(NativeEngineTransport(workspace, notesRoot))
+        val notes = vault.toAbsolutePath().normalize()
+        require(notes.startsWith(workspace)) { "The Android vault must be inside app-private storage." }
+        val notesRoot = workspace.relativize(notes).toString().replace(File.separatorChar, '/')
+        return OnyxClient(NativeEngineTransport(workspace.toString(), notesRoot))
     }
 }
 
 /**
  * The Android activity's answer to the host contract.
  *
- * It is deliberately the honest one. Android has no folder chooser that yields a filesystem path,
- * so [canChooseFolders] is false and the launcher says where the vault lives instead of offering a
- * picker; it has no file manager that can show app-private storage, so [revealMenuLabel] is `null`
- * and no reveal control is drawn; it has no title bar the content is drawn under, so [chrome] only
- * carries the status-bar inset; and it loads the engine from the APK, so there is nothing to say
- * about a stale binary.
+ * Android's document picker returns a content URI, so [chooseVault] copies that tree into
+ * app-private storage before the engine opens it. Onyx leaves the source unchanged. The private
+ * copy cannot be revealed by a file manager, so [revealMenuLabel] is `null`; [chrome] carries the
+ * status-bar inset, and the engine is loaded from the APK.
  */
 class AndroidHostServices(
     private val context: Context,
     private val vault: Path,
     statusBarInset: Dp,
+    private val requestAudioPermission: suspend () -> Boolean = { false },
+    private val chooseVaultCopy: suspend () -> Path? = { null },
 ) : HostServices {
     override val chrome = OnyxChrome(
         contentTopInset = statusBarInset,
@@ -104,18 +125,52 @@ class AndroidHostServices(
 
     override val canChooseFolders: Boolean get() = false
 
-    override val folderPickingLimitation: String
-        get() = "Android hands an app a content URI rather than a folder path, and the engine reads " +
-            "real files. Onyx keeps this vault in the app's own storage instead: your notes are " +
-            "plain Markdown in `$vault`, readable by Onyx and by a connected `adb`, but not by a " +
-            "file manager. Copy them in and out with `adb push` and `adb pull` for now."
+    override val canChooseVaults: Boolean get() = true
 
-    /** The screen opens this vault as it first appears: there is no picker to choose another. */
-    override val autoOpenVault: Path? get() = vault
+    override val folderPickingLimitation: String
+        get() = "Android hands the app a content URI instead of a path. Onyx copies the selected vault " +
+            "into its private storage and leaves the original unchanged. Changes in Onyx do not sync " +
+            "back to the original folder."
+
+    /** Reopens the last private vault copy, or the bundled vault on first launch. */
+    override val autoOpenVault: Path?
+        get() {
+            val workspace = context.filesDir.toPath().toAbsolutePath().normalize()
+            val recents = File(context.filesDir, RECENT_VAULTS_FILE)
+            val recent = runCatching { decodeRecentVaults(recents.readText()).firstOrNull()?.path }
+                .getOrNull()
+                ?.let { runCatching { Paths.get(it).toAbsolutePath().normalize() }.getOrNull() }
+                ?.takeIf { it.startsWith(workspace) && Files.isDirectory(it) }
+            return recent ?: vault
+        }
+
+    override val supportsAudioRecording: Boolean get() = true
+
+    override val supportsEmbeddedMediaPlayback: Boolean get() = true
+
+    @Composable
+    override fun EmbeddedMediaPlayer(path: Path, mediaClass: EmbedFileClass, modifier: Modifier) {
+        AndroidLibVlcPlayer(path, mediaClass, modifier)
+    }
 
     override fun defaultVaultParent(): Path? = null
 
     override suspend fun chooseFolder(title: String, startIn: Path?): Path? = null
+
+    override suspend fun chooseVault(): Path? = chooseVaultCopy()
+
+    override suspend fun startAudioRecording(destination: Path): AudioCaptureResult {
+        if (!requestAudioPermission()) {
+            return AudioCaptureResult.Failure("Microphone permission was denied.")
+        }
+        return withContext(Dispatchers.IO) { startAndroidWavRecording(destination) }
+    }
+
+    override fun decodeImage(path: Path, maxWidthPx: Int): ImageBitmap? =
+        decodeAndroidImage(maxWidthPx) { options -> BitmapFactory.decodeFile(path.toString(), options) }
+
+    override fun decodeImageBytes(bytes: ByteArray, maxWidthPx: Int): ImageBitmap? =
+        decodeAndroidImage(maxWidthPx) { options -> BitmapFactory.decodeByteArray(bytes, 0, bytes.size, options) }
 
     /** Unreachable: the screen draws no reveal control when [revealMenuLabel] is null. */
     override fun revealInFileManager(path: Path) = Unit
@@ -141,4 +196,224 @@ class AndroidHostServices(
     override fun Tooltip(text: String, modifier: Modifier, content: @Composable () -> Unit) {
         content()
     }
+}
+
+private const val ANDROID_RECORDING_SAMPLE_RATE = 44_100
+
+private fun decodeAndroidImage(maxWidthPx: Int, load: (BitmapFactory.Options) -> Bitmap?): ImageBitmap? {
+    if (maxWidthPx <= 0) return null
+    val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+    load(bounds)
+    if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
+    var sampleSize = 1
+    while (bounds.outWidth / sampleSize > maxWidthPx && sampleSize <= Int.MAX_VALUE / 2) {
+        sampleSize *= 2
+    }
+    val options = BitmapFactory.Options().apply { inSampleSize = sampleSize }
+    return load(options)?.asImageBitmap()
+}
+
+private fun startAndroidWavRecording(destination: Path): AudioCaptureResult {
+    val parent = destination.parent
+        ?: return AudioCaptureResult.Failure("The audio attachment has no parent directory.")
+    var recorder: AudioRecord? = null
+    return try {
+        if (Files.isSymbolicLink(parent) || (Files.exists(parent) && !Files.isDirectory(parent))) {
+            return AudioCaptureResult.Failure("The Audio folder is not a regular directory.")
+        }
+        Files.createDirectories(parent)
+        if (Files.isSymbolicLink(parent) || !Files.isDirectory(parent)) {
+            return AudioCaptureResult.Failure("The Audio folder is not a regular directory.")
+        }
+        if (Files.exists(destination)) {
+            return AudioCaptureResult.Failure("The audio attachment already exists: $destination")
+        }
+        val minimum = AudioRecord.getMinBufferSize(
+            ANDROID_RECORDING_SAMPLE_RATE,
+            AudioFormat.CHANNEL_IN_MONO,
+            AudioFormat.ENCODING_PCM_16BIT,
+        )
+        if (minimum <= 0) return AudioCaptureResult.Failure("The microphone does not support PCM recording.")
+        val opened = AudioRecord(
+            MediaRecorder.AudioSource.MIC,
+            ANDROID_RECORDING_SAMPLE_RATE,
+            AudioFormat.CHANNEL_IN_MONO,
+            AudioFormat.ENCODING_PCM_16BIT,
+            minimum * 2,
+        )
+        recorder = opened
+        if (opened.state != AudioRecord.STATE_INITIALIZED) {
+            opened.release()
+            return AudioCaptureResult.Failure("The microphone could not initialize audio capture.")
+        }
+        opened.startRecording()
+        val temporary = Files.createTempFile(parent, ".onyx-recording-", ".pcm")
+        AudioCaptureResult.Started(AndroidWavRecordingSession(destination, temporary, opened))
+    } catch (failure: SecurityException) {
+        recorder?.release()
+        AudioCaptureResult.Failure("Microphone permission is required to record audio.")
+    } catch (failure: Exception) {
+        recorder?.release()
+        AudioCaptureResult.Failure(failure.message ?: "The microphone could not start recording.")
+    }
+}
+
+private class AndroidWavRecordingSession(
+    override val destination: Path,
+    private val temporaryPcm: Path,
+    private val recorder: AudioRecord,
+) : AudioRecordingSession {
+    private val recording = AtomicBoolean(true)
+    private val released = AtomicBoolean(false)
+    private val failure = AtomicReference<Exception?>(null)
+    private val worker = Thread({ copyPcm() }, "onyx-audio-capture").apply {
+        isDaemon = true
+        start()
+    }
+
+    override fun stop(): Path {
+        stopCapture()
+        worker.join()
+        failure.get()?.let { problem ->
+            discardTemporaryPcm()
+            throw IOException("Audio capture failed: ${problem.message}", problem)
+        }
+        val bytes = Files.size(temporaryPcm)
+        if (bytes == 0L) {
+            discardTemporaryPcm()
+            throw IOException("No audio data was recorded.")
+        }
+        if (bytes > Int.MAX_VALUE - 36) {
+            discardTemporaryPcm()
+            throw IOException("The WAV recording exceeds the supported file size.")
+        }
+        val stagedWav = Files.createTempFile(destination.parent, ".onyx-audio-", ".wav")
+        try {
+            Files.newOutputStream(stagedWav).use { output ->
+                output.write(pcmWavHeader(bytes.toInt(), sampleRate = ANDROID_RECORDING_SAMPLE_RATE))
+                Files.newInputStream(temporaryPcm).use { input -> input.copyTo(output) }
+            }
+            Files.move(stagedWav, destination)
+            return destination
+        } finally {
+            Files.deleteIfExists(stagedWav)
+            discardTemporaryPcm()
+        }
+    }
+
+    override fun cancel() {
+        stopCapture()
+        worker.join()
+        discardTemporaryPcm()
+    }
+
+    private fun copyPcm() {
+        try {
+            Files.newOutputStream(temporaryPcm).use { output ->
+                val buffer = ByteArray(8_192)
+                while (recording.get()) {
+                    val read = recorder.read(buffer, 0, buffer.size, AudioRecord.READ_BLOCKING)
+                    if (read < 0) {
+                        if (recording.get()) throw IOException("AudioRecord.read failed: $read")
+                        break
+                    }
+                    if (read > 0) output.write(buffer, 0, read)
+                }
+            }
+        } catch (problem: Exception) {
+            if (recording.get()) failure.set(problem)
+        }
+    }
+
+    private fun stopCapture() {
+        if (!recording.getAndSet(false)) return
+        runCatching { recorder.stop() }
+        if (released.compareAndSet(false, true)) recorder.release()
+    }
+
+    private fun discardTemporaryPcm() {
+        Files.deleteIfExists(temporaryPcm)
+    }
+}
+
+private const val SELECTED_VAULTS_DIRECTORY = "selected-vaults"
+
+/** Copies a SAF tree into app-private storage so the engine receives a real filesystem path. */
+internal fun copySafVaultToPrivate(context: Context, treeUri: Uri): Path {
+    val resolver = context.contentResolver
+    val rootDocumentId = DocumentsContract.getTreeDocumentId(treeUri)
+    val rootUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, rootDocumentId)
+    val displayName = resolver.query(
+        rootUri,
+        arrayOf(DocumentsContract.Document.COLUMN_DISPLAY_NAME),
+        null,
+        null,
+        null,
+    )?.use { cursor ->
+        if (cursor.moveToFirst()) cursor.getString(0) else null
+    } ?: "Imported vault"
+    val base = File(context.filesDir, SELECTED_VAULTS_DIRECTORY).toPath()
+    Files.createDirectories(base)
+    val safeName = safeVaultDirectoryName(displayName)
+    var suffix = 0
+    var destination = base.resolve(safeName)
+    while (Files.exists(destination) || Files.isSymbolicLink(destination)) {
+        suffix += 1
+        destination = base.resolve("$safeName-$suffix")
+    }
+    val staging = Files.createTempDirectory(base, ".vault-copy-")
+    try {
+        copySafDirectory(context, treeUri, rootDocumentId, staging)
+        try {
+            Files.move(staging, destination, ATOMIC_MOVE)
+        } catch (_: java.nio.file.AtomicMoveNotSupportedException) {
+            Files.move(staging, destination)
+        }
+        return destination
+    } catch (failure: Exception) {
+        staging.toFile().deleteRecursively()
+        throw failure
+    }
+}
+
+private fun copySafDirectory(context: Context, treeUri: Uri, documentId: String, destination: Path) {
+    val children = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, documentId)
+    val projection = arrayOf(
+        DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+        DocumentsContract.Document.COLUMN_DISPLAY_NAME,
+        DocumentsContract.Document.COLUMN_MIME_TYPE,
+    )
+    val cursor = context.contentResolver.query(children, projection, null, null, null)
+        ?: throw IOException("The selected folder could not be read.")
+    cursor.use { entries ->
+        val idColumn = entries.getColumnIndexOrThrow(DocumentsContract.Document.COLUMN_DOCUMENT_ID)
+        val nameColumn = entries.getColumnIndexOrThrow(DocumentsContract.Document.COLUMN_DISPLAY_NAME)
+        val mimeColumn = entries.getColumnIndexOrThrow(DocumentsContract.Document.COLUMN_MIME_TYPE)
+        while (entries.moveToNext()) {
+            val childId = entries.getString(idColumn)
+            val name = safeVaultDirectoryName(entries.getString(nameColumn))
+            val mime = entries.getString(mimeColumn)
+            val target = destination.resolve(name)
+            if (mime == DocumentsContract.Document.MIME_TYPE_DIR) {
+                Files.createDirectory(target)
+                copySafDirectory(context, treeUri, childId, target)
+            } else {
+                val uri = DocumentsContract.buildDocumentUriUsingTree(treeUri, childId)
+                val input = context.contentResolver.openInputStream(uri)
+                    ?: throw IOException("The selected file could not be read: $name")
+                input.use { source ->
+                    Files.newOutputStream(target, CREATE_NEW, WRITE).use { output -> source.copyTo(output) }
+                }
+            }
+        }
+    }
+}
+
+private fun safeVaultDirectoryName(name: String): String {
+    if (name.isBlank() || name == "." || name == ".." ||
+        name.contains('/') || name.contains('\\') || name.any(Char::isISOControl)
+    ) {
+        throw IOException("The selected vault contains an unsafe path component.")
+    }
+    return name
 }

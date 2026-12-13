@@ -48,6 +48,8 @@ internal fun matchesPaletteQuery(query: String, title: String): Boolean {
 internal data class PaletteContext(
     /** Whether a vault is open: what every file command needs. */
     val vaultOpen: Boolean,
+    /** Whether the open vault's Markdown listing contains any notes. */
+    val hasNotes: Boolean,
     /** Whether the body editor holds a draft: what the editor commands need. */
     val editing: Boolean,
     /** Whether a note is selected: what the selection commands need. */
@@ -75,13 +77,20 @@ internal data class PaletteCommandSpec(
 /**
  * The command registry, in the order the palette lists it.
  *
- * Every command here goes through a state function that already exists — creating, renaming,
- * trashing, the editor formats, the pane modes — so the palette adds no way to change the vault
- * that the window did not already have. `Open command palette` lists itself, which is how the
- * chord it shares (`Mod+P`) is discoverable from the palette itself.
+ * Every command here goes through a state function that already exists — creating, choosing a
+ * random note, renaming, trashing, the editor formats, template insertion, the pane modes — so the
+ * palette adds no way to change the vault that the window did not already have. `Open command
+ * palette` lists itself, which is how the chord it shares (`Mod+P`) is discoverable from the palette
+ * itself.
  */
 internal fun commandPaletteSpecs(): List<PaletteCommandSpec> = listOf(
     PaletteCommandSpec("note.new", "New note", AppShortcutAction.NewNote) {
+        it.vaultOpen && !it.editing
+    },
+    PaletteCommandSpec("note.random", "Open random note") {
+        it.vaultOpen && it.hasNotes && !it.editing
+    },
+    PaletteCommandSpec("note.daily", "Open today's note") {
         it.vaultOpen && !it.editing
     },
     PaletteCommandSpec("folder.new", "New folder") { it.vaultOpen && !it.editing },
@@ -102,11 +111,17 @@ internal fun commandPaletteSpecs(): List<PaletteCommandSpec> = listOf(
     PaletteCommandSpec("editor.heading-1", "Heading 1") { it.editing },
     PaletteCommandSpec("editor.heading-2", "Heading 2") { it.editing },
     PaletteCommandSpec("editor.heading-3", "Heading 3") { it.editing },
+    PaletteCommandSpec("editor.heading-4", "Heading 4") { it.editing },
+    PaletteCommandSpec("editor.heading-5", "Heading 5") { it.editing },
+    PaletteCommandSpec("editor.heading-6", "Heading 6") { it.editing },
+    PaletteCommandSpec("editor.remove-heading", "Remove heading") { it.editing },
     PaletteCommandSpec("editor.blockquote", "Toggle blockquote") { it.editing },
     PaletteCommandSpec("editor.bullet-list", "Toggle bullet list") { it.editing },
     PaletteCommandSpec("editor.numbered-list", "Toggle numbered list") { it.editing },
+    PaletteCommandSpec("editor.task-checkbox", "Toggle task checkbox") { it.editing },
     PaletteCommandSpec("editor.markdown-link", "Insert markdown link") { it.editing },
     PaletteCommandSpec("editor.wikilink", "Insert wikilink") { it.editing },
+    PaletteCommandSpec("editor.insert-template", "Insert template") { it.editing },
     PaletteCommandSpec("view.graph", "Open graph view") { it.hasSelection },
     PaletteCommandSpec("view.vault", "Open whole-vault view") { it.vaultOpen },
     PaletteCommandSpec("view.document", "Back to document view") { it.showingGraph },
@@ -133,6 +148,8 @@ internal fun commandPaletteSpecs(): List<PaletteCommandSpec> = listOf(
 internal fun OnyxDesktopState.runPaletteCommand(id: String) {
     when (id) {
         "note.new" -> beginCreate()
+        "note.random" -> openRandomNote()
+        "note.daily" -> openDailyNote()
         "folder.new" -> beginCreateFolderIn("")
         "note.trash" -> deleteSelected()
         "note.rename" -> beginRename()
@@ -147,11 +164,17 @@ internal fun OnyxDesktopState.runPaletteCommand(id: String) {
         "editor.heading-1" -> applyEditorFormat(::heading1)
         "editor.heading-2" -> applyEditorFormat(::heading2)
         "editor.heading-3" -> applyEditorFormat(::heading3)
+        "editor.heading-4" -> applyEditorFormat(::heading4)
+        "editor.heading-5" -> applyEditorFormat(::heading5)
+        "editor.heading-6" -> applyEditorFormat(::heading6)
+        "editor.remove-heading" -> applyEditorFormat(::removeHeading)
         "editor.blockquote" -> applyEditorFormat(::toggleBlockquote)
         "editor.bullet-list" -> applyEditorFormat(::toggleBulletList)
         "editor.numbered-list" -> applyEditorFormat(::toggleNumberedList)
+        "editor.task-checkbox" -> applyEditorFormat(::toggleTaskCheckbox)
         "editor.markdown-link" -> applyEditorFormat(::toggleMarkdownLink)
         "editor.wikilink" -> applyEditorFormat(::toggleWikiLink)
+        "editor.insert-template" -> openTemplateSelector()
         "view.graph" -> showGraph()
         "view.vault" -> showWholeVault()
         "view.document" -> showDocument()
@@ -184,6 +207,7 @@ internal fun OnyxDesktopState.commandPaletteCommands(): List<PaletteCommand> {
 /** The window's context as the registry reads it. */
 private fun OnyxDesktopState.paletteContext(): PaletteContext = PaletteContext(
     vaultOpen = isOpen,
+    hasNotes = notes.isNotEmpty(),
     editing = editing,
     hasSelection = selected != null,
     hasNote = note != null,

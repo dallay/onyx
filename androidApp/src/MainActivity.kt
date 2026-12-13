@@ -1,11 +1,15 @@
 package com.dallay.onyx
 
 import android.content.Context
+import android.Manifest
+import android.content.pm.PackageManager
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
@@ -24,8 +28,14 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.dp
+import java.nio.file.Path
+import kotlinx.coroutines.CancellableContinuation
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
+import kotlin.coroutines.resume
+import kotlin.coroutines.resumeWithException
 
 /**
  * The Android app: the host of the shared screen.
@@ -75,6 +85,54 @@ private fun Preparing() {
 @Composable
 private fun VaultApp(context: Context, setup: AndroidVaultSetup) {
     val scope = rememberCoroutineScope()
+    val pendingAudioPermission = remember { mutableStateOf<CancellableContinuation<Boolean>?>(null) }
+    val pendingVaultPicker = remember { mutableStateOf<CancellableContinuation<Path?>?>(null) }
+    val audioPermissionLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission(),
+    ) { granted ->
+        val continuation = pendingAudioPermission.value
+        pendingAudioPermission.value = null
+        if (continuation?.isActive == true) continuation.resume(granted)
+    }
+    val vaultPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
+        val continuation = pendingVaultPicker.value
+        pendingVaultPicker.value = null
+        if (uri == null) {
+            if (continuation?.isActive == true) continuation.resume(null)
+        } else {
+            scope.launch {
+                if (continuation?.isActive != true) return@launch
+                try {
+                    val copied = withContext(Dispatchers.IO) { copySafVaultToPrivate(context, uri) }
+                    if (continuation.isActive) continuation.resume(copied)
+                } catch (failure: Exception) {
+                    if (continuation.isActive) continuation.resumeWithException(failure)
+                }
+            }
+        }
+    }
+    val chooseVaultCopy: suspend () -> Path? = {
+        suspendCancellableCoroutine { continuation ->
+            pendingVaultPicker.value = continuation
+            continuation.invokeOnCancellation {
+                if (pendingVaultPicker.value === continuation) pendingVaultPicker.value = null
+            }
+            vaultPicker.launch(null)
+        }
+    }
+    val requestAudioPermission: suspend () -> Boolean = {
+        if (context.checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) {
+            true
+        } else {
+            suspendCancellableCoroutine { continuation ->
+                pendingAudioPermission.value = continuation
+                continuation.invokeOnCancellation {
+                    if (pendingAudioPermission.value === continuation) pendingAudioPermission.value = null
+                }
+                audioPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+            }
+        }
+    }
     val state = remember {
         OnyxDesktopState(
             scope = scope,
@@ -92,7 +150,7 @@ private fun VaultApp(context: Context, setup: AndroidVaultSetup) {
     val density = LocalDensity.current
     val statusBar = with(density) { WindowInsets.statusBars.getTop(density).toDp() }
     val host = remember(statusBar) {
-        AndroidHostServices(context, setup.vault, statusBar)
+        AndroidHostServices(context, setup.vault, statusBar, requestAudioPermission, chooseVaultCopy)
     }
     OnyxScreen(state, host)
     // Back leaves the vault before it leaves the app: the launcher is where the vault came from,

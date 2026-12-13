@@ -6,6 +6,7 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.focusable
+import androidx.compose.foundation.gestures.detectDragGesturesAfterLongPress
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsHoveredAsState
@@ -28,6 +29,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -35,6 +37,7 @@ import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.DatePicker
 import androidx.compose.material3.DatePickerDefaults
@@ -42,6 +45,7 @@ import androidx.compose.material3.DatePickerDialog
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
@@ -98,11 +102,14 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Popup
 import androidx.compose.ui.window.PopupProperties
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
 import com.dallay.onyx.engine.Backlink
 import com.dallay.onyx.engine.NoteProperty
 import com.dallay.onyx.engine.NotePropertyValue
 import com.dallay.onyx.engine.NoteRef
 import com.dallay.onyx.engine.ShowResult
+import com.dallay.onyx.engine.UnlinkedMention
 import com.dallay.onyx.engine.editableText
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -185,6 +192,83 @@ fun OnyxScreen(state: OnyxDesktopState, host: HostServices) {
                 }
                 if (engineNotice != null && !noticeDismissed) {
                     EngineNotice(engineNotice) { noticeDismissed = true }
+                }
+            }
+            state.slidePresentation?.let { SlidePresentationDialog(state, it) }
+        }
+    }
+}
+
+/** Full-window, read-only presentation of the selected note's Markdown sections. */
+@Composable
+private fun SlidePresentationDialog(state: OnyxDesktopState, presentation: SlidePresentation) {
+    val slide = presentation.slides.getOrNull(presentation.index) ?: return
+    val document = remember(presentation.path, presentation.index, slide) { parseMarkdown(slide) }
+    Dialog(
+        onDismissRequest = state::closePresentation,
+        properties = DialogProperties(usePlatformDefaultWidth = false),
+    ) {
+        Surface(
+            modifier = Modifier.fillMaxSize().padding(24.dp),
+            shape = RoundedCornerShape(Onyx.radius.panel),
+            color = Onyx.colors.surface,
+        ) {
+            Column(Modifier.fillMaxSize().padding(24.dp)) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Text(presentation.title, modifier = Modifier.weight(1f), style = MaterialTheme.typography.titleLarge)
+                    Text(
+                        "${presentation.index + 1} / ${presentation.slides.size}",
+                        color = Onyx.colors.textSecondary,
+                    )
+                    TextButton(onClick = { state.movePresentation(-1) }, enabled = presentation.index > 0) {
+                        Text("Previous")
+                    }
+                    TextButton(
+                        onClick = { state.movePresentation(1) },
+                        enabled = presentation.index < presentation.slides.lastIndex,
+                    ) { Text("Next") }
+                    TextButton(onClick = state::closePresentation) { Text("Close") }
+                }
+                HorizontalDivider()
+                SelectionContainer {
+                    MarkdownBody(
+                        document = document,
+                        exists = { target -> state.resolve(target) != null },
+                        onWikilink = { target -> state.resolve(target)?.let(state::select) },
+                        modifier = Modifier
+                            .weight(1f)
+                            .fillMaxWidth()
+                            .padding(32.dp)
+                            .focusable()
+                            .onPreviewKeyEvent { event ->
+                                if (event.type != KeyEventType.KeyDown) {
+                                    false
+                                } else {
+                                    when (event.key) {
+                                        Key.DirectionLeft, Key.DirectionUp -> {
+                                            state.movePresentation(-1)
+                                            true
+                                        }
+
+                                        Key.DirectionRight, Key.DirectionDown, Key.Spacebar -> {
+                                            state.movePresentation(1)
+                                            true
+                                        }
+
+                                        Key.Escape -> {
+                                            state.closePresentation()
+                                            true
+                                        }
+
+                                        else -> false
+                                    }
+                                }
+                            },
+                    )
                 }
             }
         }
@@ -335,7 +419,7 @@ private fun VaultScreen(state: OnyxDesktopState) {
     if (state.managingVaults) ManageVaultsDialog(state)
 }
 
-/** The window's arrangement: the list, the note and the backlinks, side by side. */
+/** The window's arrangement: the list, the note and the links pane, side by side. */
 @Composable
 private fun PaneRow(state: OnyxDesktopState, preview: LinkPreview, focusSignal: Int) {
     Row(Modifier.fillMaxSize()) {
@@ -375,7 +459,7 @@ private fun SinglePane(state: OnyxDesktopState, preview: LinkPreview, focusSigna
             descriptions = listOf(
                 "Show the notes of this vault",
                 "Show the open note",
-                "Show the links of this note and the notes that link to it",
+                "Show links and unlinked mentions for this note",
             ),
         )
         HorizontalDivider()
@@ -437,6 +521,12 @@ internal fun ErrorBanner(message: String) {
 
 @Composable
 private fun NotesPane(state: OnyxDesktopState, modifier: Modifier, focusSignal: Int) {
+    val services = host
+    val scope = rememberCoroutineScope()
+    var importDialogOpen by remember { mutableStateOf(false) }
+    var importDestination by remember { mutableStateOf("Imported") }
+    var zkMenuOpen by remember { mutableStateOf(false) }
+    var zkTemplateMenuOpen by remember { mutableStateOf(false) }
     Column(modifier) {
         // Creating and refreshing sit together: both change what the list holds, and both are the
         // pane's own actions rather than the window's.
@@ -451,19 +541,211 @@ private fun NotesPane(state: OnyxDesktopState, modifier: Modifier, focusSignal: 
                 TextButton(onClick = state::refresh, enabled = !state.busy) {
                     Text("Refresh")
                 }
+                if (services.canChooseFolders) {
+                    TextButton(
+                        onClick = { importDialogOpen = true },
+                        enabled = !state.busy && !state.editing,
+                    ) {
+                        Text("Import")
+                    }
+                }
+                Box {
+                    TextButton(
+                        onClick = { zkMenuOpen = true },
+                        enabled = !state.busy && !state.editing && !state.workspaceBusy,
+                    ) {
+                        Text("Tools")
+                    }
+                    DropdownMenu(expanded = zkMenuOpen, onDismissRequest = { zkMenuOpen = false }) {
+                        DropdownMenuItem(
+                            text = { Text("New Zettel") },
+                            onClick = {
+                                zkMenuOpen = false
+                                state.createZettel()
+                            },
+                        )
+                        DropdownMenuItem(
+                            text = { Text("ZK Prefixer settings…") },
+                            onClick = {
+                                zkMenuOpen = false
+                                state.openZkPrefixerSettings()
+                            },
+                        )
+                        HorizontalDivider()
+                        DropdownMenuItem(
+                            text = { Text("Save workspace") },
+                            enabled = !state.workspaceBusy && !state.editing,
+                            onClick = {
+                                zkMenuOpen = false
+                                state.saveWorkspace()
+                            },
+                        )
+                        DropdownMenuItem(
+                            text = { Text("Restore workspace") },
+                            enabled = !state.workspaceBusy && !state.editing,
+                            onClick = {
+                                zkMenuOpen = false
+                                state.restoreWorkspace()
+                            },
+                        )
+                    }
+                }
+                TextButton(
+                    onClick = state::toggleStarredFilter,
+                    enabled = !state.busy,
+                    modifier = Modifier.semantics {
+                        contentDescription = when {
+                            !state.starredFilterEnabled -> "Show starred notes"
+                            state.selectedTag != null -> "Clear starred filter"
+                            else -> "Show all notes"
+                        }
+                    },
+                ) {
+                    Text("Starred")
+                }
             }
+        }
+        state.importNotice?.let { notice ->
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(Onyx.colors.surfaceMuted)
+                    .padding(start = 16.dp, end = 8.dp, top = 4.dp, bottom = 4.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(notice, modifier = Modifier.weight(1f), style = Onyx.type.caption, color = Onyx.colors.textSecondary)
+                TextButton(onClick = state::dismissImportNotice) { Text("Dismiss") }
+            }
+        }
+        state.workspaceError?.let { message -> ErrorBanner(message) }
+        state.workspaceNotice?.let { message ->
+            QuietNotice(
+                message = message,
+                dismissLabel = "Dismiss",
+                onDismiss = state::dismissWorkspaceMessage,
+            )
         }
         when {
             !state.isOpen -> PaneMessage("Open a vault to list its notes.")
             state.notes.isEmpty() && state.vaultEntries.isEmpty() -> PaneMessage("This vault has no notes.")
             else -> {
                 state.selectedTag?.let { tag -> TagFilterStrip(tag, state) }
+                if (state.starredFilterEnabled) StarredFilterStrip(state)
                 // The tree takes the room the pane has above the Tags section, which folds away
                 // under it: the explorer is the pane's reason to exist, and the tags ride along.
-                NoteTree(state, Modifier.weight(1f), focusSignal)
+                if ((state.starredFilterEnabled || state.selectedTag != null) && state.visibleNotes.isEmpty()) {
+                    PaneMessage(
+                        if (state.starredFilterEnabled) "This vault has no starred notes."
+                        else "No notes match this tag.",
+                    )
+                } else {
+                    NoteTree(state, Modifier.weight(1f), focusSignal)
+                }
                 TagsSection(state)
             }
         }
+    }
+    if (importDialogOpen) {
+        AlertDialog(
+            onDismissRequest = { importDialogOpen = false },
+            title = { Text("Import Markdown") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text("Choose a folder containing Markdown files or ZIP archives. Existing vault files are never replaced.")
+                    OutlinedTextField(
+                        value = importDestination,
+                        onValueChange = { importDestination = it },
+                        label = { Text("Destination folder") },
+                        singleLine = true,
+                    )
+                    Text("Limits: 20,000 files, 32 MiB per file, 256 MiB total.", style = Onyx.type.caption)
+                }
+            },
+            confirmButton = {
+                TextButton(
+                    enabled = !state.busy && importDestination.isNotBlank(),
+                    onClick = {
+                        scope.launch {
+                            val source = services.chooseFolder("Choose Markdown import source", services.defaultVaultParent())
+                            if (source != null) {
+                                state.importMarkdown(source, importDestination)
+                                importDialogOpen = false
+                            }
+                        }
+                    },
+                ) {
+                    Text("Choose source")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { importDialogOpen = false }) { Text("Cancel") }
+            },
+        )
+    }
+    if (state.zkPrefixerSettingsOpen) {
+        AlertDialog(
+            onDismissRequest = {
+                if (!state.zkPrefixerSettingsBusy) state.closeZkPrefixerSettings()
+            },
+            title = { Text("ZK Prefixer") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedTextField(
+                        value = state.zkPrefixerFormat,
+                        onValueChange = state::updateZkPrefixerFormat,
+                        label = { Text("ID date format") },
+                        singleLine = true,
+                        enabled = !state.zkPrefixerSettingsBusy,
+                    )
+                    Box {
+                        TextButton(
+                            onClick = { zkTemplateMenuOpen = true },
+                            enabled = !state.zkPrefixerSettingsBusy,
+                        ) {
+                            Text("Template: ${state.zkPrefixerTemplate ?: "None"}")
+                        }
+                        DropdownMenu(
+                            expanded = zkTemplateMenuOpen,
+                            onDismissRequest = { zkTemplateMenuOpen = false },
+                        ) {
+                            DropdownMenuItem(
+                                text = { Text("None") },
+                                onClick = {
+                                    state.updateZkPrefixerTemplate(null)
+                                    zkTemplateMenuOpen = false
+                                },
+                            )
+                            state.zkPrefixerTemplates.forEach { path ->
+                                DropdownMenuItem(
+                                    text = { Text(path) },
+                                    onClick = {
+                                        state.updateZkPrefixerTemplate(path)
+                                        zkTemplateMenuOpen = false
+                                    },
+                                )
+                            }
+                        }
+                    }
+                    state.zkPrefixerSettingsError?.let { message -> ErrorBanner(message) }
+                }
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = state::saveZkPrefixerSettings,
+                    enabled = !state.zkPrefixerSettingsBusy,
+                ) {
+                    Text("Save")
+                }
+            },
+            dismissButton = {
+                TextButton(
+                    onClick = state::closeZkPrefixerSettings,
+                    enabled = !state.zkPrefixerSettingsBusy,
+                ) {
+                    Text("Cancel")
+                }
+            },
+        )
     }
 }
 
@@ -496,9 +778,52 @@ private fun TagFilterStrip(tag: String, state: OnyxDesktopState) {
         )
         TextButton(
             onClick = state::clearTagFilter,
-            modifier = Modifier.semantics { contentDescription = "Show all notes" },
+            modifier = Modifier.semantics {
+                contentDescription = if (state.starredFilterEnabled) "Clear tag filter" else "Show all notes"
+            },
         ) {
-            Text("Show all", style = Onyx.type.button, color = colors.textSecondary)
+            Text(
+                if (state.starredFilterEnabled) "Clear tag" else "Show all",
+                style = Onyx.type.button,
+                color = colors.textSecondary,
+            )
+        }
+    }
+}
+
+/** Names the active Starred filter and provides a direct way to clear it. */
+@Composable
+private fun StarredFilterStrip(state: OnyxDesktopState) {
+    val colors = Onyx.colors
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .background(colors.surfaceMuted)
+            .padding(horizontal = 20.dp, vertical = Onyx.space.xs),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(Onyx.space.sm),
+    ) {
+        Text(
+            text = "Starred notes",
+            modifier = Modifier
+                .weight(1f)
+                .semantics { contentDescription = "Filtering starred notes" },
+            style = Onyx.type.caption,
+            color = colors.textSecondary,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
+        TextButton(
+            onClick = state::toggleStarredFilter,
+            modifier = Modifier.semantics {
+                contentDescription = if (state.selectedTag == null) "Show all notes" else "Clear starred filter"
+            },
+        ) {
+            Text(
+                if (state.selectedTag == null) "Show all" else "Clear starred",
+                style = Onyx.type.button,
+                color = colors.textSecondary,
+            )
         }
     }
 }
@@ -618,11 +943,17 @@ private fun NoteTree(state: OnyxDesktopState, modifier: Modifier, focusSignal: I
     var expanded by remember(state.openedVault) {
         mutableStateOf(folderAncestorsOf(state.selected?.path))
     }
-    // A tag filter is a view of the listing, not of the structure: the filtered tree is built from
-    // the notes that carry the tag alone, so folders and attachments that the tag does not reach
-    // leave the tree with them.
-    val rows = remember(state.vaultEntries, state.visibleNotes, state.selectedTag, expanded) {
-        if (state.selectedTag == null) {
+    // A tag or Starred filter is a view of the listing, not of the structure: the filtered tree is
+    // built from the matching notes alone, so folders and attachments that the filter does not
+    // reach leave the tree with them.
+    val rows = remember(
+        state.vaultEntries,
+        state.visibleNotes,
+        state.selectedTag,
+        state.starredFilterEnabled,
+        expanded,
+    ) {
+        if (state.selectedTag == null && !state.starredFilterEnabled) {
             vaultTreeRows(state.vaultEntries, state.notes, expanded)
         } else {
             noteTreeRows(state.visibleNotes, expanded)
@@ -1172,12 +1503,20 @@ private fun NotePane(state: OnyxDesktopState, preview: LinkPreview, modifier: Mo
                     TextButton(onClick = state::cancelEdit, enabled = !state.busy) {
                         Text("Cancel")
                     }
-                    Button(onClick = state::save, enabled = !state.busy) {
+                    Button(
+                        onClick = state::save,
+                        enabled = !state.busy && !state.audioRecording && !state.audioRecordingBusy,
+                    ) {
                         Text("Save")
                     }
                 } else {
                     TextButton(onClick = state::startEdit) {
                         Text("Edit body")
+                    }
+                    if (state.slideCount > 0) {
+                        TextButton(onClick = state::startPresentation, enabled = !state.busy) {
+                            Text("Present")
+                        }
                     }
                 }
             }
@@ -1185,6 +1524,16 @@ private fun NotePane(state: OnyxDesktopState, preview: LinkPreview, modifier: Mo
             // the pane is showing, so they are not part of the document-only block above. The
             // whole vault is not about any one note, so it offers none of them.
             if (target != null && !vaultMode && !state.editing) {
+                val isStarred = shown?.note?.starred == true
+                TextButton(
+                    onClick = state::toggleStarred,
+                    enabled = shown != null && !state.busy,
+                    modifier = Modifier.semantics {
+                        contentDescription = if (isStarred) "Unstar note" else "Star note"
+                    },
+                ) {
+                    Text(if (state.busy && shown != null) "Saving…" else if (isStarred) "Unstar" else "Star")
+                }
                 TextButton(
                     onClick = state::beginSnapshots,
                     enabled = !state.busy,
@@ -1204,6 +1553,9 @@ private fun NotePane(state: OnyxDesktopState, preview: LinkPreview, modifier: Mo
                     Text("Delete")
                 }
             }
+        }
+        state.starredError?.let { message ->
+            ErrorBanner("Could not change starred status: $message")
         }
         // The strip only exists while something is open: an empty pane keeps its one message.
         if (state.tabs.isNotEmpty()) NoteTabStrip(state)
@@ -1316,6 +1668,8 @@ private fun NoteTabView(tab: NoteRef, active: Boolean, onClick: () -> Unit, onCl
  */
 @Composable
 private fun NoteEditor(shown: ShowResult, state: OnyxDesktopState, modifier: Modifier) {
+    val services = host
+    var livePreview by remember(shown.path) { mutableStateOf(true) }
     Column(modifier.padding(horizontal = 32.dp, vertical = 24.dp)) {
         Text(text = shown.title, style = MaterialTheme.typography.headlineMedium)
         Spacer(Modifier.height(6.dp))
@@ -1326,29 +1680,175 @@ private fun NoteEditor(shown: ShowResult, state: OnyxDesktopState, modifier: Mod
             color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
         Spacer(Modifier.height(12.dp))
-        FormatToolbar(state)
-        Spacer(Modifier.height(8.dp))
         val focusRequester = remember { FocusRequester() }
+        var templateDialogWasOpen by remember { mutableStateOf(false) }
+        LaunchedEffect(state.templateDialogOpen) {
+            if (templateDialogWasOpen && !state.templateDialogOpen) focusRequester.requestFocus()
+            templateDialogWasOpen = state.templateDialogOpen
+        }
+        FormatToolbar(state, focusRequester, services)
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            FilterChip(
+                selected = livePreview,
+                onClick = { livePreview = true },
+                label = { Text("Live Preview") },
+            )
+            FilterChip(
+                selected = !livePreview,
+                onClick = { livePreview = false },
+                label = { Text("Source") },
+            )
+        }
+        state.audioRecordingError?.let { message ->
+            Text(message, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
+        }
+        if (state.slashCommandContext != null) {
+            Spacer(Modifier.height(8.dp))
+            SlashCommandMenu(state, focusRequester)
+            Spacer(Modifier.height(8.dp))
+        }
+        Spacer(Modifier.height(8.dp))
+        val editorSelection = if (state.draftSelection.first == state.draftSelection.last) {
+            // A caret: a collapsed range, which may sit after the last character.
+            TextRange(state.draftSelection.first)
+        } else {
+            TextRange(state.draftSelection.first, state.draftSelection.last + 1)
+        }
+        val presentation = remember(state.draft, editorSelection, livePreview) {
+            markdownEditorPresentation(
+                source = state.draft,
+                selectionStart = editorSelection.start,
+                selectionEndExclusive = editorSelection.end,
+                livePreview = livePreview,
+            )
+        }
         OutlinedTextField(
             value = TextFieldValue(
                 text = state.draft,
-                selection = if (state.draftSelection.first == state.draftSelection.last) {
-                    // A caret: a collapsed range, which may sit after the last character.
-                    TextRange(state.draftSelection.first)
-                } else {
-                    TextRange(state.draftSelection.first, state.draftSelection.last + 1)
-                },
+                selection = editorSelection,
             ),
             onValueChange = { value ->
-                state.draft = value.text
-                state.draftSelection = composeSelectionToEdit(value.text, value.selection)
+                state.updateDraft(value.text, composeSelectionToEdit(value.text, value.selection))
             },
-            modifier = Modifier.fillMaxWidth().weight(1f).focusRequester(focusRequester),
+            modifier = Modifier
+                .fillMaxWidth()
+                .weight(1f)
+                .focusRequester(focusRequester)
+                .onPreviewKeyEvent { event ->
+                    if (state.slashCommandContext == null || event.type != KeyEventType.KeyDown) {
+                        false
+                    } else {
+                        when (event.key) {
+                            Key.DirectionDown -> {
+                                state.moveSlashCommandSelection(1)
+                                true
+                            }
+
+                            Key.DirectionUp -> {
+                                state.moveSlashCommandSelection(-1)
+                                true
+                            }
+
+                            Key.Enter, Key.NumPadEnter -> {
+                                state.slashCommandOptions
+                                    .getOrNull(state.slashCommandSelection)
+                                    ?.let { state.runSlashCommand(it.spec.id) }
+                                true
+                            }
+
+                            Key.Escape -> {
+                                state.dismissSlashCommand()
+                                true
+                            }
+
+                            else -> false
+                        }
+                    }
+                },
             label = { Text("Body") },
             placeholder = { Text("Write the note body as Markdown.") },
-            textStyle = MaterialTheme.typography.bodyMedium.copy(fontFamily = FontFamily.Monospace),
+            textStyle = MaterialTheme.typography.bodyMedium.copy(
+                fontFamily = if (livePreview) FontFamily.Default else FontFamily.Monospace,
+            ),
+            visualTransformation = MarkdownEditorVisualTransformation(
+                presentation = presentation,
+                linkColor = MaterialTheme.colorScheme.primary,
+                codeBackground = MaterialTheme.colorScheme.surfaceVariant,
+            ),
         )
+        val wordCount = countWords(state.draft)
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(
+                text = editorPositionLabel(state.draft, editorSelection),
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            Spacer(Modifier.weight(1f))
+            Text(
+                text = "$wordCount ${if (wordCount == 1) "word" else "words"}",
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+        if (state.templateDialogOpen) TemplatesDialog(state)
     }
+}
+
+/** Fuzzy command suggestions for the active slash token in [NoteEditor]. */
+@Composable
+private fun SlashCommandMenu(state: OnyxDesktopState, focusRequester: FocusRequester) {
+    val options = state.slashCommandOptions
+    val listState = rememberLazyListState()
+    LaunchedEffect(state.slashCommandSelection, options.size) {
+        if (options.isNotEmpty()) {
+            listState.animateScrollToItem(state.slashCommandSelection.coerceIn(options.indices))
+        }
+    }
+    Surface(
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(Onyx.radius.panel),
+        color = Onyx.colors.surface,
+        border = BorderStroke(1.dp, Onyx.colors.borderStrong),
+    ) {
+        if (options.isEmpty()) {
+            PaletteMessage("No matching commands.")
+        } else {
+            LazyColumn(
+                state = listState,
+                modifier = Modifier.fillMaxWidth().heightIn(max = PALETTE_RESULTS_HEIGHT),
+            ) {
+                itemsIndexed(options, key = { _, command -> command.spec.id }) { index, command ->
+                    PaletteRow(
+                        title = command.spec.title,
+                        subtitle = null,
+                        highlighted = index == state.slashCommandSelection,
+                        onClick = {
+                            state.runSlashCommand(command.spec.id)
+                            if (state.editing) focusRequester.requestFocus()
+                        },
+                    )
+                }
+            }
+        }
+    }
+}
+
+internal fun editorPositionLabel(text: String, selection: TextRange): String {
+    val offset = selection.end.coerceIn(0, text.length)
+    var line = 1
+    var column = 1
+    for (index in 0 until offset) {
+        if (text[index] == '\n') {
+            line++
+            column = 1
+        } else {
+            column++
+        }
+    }
+    return "Ln $line, Col $column"
 }
 
 /**
@@ -1359,13 +1859,27 @@ private fun NoteEditor(shown: ShowResult, state: OnyxDesktopState, modifier: Mod
  * the state, and the next keystroke belongs to the text, not to the toolbar.
  */
 @Composable
-private fun FormatToolbar(state: OnyxDesktopState) {
-    val focusRequester = remember { FocusRequester() }
+private fun FormatToolbar(state: OnyxDesktopState, focusRequester: FocusRequester, services: HostServices) {
     Row(
         modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(Onyx.space.xs),
     ) {
+        if (services.supportsAudioRecording) {
+            TextButton(
+                onClick = {
+                    if (state.audioRecording) state.stopAudioRecording()
+                    else state.startAudioRecording(services)
+                    focusRequester.requestFocus()
+                },
+                enabled = !state.audioRecordingBusy,
+                modifier = Modifier.semantics {
+                    contentDescription = if (state.audioRecording) "Stop audio recording" else "Record audio"
+                },
+            ) {
+                Text(if (state.audioRecordingBusy) "Saving audio…" else if (state.audioRecording) "Stop" else "Record")
+            }
+        }
         FormatButton("Toggle bold", "B", focusRequester, state, ::toggleBold)
         FormatButton("Toggle italic", "I", focusRequester, state, ::toggleItalic)
         FormatButton("Toggle strikethrough", "S", focusRequester, state, ::toggleStrikethrough)
@@ -1381,6 +1895,12 @@ private fun FormatToolbar(state: OnyxDesktopState) {
         FormatButton("Toggle task checkbox", "☑", focusRequester, state, ::toggleTaskCheckbox)
         FormatButton("Toggle wikilink", "[[ ]]", focusRequester, state, ::toggleWikiLink)
         FormatButton("Insert markdown link", "Link", focusRequester, state, ::toggleMarkdownLink)
+        TextButton(
+            onClick = state::openTemplateSelector,
+            modifier = Modifier.semantics { contentDescription = "Insert template" },
+        ) {
+            Text("Insert template", style = MaterialTheme.typography.labelMedium)
+        }
     }
 }
 
@@ -1486,6 +2006,9 @@ private fun NoteContent(
             if (document == null) {
                 QuietPlaceholder("Formatting the note…")
             } else {
+                LaunchedEffect(shown.path, body, document) {
+                    state.publishOutline(shown.path, body, document)
+                }
                 SelectionContainer {
                     MarkdownBody(
                         document = document,
@@ -1500,6 +2023,7 @@ private fun NoteContent(
                         // holds the note. A transcluded body renders without this path.
                         onTaskToggle = { line -> state.toggleTaskCheckbox(line) },
                         preview = preview,
+                        headingJump = state.outlineJumpRequest?.takeIf { it.path == shown.path },
                         modifier = Modifier.fillMaxWidth(),
                     )
                 }
@@ -2051,12 +2575,10 @@ private fun WebAddress(address: String) {
 }
 
 /**
- * The third pane: the notes that link to the open one, and — under them — the notes it links to.
+ * The third pane: backlinks, notes that mention the open one, and its outgoing links.
  *
- * The outgoing links ride in this pane as their own section rather than inside the note body, so
- * the two directions of the note's linking sit in one glance the way Obsidian's outgoing-links
- * view arranges them. Each section keeps a weight of its own, so a long list in one never pushes
- * the other off the pane.
+ * Each section keeps a weight of its own, so a long list in one never pushes the others off the
+ * pane.
  */
 @Composable
 private fun BacklinksPane(state: OnyxDesktopState, modifier: Modifier) {
@@ -2074,7 +2596,9 @@ private fun BacklinksPane(state: OnyxDesktopState, modifier: Modifier) {
             )
         }
         val failure = state.backlinksError
-        Column(Modifier.weight(0.4f).fillMaxWidth()) {
+        OutlineSection(state, Modifier.weight(0.22f).fillMaxWidth())
+        HorizontalDivider()
+        Column(Modifier.weight(0.26f).fillMaxWidth()) {
             when {
                 selected == null -> PaneMessage("Select a note to see what links to it.")
                 failure != null -> PaneMessage("Backlinks are unavailable: $failure")
@@ -2088,7 +2612,138 @@ private fun BacklinksPane(state: OnyxDesktopState, modifier: Modifier) {
             }
         }
         HorizontalDivider()
-        OutgoingLinksSection(state, Modifier.weight(0.6f).fillMaxWidth())
+        UnlinkedMentionsSection(state, Modifier.weight(0.26f).fillMaxWidth())
+        HorizontalDivider()
+        OutgoingLinksSection(state, Modifier.weight(0.26f).fillMaxWidth())
+    }
+}
+
+/** Heading navigation and section reordering for the selected note. */
+@Composable
+private fun OutlineSection(state: OnyxDesktopState, modifier: Modifier) {
+    val selected = state.selected
+    val headings = state.outlineHeadings
+    val listState = rememberLazyListState()
+    var draggingLine by remember(selected?.path) { mutableStateOf<Int?>(null) }
+    var dropLine by remember(selected?.path) { mutableStateOf<Int?>(null) }
+    Column(modifier) {
+        Row(
+            modifier = Modifier.fillMaxWidth().padding(start = 20.dp, end = 12.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text("Outline", modifier = Modifier.weight(1f).padding(vertical = 10.dp), style = MaterialTheme.typography.titleSmall)
+            Text(headings.size.toString(), style = Onyx.type.badge, color = Onyx.colors.textTertiary)
+        }
+        when {
+            selected == null -> PaneMessage("Select a note to see its outline.")
+            state.editing -> PaneMessage("Close the editor to use the outline.")
+            state.busy -> PaneMessage("Updating the outline…")
+            headings.isEmpty() -> PaneMessage("No headings in this note.")
+            else -> LazyColumn(state = listState, modifier = Modifier.fillMaxSize()) {
+                itemsIndexed(headings, key = { _, heading -> heading.line }) { index, heading ->
+                    Row(
+                        modifier = Modifier.fillMaxWidth().heightIn(min = 40.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .width(28.dp)
+                                .height(40.dp)
+                                .pointerInput(selected.path, heading.line, headings) {
+                                    detectDragGesturesAfterLongPress(
+                                        onDragStart = {
+                                            draggingLine = heading.line
+                                            dropLine = heading.line
+                                        },
+                                        onDragEnd = {
+                                            val from = draggingLine
+                                            val to = dropLine
+                                            if (from != null && to != null && from != to) {
+                                                state.moveOutlineHeading(selected.path, from, to)
+                                            }
+                                            draggingLine = null
+                                            dropLine = null
+                                        },
+                                        onDragCancel = {
+                                            draggingLine = null
+                                            dropLine = null
+                                        },
+                                        onDrag = { change, _ ->
+                                            change.consume()
+                                            val source = listState.layoutInfo.visibleItemsInfo
+                                                .firstOrNull { it.key == heading.line }
+                                                ?: return@detectDragGesturesAfterLongPress
+                                            val y = source.offset + change.position.y.toInt()
+                                            val target = listState.layoutInfo.visibleItemsInfo
+                                                .firstOrNull { y in it.offset..(it.offset + it.size) }
+                                            target?.let { dropLine = headings.getOrNull(it.index)?.line }
+                                        },
+                                    )
+                                }
+                                .semantics { contentDescription = "Drag ${heading.title} to reorder" },
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Text("⠿", color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        }
+                        TextButton(
+                            onClick = { state.jumpToHeading(selected.path, heading.line) },
+                            modifier = Modifier.weight(1f),
+                        ) {
+                            Text(
+                                text = heading.title,
+                                modifier = Modifier.fillMaxWidth().padding(
+                                    start = 8.dp * (heading.level - 1).coerceAtMost(5).toFloat(),
+                                ),
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                        TextButton(
+                            onClick = {
+                                headings.getOrNull(index - 1)?.let {
+                                    state.moveOutlineHeading(selected.path, heading.line, it.line)
+                                }
+                            },
+                            enabled = index > 0 && !state.busy,
+                            modifier = Modifier.semantics { contentDescription = "Move ${heading.title} up" },
+                        ) { Text("↑") }
+                        TextButton(
+                            onClick = {
+                                headings.getOrNull(index + 1)?.let {
+                                    state.moveOutlineHeading(selected.path, heading.line, it.line)
+                                }
+                            },
+                            enabled = index < headings.lastIndex && !state.busy,
+                            modifier = Modifier.semantics { contentDescription = "Move ${heading.title} down" },
+                        ) { Text("↓") }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/** Notes whose prose mentions this note without linking to it. */
+@Composable
+private fun UnlinkedMentionsSection(state: OnyxDesktopState, modifier: Modifier) {
+    Column(modifier) {
+        Text(
+            text = "Unlinked mentions",
+            modifier = Modifier.fillMaxWidth().padding(start = 20.dp, end = 12.dp, top = 10.dp, bottom = 8.dp),
+            style = MaterialTheme.typography.titleSmall,
+        )
+        when {
+            state.selected == null -> PaneMessage("Select a note to see unlinked mentions.")
+            state.unlinkedMentionsError != null ->
+                PaneMessage("Unlinked mentions are unavailable: ${state.unlinkedMentionsError}")
+            state.unlinkedMentionsBusy -> PaneMessage("Looking for notes that mention this one…")
+            state.unlinkedMentions.isEmpty() -> PaneMessage("No unlinked mentions found.")
+            else -> LazyColumn(Modifier.fillMaxSize()) {
+                items(state.unlinkedMentions, key = { it.source.path }) { mention ->
+                    UnlinkedMentionRow(mention) { state.select(mention.source) }
+                }
+            }
+        }
     }
 }
 
@@ -2191,6 +2846,33 @@ private fun BacklinkRow(backlink: Backlink, onClick: () -> Unit) {
     }
 }
 
+@Composable
+private fun UnlinkedMentionRow(mention: UnlinkedMention, onClick: () -> Unit) {
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable(role = Role.Button, onClick = onClick)
+            .padding(horizontal = 20.dp, vertical = 10.dp)
+            .semantics {
+                contentDescription = "Unlinked mention: ${mention.source.title}, ${mention.term}"
+            },
+    ) {
+        Text(
+            text = mention.source.title,
+            style = MaterialTheme.typography.bodyLarge,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
+        Text(
+            text = "${mention.source.kind} · mentions “${mention.term}”",
+            style = MaterialTheme.typography.labelMedium,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
+    }
+}
+
 /**
  * The embed context every rendering of a note body in this window shares: the open note pane, a
  * transclusion inside it, and the page preview popover.
@@ -2207,6 +2889,13 @@ internal fun noteEmbedViews(services: HostServices, state: OnyxDesktopState): Em
             runCatching { services.decodeImage(root.resolve(path), targetWidthPx) }
                 .getOrNull()
         }
+    },
+    loadRemoteImage = { address, targetWidthPx ->
+        services.loadRemoteImage(address, targetWidthPx)
+    },
+    resolveMedia = { path ->
+        val root = state.openedVault ?: return@EmbedViews null
+        withContext(Dispatchers.IO) { resolveVaultMediaPath(root, path) }
     },
     open = { path ->
         val root = state.openedVault
