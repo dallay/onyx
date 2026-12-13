@@ -1,5 +1,6 @@
 import KotlinModules
 import SwiftUI
+import UniformTypeIdentifiers
 
 /// What the app shows while no vault is open: the mark, the name, and the two things a launcher is
 /// for — the way in, and the vaults that were opened before.
@@ -14,6 +15,8 @@ import SwiftUI
 /// picker instead of offering one that cannot work — the same rule the Android host follows.
 struct LauncherView: View {
     @ObservedObject var model: OnyxModel
+    @State private var choosingVault = false
+    @State private var importError: String?
 
     var body: some View {
         List {
@@ -46,6 +49,27 @@ struct LauncherView: View {
         }
         .listStyle(.insetGrouped)
         .scrollContentBackground(.hidden)
+        .fileImporter(
+            isPresented: $choosingVault,
+            allowedContentTypes: [.folder],
+            allowsMultipleSelection: false
+        ) { result in
+            switch result {
+            case let .success(urls):
+                guard let folder = urls.first else { return }
+                Task { await model.importVault(from: folder) }
+            case let .failure(failure):
+                importError = failure.localizedDescription
+            }
+        }
+        .alert("Vault could not be selected", isPresented: Binding(
+            get: { importError != nil },
+            set: { if !$0 { importError = nil } }
+        )) {
+            Button("OK") { importError = nil }
+        } message: {
+            Text(importError ?? "")
+        }
     }
 
     /// The mark, the name, and the one line that says what Onyx is.
@@ -71,7 +95,7 @@ struct LauncherView: View {
             VStack(alignment: .leading, spacing: 4) {
                 Text("Open a vault")
                     .font(.headline)
-                Text("Onyx keeps its own vault in its Documents folder. Opening it shows the notes it ships with, and every note you write after that.")
+                Text("Open the vault Onyx ships with, or copy a folder from Files into Onyx's private storage. The original folder stays unchanged.")
                     .font(.footnote)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
@@ -86,15 +110,22 @@ struct LauncherView: View {
             .controlSize(.regular)
             .disabled(model.busy)
 
+            Button {
+                choosingVault = true
+            } label: {
+                Text("Choose a folder from Files…")
+                    .frame(maxWidth: .infinity)
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.regular)
+            .disabled(model.busy || model.editing)
+
             Divider()
 
             VStack(alignment: .leading, spacing: 3) {
                 Text("Where your vault lives")
                     .font(.subheadline.weight(.semibold))
-                Text(
-                    "Opening a folder from Files, iCloud Drive or another app is not part of this "
-                        + "version: Onyx opens the vault in its own folder."
-                )
+                Text("Onyx imports a private copy under Documents/Imported Vaults. Later edits in Onyx do not sync back to the original.")
                 .font(.caption)
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)

@@ -15,10 +15,13 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.relocation.BringIntoViewRequester
+import androidx.compose.foundation.relocation.bringIntoViewRequester
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
@@ -76,6 +79,7 @@ import androidx.compose.ui.unit.DpOffset
 import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import java.nio.file.Path
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
@@ -118,6 +122,7 @@ internal fun MarkdownBody(
     chain: List<String> = emptyList(),
     onTaskToggle: ((line: Int) -> Unit)? = null,
     preview: LinkPreview? = null,
+    headingJump: OutlineJumpRequest? = null,
 ) {
     val colors = MaterialTheme.colorScheme
     var highlightedFootnote by remember { mutableStateOf<String?>(null) }
@@ -137,7 +142,7 @@ internal fun MarkdownBody(
     )
 
     Column(modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(BLOCK_SPACING)) {
-        bodyBlocks(document).forEach { block -> MarkdownBlockView(block, style) }
+        bodyBlocks(document).forEach { block -> MarkdownBlockView(block, style, headingJump) }
         FootnotesSection(document, style)
     }
 }
@@ -149,6 +154,7 @@ internal fun MarkdownBody(
  * [noteBody] reads a note's body without frontmatter, for a transclusion to render. [loadImage]
  * decodes an attachment image no wider than the pixels it will be drawn at, off the frame.
  * [open] hands a file to the system handler and answers the sentence to show when it could not.
+ * [resolveMedia] verifies a vault-relative media file before the host receives its real path.
  *
  * The vault paths in every answer are vault-relative, exactly as the `tree` answer writes them.
  */
@@ -156,7 +162,9 @@ internal class EmbedViews(
     val resolve: (target: String) -> EmbedTarget?,
     val noteBody: suspend (path: String) -> String?,
     val loadImage: suspend (path: String, targetWidthPx: Int) -> ImageBitmap?,
+    val loadRemoteImage: suspend (address: String, targetWidthPx: Int) -> ImageBitmap?,
     val open: (path: String) -> String?,
+    val resolveMedia: suspend (path: String) -> Path?,
 )
 
 /** The colors, callbacks and embed context one parsed body needs, resolved once per recomposition. */
@@ -192,14 +200,22 @@ private class InlineStyle(
 )
 
 @Composable
-private fun MarkdownBlockView(block: MarkdownBlock, style: InlineStyle) {
+private fun MarkdownBlockView(block: MarkdownBlock, style: InlineStyle, headingJump: OutlineJumpRequest? = null) {
     when (block) {
-        is MarkdownBlock.Heading -> BlockTextView(
-            spans = block.spans,
-            style = style,
-            textStyle = headingStyle(block.level),
-            modifier = Modifier.padding(top = if (block.level <= 2) 10.dp else 2.dp),
-        )
+        is MarkdownBlock.Heading -> {
+            val requester = remember(block.line) { BringIntoViewRequester() }
+            LaunchedEffect(headingJump?.sequence, block.line) {
+                if (headingJump?.line == block.line) requester.bringIntoView()
+            }
+            BlockTextView(
+                spans = block.spans,
+                style = style,
+                textStyle = headingStyle(block.level),
+                modifier = Modifier
+                    .bringIntoViewRequester(requester)
+                    .padding(top = if (block.level <= 2) 10.dp else 2.dp),
+            )
+        }
 
         is MarkdownBlock.Paragraph -> BlockTextView(
             spans = block.spans,
@@ -542,6 +558,7 @@ private fun BlockTextView(
                     heading = null,
                     width = null,
                     style = style,
+                    remoteImageAlt = run.span.alt,
                 )
             }
         }
@@ -722,7 +739,8 @@ private fun WikiLinkAwareText(
  * A remote address is a link, because fetching from the network is not something a note pane does.
  * A target the vault cannot name is a dashed placeholder that still says what was written. A note
  * is a transclusion rendered right here, inside the chain of notes already on the page. A file is
- * an image inline or a card with an open-externally action, by the extension it was written with.
+ * an image inline, media through the host player, or a card with an open-externally action, by the
+ * extension it was written with.
  */
 @Composable
 private fun EmbedSpanView(
@@ -730,10 +748,17 @@ private fun EmbedSpanView(
     heading: String?,
     width: Int?,
     style: InlineStyle,
+    remoteImageAlt: String? = null,
 ) {
     val embeds = style.embeds ?: return
     when {
-        isRemoteEmbedTarget(target) -> RemoteEmbedLink(target, style)
+        isRemoteEmbedTarget(target) -> {
+            if (remoteImageAlt != null || isRemoteImageAddress(target)) {
+                RemoteEmbedImageView(target, remoteImageAlt, width, embeds)
+            } else {
+                RemoteEmbedLink(target, style)
+            }
+        }
 
         else -> when (val resolved = embeds.resolve(target)) {
             null -> MissingEmbedView(target)
@@ -742,6 +767,8 @@ private fun EmbedSpanView(
 
             is EmbedTarget.File -> when (embedFileClass(resolved.path)) {
                 EmbedFileClass.InlineImage -> EmbedImageView(resolved.path, width, embeds)
+                EmbedFileClass.Audio, EmbedFileClass.Video ->
+                    EmbedMediaView(resolved.path, embedFileClass(resolved.path), embeds)
                 EmbedFileClass.Card -> EmbedCardView(resolved.path, embeds)
             }
         }
@@ -767,6 +794,49 @@ private fun RemoteEmbedLink(target: String, style: InlineStyle) {
         },
         style = MaterialTheme.typography.bodyLarge,
     )
+}
+
+/** A remote image is fetched only after a click, with bounded bytes and request time. */
+@Composable
+private fun RemoteEmbedImageView(
+    address: String,
+    alt: String?,
+    width: Int?,
+    embeds: EmbedViews,
+) {
+    val density = LocalDensity.current
+    val targetWidthPx = width?.let { with(density) { it.dp.toPx() }.toInt() } ?: EMBED_IMAGE_DEFAULT_WIDTH_PX
+    var requested by remember(address, targetWidthPx) { mutableStateOf(false) }
+    var loading by remember(address, targetWidthPx) { mutableStateOf(false) }
+    var failed by remember(address, targetWidthPx) { mutableStateOf(false) }
+    var bitmap by remember(address, targetWidthPx) { mutableStateOf<ImageBitmap?>(null) }
+
+    if (!requested) {
+        TextButton(onClick = { requested = true }) {
+            Text(alt?.takeIf(String::isNotBlank) ?: "Load remote image")
+        }
+    } else {
+        LaunchedEffect(address, targetWidthPx, requested) {
+            loading = true
+            failed = false
+            bitmap = embeds.loadRemoteImage(address, targetWidthPx)
+            failed = bitmap == null
+            loading = false
+        }
+        when {
+            bitmap != null -> Image(
+                bitmap = bitmap!!,
+                contentDescription = alt?.takeIf(String::isNotBlank) ?: address,
+                modifier = Modifier.fillMaxWidth().heightIn(max = 600.dp),
+                contentScale = ContentScale.Fit,
+            )
+
+            loading -> EmbedNotice("Loading remote image…")
+            failed -> TextButton(onClick = { requested = false }) {
+                Text("Remote image could not be loaded. Tap to retry.")
+            }
+        }
+    }
 }
 
 /**
@@ -861,8 +931,8 @@ private fun EmbedImageView(path: String, width: Int?, embeds: EmbedViews) {
 }
 
 /**
- * The card a file that is not an image draws: its name, its extension chip, and the way to open it
- * with whatever the system opens such files with.
+ * The card a file that is not an image or playable media draws: its name, extension chip and the way
+ * to open it with whatever the system opens such files with.
  *
  * A host that cannot open files says so in the card, where the button that offered the action sits,
  * instead of the click doing nothing and nothing saying why.
@@ -907,6 +977,31 @@ private fun EmbedCardView(path: String, embeds: EmbedViews) {
     }
 }
 
+/** Resolves a local media file off the frame, then delegates playback to a capable host. */
+@Composable
+private fun EmbedMediaView(path: String, mediaClass: EmbedFileClass, embeds: EmbedViews) {
+    val services = host
+    if (!services.supportsEmbeddedMediaPlayback) {
+        EmbedCardView(path, embeds)
+        return
+    }
+
+    var mediaPath by remember(path) { mutableStateOf<Path?>(null) }
+    var resolved by remember(path) { mutableStateOf(false) }
+    LaunchedEffect(path) {
+        resolved = false
+        mediaPath = embeds.resolveMedia(path)
+        resolved = true
+    }
+
+    val resolvedPath = mediaPath
+    when {
+        !resolved -> EmbedNotice("Preparing ${path.substringAfterLast('/')}…")
+        resolvedPath == null -> EmbedNotice("This media file is unavailable inside the vault.")
+        else -> services.EmbeddedMediaPlayer(resolvedPath, mediaClass, Modifier.fillMaxWidth())
+    }
+}
+
 /**
  * The transclusion `![[note]]` or `![[note#heading]]` draws: the target's own rendered body, right
  * here, sliced to the section the embed named when it named one.
@@ -919,6 +1014,7 @@ private fun EmbedCardView(path: String, embeds: EmbedViews) {
 private fun TransclusionView(target: EmbedTarget.Note, heading: String?, style: InlineStyle) {
     val embeds = style.embeds ?: return
     val path = target.note.path
+    val blockId = target.blockId
     when (transclusionVerdict(style.chain, path)) {
         TransclusionVerdict.Cycle -> EmbedNotice(
             "This embed would show ${target.note.title} again, already on the page.",
@@ -931,6 +1027,7 @@ private fun TransclusionView(target: EmbedTarget.Note, heading: String?, style: 
         TransclusionVerdict.Render -> {
             var body by remember(path) { mutableStateOf<String?>(null) }
             var failed by remember(path) { mutableStateOf(false) }
+            var missingBlock by remember(path, target.blockId) { mutableStateOf(false) }
 
             LaunchedEffect(path) {
                 failed = false
@@ -944,21 +1041,32 @@ private fun TransclusionView(target: EmbedTarget.Note, heading: String?, style: 
                 bodyText == null -> EmbedNotice("Embedding ${target.note.title}…")
                 else -> {
                     val scope = rememberCoroutineScope()
-                    val loader = remember(path, heading) {
+                    val loader = remember(path, heading, blockId) {
                         NoteBodyLoader(
                             scope = scope,
                             // The slice is part of the parse: the document the pane draws is the
                             // section the embed named, or the whole note when it named none.
                             parse = { source ->
                                 val parsed = parseMarkdown(source)
-                                if (heading == null) parsed else sliceToSection(parsed, heading)
+                                when {
+                                    blockId != null -> markdownBlockSlice(source, blockId)
+                                        ?.let(::parseMarkdown)
+                                        ?: MarkdownDocument(emptyList())
+                                    heading == null -> parsed
+                                    else -> sliceToSection(parsed, heading)
+                                }
                             },
                         )
                     }
-                    LaunchedEffect(bodyText, heading) { loader.load(bodyText) }
+                    LaunchedEffect(bodyText, heading, blockId) {
+                        missingBlock = blockId != null && markdownBlockSlice(bodyText, blockId) == null
+                        if (!missingBlock) loader.load(bodyText)
+                    }
                     val document = loader.document
                     if (document == null) {
                         EmbedNotice("Formatting ${target.note.title}…")
+                    } else if (missingBlock) {
+                        MissingEmbedView(target = "${target.note.path}#^${target.blockId}")
                     } else {
                         MarkdownBody(
                             document = document,

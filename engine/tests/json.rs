@@ -148,7 +148,7 @@ fn check_reports_the_same_counts_as_the_human_path_and_exits_nonzero_on_warnings
 }
 
 #[test]
-fn list_notes_carry_id_title_kind_path_and_tags() {
+fn list_notes_carry_id_title_kind_path_tags_and_starred_state() {
     let dir = broken_vault();
     let output = run(dir.path(), &["list", "--json"]);
     assert!(output.status.success());
@@ -171,8 +171,9 @@ fn list_notes_carry_id_title_kind_path_and_tags() {
     );
     assert_eq!(profile["path"], "projects/profile-tailors.md");
     assert_eq!(profile["tags"], serde_json::json!([]));
+    assert_eq!(profile["starred"], false);
     let keys = profile.as_object().unwrap().keys().collect::<Vec<_>>();
-    assert_eq!(keys, vec!["id", "kind", "path", "tags", "title"]);
+    assert_eq!(keys, vec!["id", "kind", "path", "starred", "tags", "title"]);
 
     // The human path is unchanged: text lines, and warnings on stderr.
     let human = run(dir.path(), &["list"]);
@@ -216,6 +217,7 @@ fn show_json_includes_the_raw_source_and_the_body_links() {
     assert_eq!(value["kind"], "Project");
     assert_eq!(value["path"], "projects/profile-tailors.md");
     assert_eq!(value["tags"], serde_json::json!([]));
+    assert_eq!(value["starred"], false);
     assert_eq!(value["source"], PROFILE);
     assert_eq!(
         value["links"],

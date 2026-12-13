@@ -843,6 +843,131 @@ fn backlinks_agree_with_graph_direction_incoming_on_both_surfaces() {
 }
 
 #[test]
+fn unlinked_mentions_match_titles_and_list_aliases_in_prose_once_by_path() {
+    let workspace = tempdir().unwrap();
+    let root = workspace.path();
+    note_file(
+        root,
+        "target.md",
+        "---\ntitle: North Star\naliases:\n  - Polaris\n  - Guiding Star\n---\nTarget note.\n",
+    );
+    note_file(
+        root,
+        "a-source.md",
+        "Guiding Star appears before Polaris and North Star.\n",
+    );
+    note_file(root, "b-source.md", "The north star is visible.\n");
+    note_file(root, "c-source.md", "Polaris lights the way.\n");
+    note_file(
+        root,
+        "d-indented.md",
+        "    ```text\nNorth Star is prose after the indented code block.\n",
+    );
+    note_file(
+        root,
+        "excluded.md",
+        "---\nsummary: North Star\n---\n\
+         [[North Star|Polaris]] `North Star`\n\
+         ```text\nGuiding Star\n```\n\
+         North Starlight is not a match.\n",
+    );
+    note_file(
+        root,
+        "malformed-close.md",
+        "```text\nNorth Star remains in code.\n```not-a-closer\nNorth Star is still code.\n",
+    );
+    let mut server = Server::open(root);
+
+    let response = server.request(json!({
+        "id": 1,
+        "cmd": "unlinked-mentions",
+        "note": "North Star",
+    }));
+
+    assert_eq!(response["ok"], true, "{response}");
+    let mentions = response["result"]["mentions"].as_array().unwrap();
+    assert_eq!(
+        mentions
+            .iter()
+            .map(|mention| (
+                mention["source"]["path"].as_str().unwrap(),
+                mention["term"].as_str().unwrap(),
+            ))
+            .collect::<Vec<_>>(),
+        vec![
+            ("a-source.md", "Guiding Star"),
+            ("b-source.md", "North Star"),
+            ("c-source.md", "Polaris"),
+            ("d-indented.md", "North Star"),
+        ]
+    );
+    assert_eq!(response["result"]["warnings"], json!([]));
+
+    let (status, stderr, stray) = server.close();
+    assert!(status.success());
+    assert_eq!(stderr, "");
+    assert_eq!(stray, "");
+}
+
+#[test]
+fn unlinked_mentions_accept_a_scalar_alias() {
+    let workspace = tempdir().unwrap();
+    let root = workspace.path();
+    note_file(
+        root,
+        "target.md",
+        "---\ntitle: Aurora\naliases: Borealis\n---\n",
+    );
+    note_file(root, "source.md", "Borealis rises in the morning.\n");
+    let mut server = Server::open(root);
+
+    let response = server.request(json!({
+        "id": 1,
+        "cmd": "unlinked-mentions",
+        "note": "Aurora",
+    }));
+
+    assert_eq!(response["ok"], true, "{response}");
+    assert_eq!(response["result"]["mentions"][0]["term"], "Borealis");
+    assert_eq!(
+        response["result"]["mentions"][0]["source"]["path"],
+        "source.md"
+    );
+
+    let (status, stderr, stray) = server.close();
+    assert!(status.success());
+    assert_eq!(stderr, "");
+    assert_eq!(stray, "");
+}
+
+#[test]
+fn unlinked_mentions_do_not_match_before_a_combining_mark() {
+    let workspace = tempdir().unwrap();
+    let root = workspace.path();
+    note_file(root, "target.md", "---\ntitle: Cafe\n---\n");
+    note_file(
+        root,
+        "decomposed.md",
+        "Cafe\u{301} is spelled with a combining mark.\n",
+    );
+    let mut server = Server::open(root);
+
+    let response = server.request(json!({
+        "id": 1,
+        "cmd": "unlinked-mentions",
+        "note": "Cafe",
+    }));
+
+    assert_eq!(response["ok"], true, "{response}");
+    assert_eq!(response["result"]["mentions"], json!([]));
+
+    let (status, stderr, stray) = server.close();
+    assert!(status.success());
+    assert_eq!(stderr, "");
+    assert_eq!(stray, "");
+}
+
+#[test]
 fn an_unchanged_stat_stamp_serves_the_cached_source() {
     // Documented staleness window: an edit that keeps both mtime and length is not seen.
     let dir = healthy_vault();
@@ -3106,4 +3231,534 @@ fn the_hidden_snapshots_directory_is_refused_like_any_hidden_entry() {
 
     let (status, _, _) = server.close();
     assert!(status.success());
+}
+
+#[test]
+fn templates_config_defaults_when_the_config_file_is_missing() {
+    let workspace = tempdir().unwrap();
+    let mut server = Server::open(workspace.path());
+
+    let response = server.request(json!({"id": 1, "cmd": "templates-config"}));
+
+    assert_eq!(response["ok"], true, "{response}");
+    assert_eq!(
+        response["result"],
+        json!({
+            "folder": "Templates",
+            "date_format": "YYYY-MM-DD",
+            "time_format": "HH:mm",
+        }),
+        "{response}"
+    );
+
+    let (status, stderr, stray) = server.close();
+    assert!(status.success());
+    assert_eq!(stderr, "");
+    assert_eq!(stray, "");
+}
+
+#[test]
+fn templates_config_saves_atomically_and_rejects_an_invalid_update() {
+    let workspace = tempdir().unwrap();
+    let root = workspace.path();
+    let mut server = Server::open(root);
+    let expected = json!({
+        "folder": "Snippets",
+        "date_format": "DD/MM/YYYY",
+        "time_format": "HH:mm",
+    });
+
+    let saved = server.request(json!({
+        "id": 1,
+        "cmd": "set-templates-config",
+        "folder": "Snippets",
+        "date_format": "DD/MM/YYYY",
+        "time_format": "HH:mm",
+    }));
+    assert_eq!(saved["ok"], true, "{saved}");
+    assert_eq!(saved["result"], expected, "{saved}");
+
+    let config_path = root.join(".onyx/templates.json");
+    assert_eq!(
+        serde_json::from_str::<Value>(&fs::read_to_string(&config_path).unwrap()).unwrap(),
+        expected
+    );
+    let loaded = server.request(json!({"id": 2, "cmd": "templates-config"}));
+    assert_eq!(loaded["result"], expected, "{loaded}");
+
+    let rejected = server.request(json!({
+        "id": 3,
+        "cmd": "set-templates-config",
+        "folder": "../outside",
+        "date_format": "YYYY-MM-DD",
+        "time_format": "HH:mm",
+    }));
+    assert_eq!(rejected["ok"], false, "{rejected}");
+    assert_eq!(
+        serde_json::from_str::<Value>(&fs::read_to_string(config_path).unwrap()).unwrap(),
+        expected
+    );
+
+    let (status, stderr, stray) = server.close();
+    assert!(status.success());
+    assert_eq!(stderr, "");
+    assert_eq!(stray, "");
+}
+
+#[test]
+fn templates_lists_visible_markdown_paths_recursively_in_order() {
+    let workspace = tempdir().unwrap();
+    let root = workspace.path();
+    note_file(root, "Templates/zeta.md", "Zeta\n");
+    note_file(root, "Templates/nested/alpha.MD", "Alpha\n");
+    note_file(root, "Templates/nested/readme.txt", "Not a template\n");
+    note_file(root, "Templates/.hidden.md", "Hidden\n");
+    note_file(root, "Templates/nested/.private.md", "Private\n");
+    note_file(root, "outside.md", "Outside the template folder\n");
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink("nested", root.join("Templates/nested-link")).unwrap();
+        std::os::unix::fs::symlink("../outside.md", root.join("Templates/outside-link.md"))
+            .unwrap();
+    }
+    let mut server = Server::open(root);
+
+    let response = server.request(json!({"id": 1, "cmd": "templates"}));
+
+    assert_eq!(response["ok"], true, "{response}");
+    assert_eq!(
+        response["result"]["templates"],
+        json!(["Templates/nested/alpha.MD", "Templates/zeta.md"]),
+        "{response}"
+    );
+
+    let (status, stderr, stray) = server.close();
+    assert!(status.success());
+    assert_eq!(stderr, "");
+    assert_eq!(stray, "");
+}
+
+#[test]
+fn template_reads_preserve_source_and_reject_unsafe_paths() {
+    let workspace = tempdir().unwrap();
+    let root = workspace.path();
+    let source = "---\ntitle: Bonjour\n---\n\n{{title}} — café\n";
+    note_file(root, "Templates/nested/bonjour.md", source);
+    note_file(root, "Templates/.hidden.md", "Hidden\n");
+    note_file(root, "outside.md", "Outside the template folder\n");
+    #[cfg(unix)]
+    std::os::unix::fs::symlink("../../outside.md", root.join("Templates/nested/linked.md"))
+        .unwrap();
+    let mut server = Server::open(root);
+
+    let read = server.request(json!({
+        "id": 1,
+        "cmd": "read-template",
+        "path": "Templates/nested/bonjour.md",
+    }));
+    assert_eq!(read["ok"], true, "{read}");
+    assert_eq!(
+        read["result"]["path"], "Templates/nested/bonjour.md",
+        "{read}"
+    );
+    assert_eq!(read["result"]["source"], source, "{read}");
+
+    for (id, path) in [
+        (2, "Templates/../../outside.md"),
+        (3, "Templates/.hidden.md"),
+        (4, "outside.md"),
+    ] {
+        let rejected = server.request(json!({"id": id, "cmd": "read-template", "path": path}));
+        assert_eq!(rejected["ok"], false, "{rejected}");
+    }
+    let absolute_path = root.join("outside.md").to_string_lossy().into_owned();
+    let rejected = server.request(json!({
+        "id": 5,
+        "cmd": "read-template",
+        "path": absolute_path,
+    }));
+    assert_eq!(rejected["ok"], false, "{rejected}");
+    #[cfg(unix)]
+    {
+        let rejected = server.request(json!({
+            "id": 6,
+            "cmd": "read-template",
+            "path": "Templates/nested/linked.md",
+        }));
+        assert_eq!(rejected["ok"], false, "{rejected}");
+    }
+
+    let (status, stderr, stray) = server.close();
+    assert!(status.success());
+    assert_eq!(stderr, "");
+    assert_eq!(stray, "");
+}
+
+#[test]
+fn templates_are_empty_when_the_configured_folder_is_missing() {
+    let workspace = tempdir().unwrap();
+    let mut server = Server::open(workspace.path());
+
+    let response = server.request(json!({"id": 1, "cmd": "templates"}));
+
+    assert_eq!(response["ok"], true, "{response}");
+    assert_eq!(response["result"]["templates"], json!([]), "{response}");
+
+    let (status, stderr, stray) = server.close();
+    assert!(status.success());
+    assert_eq!(stderr, "");
+    assert_eq!(stray, "");
+}
+
+#[test]
+fn templates_config_and_paths_use_the_configured_notes_root() {
+    let workspace = tempdir().unwrap();
+    let root = workspace.path();
+    note_file(root, "notes/Snippets/daily.md", "Daily\n");
+    let mut server = Server::open_with_notes_root(root, "notes");
+
+    let saved = server.request(json!({
+        "id": 1,
+        "cmd": "set-templates-config",
+        "folder": "Snippets",
+        "date_format": "YYYY-MM-DD",
+        "time_format": "HH:mm",
+    }));
+    assert_eq!(saved["ok"], true, "{saved}");
+    let listed = server.request(json!({"id": 2, "cmd": "templates"}));
+    assert_eq!(
+        listed["result"]["templates"],
+        json!(["Snippets/daily.md"]),
+        "{listed}"
+    );
+    assert!(root.join("notes/.onyx/templates.json").is_file());
+    assert!(!root.join(".onyx/templates.json").exists());
+
+    let (status, stderr, stray) = server.close();
+    assert!(status.success());
+    assert_eq!(stderr, "");
+    assert_eq!(stray, "");
+}
+
+#[test]
+fn templates_config_rejects_invalid_persisted_folders() {
+    let workspace = tempdir().unwrap();
+    let root = workspace.path();
+    let config_contents =
+        r#"{"folder":"../outside","date_format":"YYYY-MM-DD","time_format":"HH:mm"}"#;
+    fs::create_dir(root.join(".onyx")).unwrap();
+    let config_path = root.join(".onyx/templates.json");
+    fs::write(&config_path, config_contents).unwrap();
+    let mut server = Server::open(root);
+
+    let response = server.request(json!({"id": 1, "cmd": "templates-config"}));
+
+    assert_eq!(response["ok"], false, "{response}");
+    assert_eq!(fs::read_to_string(config_path).unwrap(), config_contents);
+
+    let (status, stderr, stray) = server.close();
+    assert!(status.success());
+    assert_eq!(stderr, "");
+    assert_eq!(stray, "");
+}
+
+#[cfg(unix)]
+#[test]
+fn templates_config_refuses_symlinked_storage_for_reads_and_writes() {
+    let workspace = tempdir().unwrap();
+    let external = tempdir().unwrap();
+    let root = workspace.path();
+    let external_config = external.path().join("templates.json");
+    let external_contents =
+        r#"{"folder":"Templates","date_format":"YYYY-MM-DD","time_format":"HH:mm"}"#;
+    fs::write(&external_config, external_contents).unwrap();
+    let mut server = Server::open(root);
+
+    std::os::unix::fs::symlink(external.path(), root.join(".onyx")).unwrap();
+    let linked_directory = server.request(json!({"id": 1, "cmd": "templates-config"}));
+    assert_eq!(linked_directory["ok"], false, "{linked_directory}");
+    fs::remove_file(root.join(".onyx")).unwrap();
+
+    fs::create_dir(root.join(".onyx")).unwrap();
+    std::os::unix::fs::symlink(&external_config, root.join(".onyx/templates.json")).unwrap();
+    let linked_file = server.request(json!({"id": 2, "cmd": "templates-config"}));
+    assert_eq!(linked_file["ok"], false, "{linked_file}");
+    let rejected_write = server.request(json!({
+        "id": 3,
+        "cmd": "set-templates-config",
+        "folder": "Templates",
+        "date_format": "YYYY-MM-DD",
+        "time_format": "HH:mm",
+    }));
+    assert_eq!(rejected_write["ok"], false, "{rejected_write}");
+    assert_eq!(
+        fs::read_to_string(external_config).unwrap(),
+        external_contents
+    );
+
+    let (status, stderr, stray) = server.close();
+    assert!(status.success());
+    assert_eq!(stderr, "");
+    assert_eq!(stray, "");
+}
+
+#[test]
+fn daily_notes_config_defaults_to_vault_root_and_standard_date_format() {
+    let workspace = tempdir().unwrap();
+    let mut server = Server::open(workspace.path());
+
+    let response = server.request(json!({"id": 1, "cmd": "daily-notes-config"}));
+
+    assert_eq!(response["ok"], true, "{response}");
+    assert_eq!(
+        response["result"],
+        json!({
+            "folder": "",
+            "date_format": "YYYY-MM-DD",
+            "template": null,
+        }),
+        "{response}"
+    );
+
+    let (status, stderr, stray) = server.close();
+    assert!(status.success());
+    assert_eq!(stderr, "");
+    assert_eq!(stray, "");
+}
+
+#[test]
+fn daily_note_creates_in_its_configured_folder_and_reopens_without_overwriting() {
+    let workspace = tempdir().unwrap();
+    let mut server = Server::open(workspace.path());
+
+    let configured = server.request(json!({
+        "id": 1,
+        "cmd": "set-daily-notes-config",
+        "folder": "Journal/Daily",
+        "date_format": "DD.MM.YYYY",
+        "template": null,
+    }));
+    assert_eq!(configured["ok"], true, "{configured}");
+
+    let created = server.request(json!({
+        "id": 2,
+        "cmd": "daily-note",
+        "title": "11.12.2026",
+        "body": "Expanded template body.\n",
+    }));
+    assert_eq!(created["ok"], true, "{created}");
+    assert_eq!(created["result"]["path"], "Journal/Daily/11.12.2026.md");
+    assert_eq!(created["result"]["title"], "11.12.2026");
+    let path = workspace
+        .path()
+        .join(created["result"]["path"].as_str().unwrap());
+    let original = fs::read_to_string(&path).unwrap();
+    assert!(original.contains("Expanded template body."), "{original}");
+
+    let reopened = server.request(json!({
+        "id": 3,
+        "cmd": "daily-note",
+        "title": "11.12.2026",
+        "body": "This must not replace the existing note.\n",
+    }));
+    assert_eq!(reopened["ok"], true, "{reopened}");
+    assert_eq!(reopened["result"]["path"], created["result"]["path"]);
+    assert_eq!(fs::read_to_string(path).unwrap(), original);
+
+    let listed = server.request(json!({"id": 4, "cmd": "list"}));
+    assert_eq!(listed["result"]["notes"].as_array().unwrap().len(), 1);
+
+    let (status, stderr, stray) = server.close();
+    assert!(status.success());
+    assert_eq!(stderr, "");
+    assert_eq!(stray, "");
+}
+
+#[test]
+fn daily_note_date_format_can_create_nested_paths_without_changing_the_note_title() {
+    let workspace = tempdir().unwrap();
+    let mut server = Server::open(workspace.path());
+
+    let configured = server.request(json!({
+        "id": 1,
+        "cmd": "set-daily-notes-config",
+        "folder": "Journal",
+        "date_format": "YYYY/MM/DD",
+        "template": null,
+    }));
+    assert_eq!(configured["ok"], true, "{configured}");
+
+    let created = server.request(json!({
+        "id": 2,
+        "cmd": "daily-note",
+        "title": "11",
+        "date_path": "2026/12/11",
+        "body": "Daily body.\n",
+    }));
+    assert_eq!(created["ok"], true, "{created}");
+    assert_eq!(created["result"]["path"], "Journal/2026/12/11.md");
+    assert_eq!(created["result"]["title"], "11");
+    assert!(workspace.path().join("Journal/2026/12/11.md").is_file());
+
+    let (status, stderr, stray) = server.close();
+    assert!(status.success());
+    assert_eq!(stderr, "");
+    assert_eq!(stray, "");
+}
+
+#[test]
+fn daily_note_rejects_unsafe_date_paths_without_writing() {
+    let workspace = tempdir().unwrap();
+    let mut server = Server::open(workspace.path());
+    let configured = server.request(json!({
+        "id": 1,
+        "cmd": "set-daily-notes-config",
+        "folder": "Journal",
+        "date_format": "YYYY-MM-DD",
+        "template": null,
+    }));
+    assert_eq!(configured["ok"], true, "{configured}");
+
+    let invalid_paths = [
+        "../escape",
+        "/absolute",
+        "2026/../11",
+        "2026/./11",
+        "2026/.hidden/11",
+        "2026//11",
+        "2026\\12\\11",
+        "2026/\u{0001}/11",
+    ];
+    for (index, date_path) in invalid_paths.into_iter().enumerate() {
+        let response = server.request(json!({
+            "id": index + 2,
+            "cmd": "daily-note",
+            "title": "11",
+            "date_path": date_path,
+            "body": "Must not be written.\n",
+        }));
+        assert_eq!(response["ok"], false, "{date_path:?}: {response}");
+    }
+    assert!(!workspace.path().join("Journal/11.md").exists());
+    assert!(!workspace.path().join("escape.md").exists());
+
+    let (status, stderr, stray) = server.close();
+    assert!(status.success());
+    assert_eq!(stderr, "");
+    assert_eq!(stray, "");
+}
+
+#[cfg(unix)]
+#[test]
+fn daily_note_refuses_a_symlinked_folder() {
+    let workspace = tempdir().unwrap();
+    let external = tempdir().unwrap();
+    let mut server = Server::open(workspace.path());
+    std::os::unix::fs::symlink(external.path(), workspace.path().join("Linked")).unwrap();
+    let configured = server.request(json!({
+        "id": 1,
+        "cmd": "set-daily-notes-config",
+        "folder": "Linked",
+        "date_format": "YYYY-MM-DD",
+        "template": null,
+    }));
+    assert_eq!(configured["ok"], true, "{configured}");
+
+    let response = server.request(json!({
+        "id": 2,
+        "cmd": "daily-note",
+        "title": "2026-12-11",
+        "body": "Must not escape the vault.\n",
+    }));
+
+    assert_eq!(response["ok"], false, "{response}");
+    assert!(
+        response["error"].as_str().unwrap().contains("symlink"),
+        "{response}"
+    );
+    assert_eq!(fs::read_dir(external.path()).unwrap().count(), 0);
+
+    let (status, stderr, stray) = server.close();
+    assert!(status.success());
+    assert_eq!(stderr, "");
+    assert_eq!(stray, "");
+}
+
+#[test]
+fn daily_notes_config_rejects_unsafe_paths_without_persisting() {
+    let workspace = tempdir().unwrap();
+    let mut server = Server::open(workspace.path());
+    let invalid_configs = [
+        ("../outside", "YYYY-MM-DD", None),
+        ("", "", None),
+        ("", "/YYYY", None),
+        ("", "C:/YYYY", None),
+        ("", "YYYY/../MM", None),
+        ("", "YYYY/./MM", None),
+        ("", "YYYY/.hidden/MM", None),
+        ("", "YYYY//MM", None),
+        ("", "YYYY\\MM", None),
+        ("", "YYYY/\u{0001}/MM", None),
+        ("", "YYYY-MM-DD", Some("../Templates/daily.md")),
+    ];
+
+    for (index, (folder, date_format, template)) in invalid_configs.into_iter().enumerate() {
+        let response = server.request(json!({
+            "id": index + 1,
+            "cmd": "set-daily-notes-config",
+            "folder": folder,
+            "date_format": date_format,
+            "template": template,
+        }));
+        assert_eq!(response["ok"], false, "{response}");
+    }
+    assert!(!workspace.path().join(".onyx/daily-notes.json").exists());
+
+    let (status, stderr, stray) = server.close();
+    assert!(status.success());
+    assert_eq!(stderr, "");
+    assert_eq!(stray, "");
+}
+
+#[cfg(unix)]
+#[test]
+fn daily_notes_config_refuses_a_symlinked_config_file() {
+    let workspace = tempdir().unwrap();
+    let external = tempdir().unwrap();
+    let config_directory = workspace.path().join(".onyx");
+    let external_config = external.path().join("daily-notes.json");
+    let original = r#"{"folder":"external","date_format":"YYYY-MM-DD","template":null}"#;
+    fs::create_dir(&config_directory).unwrap();
+    fs::write(&external_config, original).unwrap();
+    std::os::unix::fs::symlink(&external_config, config_directory.join("daily-notes.json"))
+        .unwrap();
+    let mut server = Server::open(workspace.path());
+
+    for (id, request) in [
+        (1, json!({"cmd": "daily-notes-config"})),
+        (
+            2,
+            json!({
+                "cmd": "set-daily-notes-config",
+                "folder": "Journal/Daily",
+                "date_format": "YYYY-MM-DD",
+                "template": null,
+            }),
+        ),
+    ] {
+        let mut request = request;
+        request["id"] = json!(id);
+        let response = server.request(request);
+        assert_eq!(response["ok"], false, "{response}");
+        assert!(
+            response["error"].as_str().unwrap().contains("symlink"),
+            "{response}"
+        );
+    }
+    assert_eq!(fs::read_to_string(external_config).unwrap(), original);
+
+    let (status, stderr, stray) = server.close();
+    assert!(status.success());
+    assert_eq!(stderr, "");
+    assert_eq!(stray, "");
 }

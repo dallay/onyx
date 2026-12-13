@@ -271,33 +271,32 @@ fn a_duplicate_frontmatter_key_is_reported_and_the_note_is_not_loaded() {
 }
 
 #[test]
-fn check_list_graph_and_backlinks_payloads_are_unchanged() {
+fn check_list_graph_and_backlinks_include_the_vault_starred_field() {
     let dir = tempdir().unwrap();
     note_file(dir.path(), "kotlin.md", KOTLIN);
     note_file(dir.path(), "cortex.md", CORTEX);
     note_file(dir.path(), "profile.md", PROFILE);
 
-    // The exact bytes these commands wrote before the new field existed.
     assert_eq!(
         json_line(dir.path(), &["check"]),
         "{\"notes\":3,\"relationships\":3,\"warnings\":[]}\n"
     );
     assert_eq!(
         json_line(dir.path(), &["list"]),
-        "{\"notes\":[{\"id\":\"cortex\",\"title\":\"Cortex\",\"kind\":\"Project\",\"path\":\"cortex.md\",\"tags\":[]},{\"id\":\"kotlin\",\"title\":\"Kotlin\",\"kind\":\"Technology\",\"path\":\"kotlin.md\",\"tags\":[\"language\"]},{\"id\":\"profile-tailors\",\"title\":\"Profile Tailors\",\"kind\":\"Project\",\"path\":\"profile.md\",\"tags\":[\"saas\",\"backend\"]}],\"warnings\":[]}\n"
+        "{\"notes\":[{\"id\":\"cortex\",\"title\":\"Cortex\",\"kind\":\"Project\",\"path\":\"cortex.md\",\"tags\":[],\"starred\":false},{\"id\":\"kotlin\",\"title\":\"Kotlin\",\"kind\":\"Technology\",\"path\":\"kotlin.md\",\"tags\":[\"language\"],\"starred\":false},{\"id\":\"profile-tailors\",\"title\":\"Profile Tailors\",\"kind\":\"Project\",\"path\":\"profile.md\",\"tags\":[\"saas\",\"backend\"],\"starred\":false}],\"warnings\":[]}\n"
     );
     assert_eq!(
         json_line(dir.path(), &["graph"]),
-        "{\"edges\":[{\"source\":{\"id\":\"cortex\",\"title\":\"Cortex\",\"kind\":\"Project\",\"path\":\"cortex.md\",\"tags\":[]},\"predicate\":\"USES\",\"target\":{\"id\":\"kotlin\",\"title\":\"Kotlin\",\"kind\":\"Technology\",\"path\":\"kotlin.md\",\"tags\":[\"language\"]}},{\"source\":{\"id\":\"profile-tailors\",\"title\":\"Profile Tailors\",\"kind\":\"Project\",\"path\":\"profile.md\",\"tags\":[\"saas\",\"backend\"]},\"predicate\":\"LINKS\",\"target\":{\"id\":\"kotlin\",\"title\":\"Kotlin\",\"kind\":\"Technology\",\"path\":\"kotlin.md\",\"tags\":[\"language\"]}},{\"source\":{\"id\":\"profile-tailors\",\"title\":\"Profile Tailors\",\"kind\":\"Project\",\"path\":\"profile.md\",\"tags\":[\"saas\",\"backend\"]},\"predicate\":\"USES\",\"target\":{\"id\":\"kotlin\",\"title\":\"Kotlin\",\"kind\":\"Technology\",\"path\":\"kotlin.md\",\"tags\":[\"language\"]}}],\"warnings\":[]}\n"
+        "{\"edges\":[{\"source\":{\"id\":\"cortex\",\"title\":\"Cortex\",\"kind\":\"Project\",\"path\":\"cortex.md\",\"tags\":[],\"starred\":false},\"predicate\":\"USES\",\"target\":{\"id\":\"kotlin\",\"title\":\"Kotlin\",\"kind\":\"Technology\",\"path\":\"kotlin.md\",\"tags\":[\"language\"],\"starred\":false}},{\"source\":{\"id\":\"profile-tailors\",\"title\":\"Profile Tailors\",\"kind\":\"Project\",\"path\":\"profile.md\",\"tags\":[\"saas\",\"backend\"],\"starred\":false},\"predicate\":\"LINKS\",\"target\":{\"id\":\"kotlin\",\"title\":\"Kotlin\",\"kind\":\"Technology\",\"path\":\"kotlin.md\",\"tags\":[\"language\"],\"starred\":false}},{\"source\":{\"id\":\"profile-tailors\",\"title\":\"Profile Tailors\",\"kind\":\"Project\",\"path\":\"profile.md\",\"tags\":[\"saas\",\"backend\"],\"starred\":false},\"predicate\":\"USES\",\"target\":{\"id\":\"kotlin\",\"title\":\"Kotlin\",\"kind\":\"Technology\",\"path\":\"kotlin.md\",\"tags\":[\"language\"],\"starred\":false}}],\"warnings\":[]}\n"
     );
     assert_eq!(
         json_line(dir.path(), &["backlinks", "Kotlin"]),
-        "{\"backlinks\":[{\"source\":{\"id\":\"cortex\",\"title\":\"Cortex\",\"kind\":\"Project\",\"path\":\"cortex.md\",\"tags\":[]},\"predicate\":\"USES\"},{\"source\":{\"id\":\"profile-tailors\",\"title\":\"Profile Tailors\",\"kind\":\"Project\",\"path\":\"profile.md\",\"tags\":[\"saas\",\"backend\"]},\"predicate\":\"LINKS\"},{\"source\":{\"id\":\"profile-tailors\",\"title\":\"Profile Tailors\",\"kind\":\"Project\",\"path\":\"profile.md\",\"tags\":[\"saas\",\"backend\"]},\"predicate\":\"USES\"}],\"warnings\":[]}\n"
+        "{\"backlinks\":[{\"source\":{\"id\":\"cortex\",\"title\":\"Cortex\",\"kind\":\"Project\",\"path\":\"cortex.md\",\"tags\":[],\"starred\":false},\"predicate\":\"USES\"},{\"source\":{\"id\":\"profile-tailors\",\"title\":\"Profile Tailors\",\"kind\":\"Project\",\"path\":\"profile.md\",\"tags\":[\"saas\",\"backend\"],\"starred\":false},\"predicate\":\"LINKS\"},{\"source\":{\"id\":\"profile-tailors\",\"title\":\"Profile Tailors\",\"kind\":\"Project\",\"path\":\"profile.md\",\"tags\":[\"saas\",\"backend\"],\"starred\":false},\"predicate\":\"USES\"}],\"warnings\":[]}\n"
     );
 }
 
 #[test]
-fn show_still_carries_its_previous_fields_and_adds_only_frontmatter() {
+fn show_carries_note_fields_and_the_complete_frontmatter() {
     let dir = tempdir().unwrap();
     note_file(dir.path(), "kotlin.md", KOTLIN);
     note_file(dir.path(), "profile.md", PROFILE);
@@ -312,11 +311,12 @@ fn show_still_carries_its_previous_fields_and_adds_only_frontmatter() {
             "links",
             "path",
             "source",
+            "starred",
             "tags",
             "title",
             "warnings"
         ],
-        "only `frontmatter` may be new in the show payload: {value}"
+        "the protocol must include both vault-level starred state and full frontmatter: {value}"
     );
     assert_eq!(value["path"], "profile.md");
     assert_eq!(value["source"], PROFILE);

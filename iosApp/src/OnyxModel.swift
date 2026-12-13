@@ -1,4 +1,5 @@
 import Combine
+import AVFoundation
 import Foundation
 import KotlinModules
 import SwiftUI
@@ -15,6 +16,24 @@ enum NotePaneMode {
 
     /// The note in the middle of the notes it links to and the notes that link to it.
     case graph
+}
+
+private struct IOSWorkspaceSnapshot: Codable {
+    let version: Int
+    let tabs: [String]
+    let selectedPath: String?
+    let paneMode: String
+    let selectedTag: String?
+    let starredOnly: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case version
+        case tabs
+        case selectedPath = "selected_path"
+        case paneMode = "pane_mode"
+        case selectedTag = "selected_tag"
+        case starredOnly = "starred_only"
+    }
 }
 
 /// The state of the whole screen: the launcher while no vault is open, and otherwise the open vault,
@@ -39,6 +58,21 @@ final class OnyxModel: ObservableObject {
     /// The notes of the open vault, sorted by title and then by path.
     @Published private(set) var notes: [NoteSummary] = []
 
+    /// The vault's notes, folders and attachments, used to resolve embed targets.
+    @Published private(set) var treeEntries: [TreeEntry] = []
+
+    /// Whether the notes list is filtered to paths in the vault's starred manifest.
+    @Published private(set) var starredOnly = false
+
+    /// The vault's notes whose paths appear in the starred manifest.
+    var starredNotes: [NoteSummary] { notes.filter(\.starred) }
+
+    /// The current search results or vault listing, after the optional Starred filter.
+    var visibleNotes: [NoteSummary] {
+        let rows = searchResults ?? notes
+        return starredOnly ? rows.filter(\.starred) : rows
+    }
+
     /// The note the screen has selected, or `nil` while the vault is open and nothing is selected.
     @Published private(set) var selected: NoteSummary?
 
@@ -55,11 +89,47 @@ final class OnyxModel: ObservableObject {
     /// The path [blocks] belong to, or `nil` while no body has been parsed yet.
     @Published private(set) var blocksPath: String?
 
+    /// The body the current blocks came from, used to reject an outline for an older body revision.
+    @Published private(set) var blocksBody: String?
+
+    /// The pages and body the latest presentation split came from.
+    @Published private(set) var parsedSlides: [String] = []
+    @Published private(set) var slidesPath: String?
+    @Published private(set) var slidesBody: String?
+
+    /// The current note's headings, only after its current body has been parsed.
+    var outlineHeadings: [NoteOutlineHeading] {
+        guard let note, note.path == selected?.path,
+              blocksPath == note.path, blocksBody == note.body
+        else { return [] }
+        return blocks.compactMap(\.outlineHeading)
+    }
+
+    /// Slides for the current note, only after its current body has been split on the engine queue.
+    var slideDeck: [String] {
+        guard let note, note.path == selected?.path,
+              slidesPath == note.path, slidesBody == note.body
+        else { return [] }
+        return parsedSlides
+    }
+
+    /// The latest request for the document view to scroll to one of its headings.
+    @Published private(set) var outlineJumpRequest: NoteHeadingJump?
+
     /// The notes whose relationships point at `selected`.
     @Published private(set) var backlinks: [BacklinkSummary] = []
 
     /// Why the backlinks section is empty although a note is selected, if it failed at all.
     @Published private(set) var backlinksError: String?
+
+    /// Notes whose prose mentions `selected` without linking to it.
+    @Published private(set) var unlinkedMentions: [UnlinkedMentionSummary] = []
+
+    /// Whether the unlinked-mentions query is still running.
+    @Published private(set) var unlinkedMentionsLoading = false
+
+    /// Why the unlinked-mentions section is empty although a note is selected, if it failed.
+    @Published private(set) var unlinkedMentionsError: String?
 
     /// Which of the pane's two views the note screen is showing.
     @Published private(set) var notePaneMode: NotePaneMode = .document
@@ -80,6 +150,9 @@ final class OnyxModel: ObservableObject {
     /// The last failure, already worded for a human and rendered as an inline banner.
     @Published private(set) var error: String?
 
+    /// Confirmation after saving or restoring the iOS navigation workspace.
+    @Published private(set) var workspaceNotice: String?
+
     /// Whether a query of the current generation is still running.
     @Published private(set) var busy = false
 
@@ -89,8 +162,73 @@ final class OnyxModel: ObservableObject {
     /// The body being edited, without the frontmatter of the note it belongs to.
     @Published var draft = ""
 
+    /// The selection in `draft`, measured in UTF-16 code units for the native text view.
+    @Published var draftSelection = NSRange(location: 0, length: 0)
+
+    /// The slash token under the draft caret, or `nil` when the suggestions are closed.
+    @Published private(set) var slashCommandContext: SlashCommandContext?
+
+    /// The selected suggestion in the slash menu.
+    @Published private(set) var slashCommandSelection = 0
+
     /// The engine's own message for the last failed save; the editor keeps it on screen.
     @Published private(set) var saveError: String?
+
+    /// Whether this editor is actively recording a WAV attachment.
+    @Published private(set) var audioRecording = false
+    @Published private(set) var audioRecordingBusy = false
+    @Published private(set) var audioRecordingError: String?
+    private var audioRecorder: AVAudioRecorder?
+    private var audioRecordingPath: String?
+    private var audioRecordingTemporaryURL: URL?
+    private var audioRecordingPrefix: String?
+    private var pendingAudioPaths: [String] = []
+    private var audioGeneration = 0
+
+    /// The current vault's template settings and paths, loaded when the editor opens its selector.
+    @Published private(set) var templateConfiguration = TemplateConfiguration.defaults
+    @Published private(set) var templatePaths: [String] = []
+
+    /// Why the template selector or settings could not be loaded or saved.
+    @Published private(set) var templateError: String?
+
+    /// Whether template settings and paths are being read.
+    @Published private(set) var templateLoading = false
+
+    /// Whether updated template settings are being written.
+    @Published private(set) var templateSaving = false
+
+    /// Whether a template is being read for insertion into the draft.
+    @Published private(set) var templateReading = false
+
+    /// The open vault's Daily Notes destination, date format, and optional template path.
+    @Published private(set) var dailyNotesConfiguration = DailyNotesConfiguration.defaults
+
+    /// The templates available to the Daily Notes settings picker.
+    @Published private(set) var dailyNotesTemplatePaths: [String] = []
+
+    /// Whether Daily Notes settings are being read or written.
+    @Published private(set) var dailyNotesLoading = false
+    @Published private(set) var dailyNotesSaving = false
+
+    /// Whether today's note is being opened or created.
+    @Published private(set) var dailyNoteBusy = false
+
+    /// Why Daily Notes settings could not be loaded or saved.
+    @Published private(set) var dailyNotesError: String?
+
+    /// The open vault's ZK Prefixer format and optional template path.
+    @Published private(set) var zkPrefixerConfiguration = ZkPrefixerConfiguration.defaults
+
+    /// The template paths available to ZK Prefixer settings.
+    @Published private(set) var zkPrefixerTemplatePaths: [String] = []
+
+    /// Whether ZK Prefixer settings are being read or written.
+    @Published private(set) var zkPrefixerLoading = false
+    @Published private(set) var zkPrefixerSaving = false
+
+    /// Why ZK Prefixer settings could not be loaded or saved.
+    @Published private(set) var zkPrefixerError: String?
 
     /// Why the last Date property save failed; the property editor keeps its draft on screen.
     @Published private(set) var datePropertyError: String?
@@ -98,14 +236,29 @@ final class OnyxModel: ObservableObject {
     /// What `startEdit` put in `draft`, so an untouched editor is not reported as unsaved.
     private var seededDraft = ""
 
+    private var currentSlashCommandKey: String?
+    private var dismissedSlashCommandKey: String?
+
     /// The note `draft` belongs to, or `nil` while nothing is being edited.
     private var editedNote: NoteSummary?
 
     /// Increases with every query, so an answer for an older selection is dropped.
     private var generation = 0
 
+    /// Increases with every template query or save, so an older vault answer is dropped.
+    private var templatesGeneration = 0
+
+    /// Increases with every Daily Notes settings or note request, so stale answers are dropped.
+    private var dailyNotesGeneration = 0
+    private var dailyNoteGeneration = 0
+    private var zkPrefixerGeneration = 0
+
     /// Increases with every graph load, so an answer for a view that has moved on is dropped.
     private var graphGeneration = 0
+    private var outlineJumpSequence = 0
+
+    /// Increases with every unlinked-mentions query, independently of other pane requests.
+    private var unlinkedMentionsGeneration = 0
 
     /// Increases with every body parse, so a slow parse of one note cannot replace a newer one.
     private var bodyGeneration = 0
@@ -119,10 +272,12 @@ final class OnyxModel: ObservableObject {
     /// Documents directory could not be resolved.
     private var recentsFileURL: URL?
 
-    init() {
-        if let documents = try? FileManager.default.url(
-            for: .documentDirectory, in: .userDomainMask, appropriateFor: nil, create: true)
-        {
+    init(documentsDirectory: URL? = nil) {
+        if let documents = documentsDirectory {
+            documentsDirectoryURL = documents
+            recentsFileURL = documents.appendingPathComponent(Self.recentsFileName)
+        } else if let documents = try? FileManager.default.url(
+            for: .documentDirectory, in: .userDomainMask, appropriateFor: nil, create: true) {
             documentsDirectoryURL = documents
             recentsFileURL = documents.appendingPathComponent(Self.recentsFileName)
         }
@@ -144,7 +299,15 @@ final class OnyxModel: ObservableObject {
     }
 
     /// Whether the draft holds text that has not reached the file yet.
-    var hasUnsavedDraft: Bool { editing && draft != seededDraft }
+    var hasUnsavedDraft: Bool {
+        editing && (draft != seededDraft || audioRecording || audioRecordingBusy || !pendingAudioPaths.isEmpty)
+    }
+
+    /// The editor commands matching the slash token under the current caret.
+    var slashCommandResults: [String] {
+        guard let context = slashCommandContext else { return [] }
+        return MarkdownKt.markdownSlashCommandIds(query: context.query)
+    }
 
     /// The title of the note being edited, for the editor's own description.
     var editedTitle: String { editedNote?.title ?? "this note" }
@@ -206,6 +369,80 @@ final class OnyxModel: ObservableObject {
         await openVault(at: vaultPath)
     }
 
+    /// Saves the current iOS navigation path and note-list filters beside the vault.
+    func saveWorkspace(navigationPath: [NoteSummary]) {
+        guard isOpen, !editing else {
+            error = "Save or cancel the body of \(editedTitle) before saving a workspace."
+            return
+        }
+        var tabs = navigationPath.map(\.path)
+        if let selected, tabs.last != selected.path { tabs.append(selected.path) }
+        let snapshot = IOSWorkspaceSnapshot(
+            version: 1,
+            tabs: tabs,
+            selectedPath: selected?.path,
+            paneMode: notePaneMode == .graph ? "Graph" : "Document",
+            selectedTag: nil,
+            starredOnly: starredOnly)
+        do {
+            let file = try workspaceFile(createParent: true)
+            try JSONEncoder().encode(snapshot).write(to: file, options: .atomic)
+            workspaceNotice = "Workspace saved."
+            error = nil
+        } catch {
+            self.error = "Workspace could not be saved: \(error.localizedDescription)"
+        }
+    }
+
+    /// Restores a validated snapshot and returns its navigation stack for `RootView`.
+    func restoreWorkspace() async -> [NoteSummary]? {
+        guard isOpen, !editing else {
+            error = "Save or cancel the body of \(editedTitle) before restoring a workspace."
+            return nil
+        }
+        do {
+            let file = try workspaceFile(createParent: false)
+            guard FileManager.default.fileExists(atPath: file.path) else {
+                workspaceNotice = "No saved workspace for this vault."
+                return nil
+            }
+            let snapshot = try JSONDecoder().decode(IOSWorkspaceSnapshot.self, from: Data(contentsOf: file))
+            guard snapshot.version == 1 else {
+                throw OnyxEngineError("Unsupported workspace version \(snapshot.version).")
+            }
+            let available = Dictionary(uniqueKeysWithValues: notes.map { ($0.path, $0) })
+            var tabs = snapshot.tabs.filter { available[$0] != nil }
+            var seen = Set<String>()
+            tabs = tabs.filter { seen.insert($0).inserted }
+            let selectedPath = snapshot.selectedPath.flatMap { available[$0] == nil ? nil : $0 }
+                ?? tabs.last
+            if let selectedPath, !tabs.contains(selectedPath) { tabs.append(selectedPath) }
+            let mode: NotePaneMode = snapshot.paneMode == "Graph" ? .graph : .document
+
+            starredOnly = snapshot.starredOnly
+            notePaneMode = .document
+            if let selectedPath, let active = available[selectedPath] {
+                await select(active)
+                if mode == .graph { await showGraph() }
+            } else {
+                selected = nil
+                note = nil
+                clearGraph()
+            }
+            workspaceNotice = "Workspace restored."
+            error = nil
+            return tabs.compactMap { available[$0] }
+        } catch {
+            workspaceNotice = nil
+            self.error = "Workspace could not be restored: \(error.localizedDescription)"
+            return nil
+        }
+    }
+
+    func dismissWorkspaceNotice() {
+        workspaceNotice = nil
+    }
+
     /// Closes the open session and returns to the launcher; the vault stays in the recent list.
     func closeVault() async {
         if editing {
@@ -216,12 +453,17 @@ final class OnyxModel: ObservableObject {
         busy = false
         vaultPath = ""
         notes = []
+        treeEntries = []
+        starredOnly = false
         resetPane()
         error = nil
         renameNotice = nil
         cancelCreate()
         cancelRename()
         clearEdit()
+        clearTemplateState()
+        clearDailyNotesState()
+        starredOnly = false
         await engine.close()
         refreshRecentsAvailability()
     }
@@ -260,6 +502,8 @@ final class OnyxModel: ObservableObject {
             error = "Save or cancel the body of \(editedTitle) before reopening the vault."
             return
         }
+        clearTemplateState()
+        clearDailyNotesState()
         // A new session is a new vault: the pane starts on the document with nothing drawn around a
         // note that belonged to the vault that has gone.
         notePaneMode = .document
@@ -291,13 +535,151 @@ final class OnyxModel: ObservableObject {
             vaultPath = path
             notes = listed
             resetPane()
+            if case let .value(tree) = await engine.tree() { treeEntries = tree }
             error = nil
             // Only a vault that really opened is remembered, exactly as the desktop records it.
             recordRecent(path)
         }
     }
 
+    /// Copies a folder selected through Files into Documents before opening it as a vault.
+    func importVault(from source: URL) async {
+        guard !editing else {
+            error = "Save or cancel the body of \(editedTitle) before opening another vault."
+            return
+        }
+        let accessed = source.startAccessingSecurityScopedResource()
+        defer { if accessed { source.stopAccessingSecurityScopedResource() } }
+        do {
+            let values = try source.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])
+            guard values.isDirectory == true, values.isSymbolicLink != true else {
+                throw OnyxEngineError("Choose a vault folder, not a file or symbolic link.")
+            }
+            let documents = try documentsDirectory()
+            let destinationRoot = documents.appendingPathComponent("Imported Vaults", isDirectory: true)
+            let sourcePath = source.resolvingSymlinksInPath().standardizedFileURL.path
+            let destinationRootPath = destinationRoot.standardizedFileURL.path
+            if sourcePath == destinationRootPath || sourcePath.hasPrefix(destinationRootPath + "/")
+                || destinationRootPath.hasPrefix(sourcePath + "/")
+            {
+                throw OnyxEngineError("The selected folder overlaps Onyx's private vault copies.")
+            }
+            try FileManager.default.createDirectory(at: destinationRoot, withIntermediateDirectories: true)
+            let originalName = source.lastPathComponent
+            var destinationName = originalName
+            var suffix = 1
+            while FileManager.default.fileExists(atPath: destinationRoot.appendingPathComponent(destinationName).path) {
+                destinationName = "\(originalName)-\(suffix)"
+                suffix += 1
+            }
+            let staging = destinationRoot.appendingPathComponent(".copy-\(UUID().uuidString)", isDirectory: true)
+            do {
+                try FileManager.default.copyItem(at: source, to: staging)
+                let destination = destinationRoot.appendingPathComponent(destinationName, isDirectory: true)
+                try FileManager.default.moveItem(at: staging, to: destination)
+                await openVault(at: destination.path)
+            } catch {
+                try? FileManager.default.removeItem(at: staging)
+                throw error
+            }
+        } catch {
+            self.error = "The vault could not be copied: \(error.localizedDescription)"
+        }
+    }
+
     // MARK: - Selecting a note
+
+    /// Selects a uniformly chosen note from the open vault, if it has any.
+    func openRandomNote(nextIndex: (Int) -> Int = { Int.random(in: 0..<$0) }) async {
+        guard isOpen, !editing,
+              let target = chooseRandomNote(from: notes, nextIndex: nextIndex)
+        else { return }
+        await select(target)
+    }
+
+    /// Opens today's note at the vault's configured path, creating it only when it is absent.
+    func openDailyNote() async {
+        guard isOpen, !dailyNoteBusy else { return }
+        if editing {
+            error = "Save or cancel the body of \(editedTitle) before opening today's note."
+            return
+        }
+
+        dailyNoteGeneration += 1
+        let dailyMine = dailyNoteGeneration
+        let openedVault = vaultPath
+        let mine = begin()
+        dailyNoteBusy = true
+        defer {
+            end(mine)
+            if dailyMine == dailyNoteGeneration { dailyNoteBusy = false }
+        }
+
+        let dailyConfiguration: DailyNotesConfiguration
+        switch await engine.dailyNotesConfig() {
+        case let .failure(message):
+            guard isCurrentDailyNote(dailyMine, query: mine, vault: openedVault) else { return }
+            error = message
+            return
+        case let .value(configuration):
+            guard isCurrentDailyNote(dailyMine, query: mine, vault: openedVault) else { return }
+            dailyConfiguration = configuration
+        }
+
+        let dateConfiguration = TemplateConfiguration(
+            folder: TemplateConfiguration.defaults.folder,
+            dateFormat: dailyConfiguration.dateFormat,
+            timeFormat: TemplateConfiguration.defaults.timeFormat)
+        let processor = TemplateProcessor(
+            clock: TemplateSystemClock(),
+            timeZone: Kotlinx_datetimeTimeZone.companion.currentSystemDefault())
+        let datePath = processor.expand(
+            template: "{{date:\(dailyConfiguration.dateFormat)}}",
+            title: "",
+            config: dateConfiguration.sharedLogicValue)
+        let title = datePath.split(separator: "/").last.map(String.init) ?? datePath
+
+        var body = ""
+        if let templatePath = dailyConfiguration.template {
+            let templateConfiguration: TemplateConfiguration
+            switch await engine.templatesConfig() {
+            case let .failure(message):
+                guard isCurrentDailyNote(dailyMine, query: mine, vault: openedVault) else { return }
+                error = message
+                return
+            case let .value(configuration):
+                guard isCurrentDailyNote(dailyMine, query: mine, vault: openedVault) else { return }
+                templateConfiguration = configuration
+            }
+
+            let source: String
+            switch await engine.readTemplate(templatePath) {
+            case let .failure(message):
+                guard isCurrentDailyNote(dailyMine, query: mine, vault: openedVault) else { return }
+                error = message
+                return
+            case let .value(template):
+                guard isCurrentDailyNote(dailyMine, query: mine, vault: openedVault) else { return }
+                source = template
+            }
+            body = processor.expand(
+                template: source,
+                title: title,
+                config: templateConfiguration.sharedLogicValue)
+        }
+
+        let answer = await engine.dailyNote(title: title, datePath: datePath, body: body)
+        guard isCurrentDailyNote(dailyMine, query: mine, vault: openedVault) else { return }
+        switch answer {
+        case let .failure(message):
+            error = message
+        case let .value(document):
+            guard let fresh = await listed(document, current: mine),
+                  isCurrentDailyNote(dailyMine, query: mine, vault: openedVault)
+            else { return }
+            await select(fresh)
+        }
+    }
 
     /// Selects `target` and loads its note and backlinks.
     ///
@@ -306,6 +688,7 @@ final class OnyxModel: ObservableObject {
     func select(_ target: NoteSummary) async {
         // The editor keeps the pane until Save or Cancel, so a selection cannot drop a draft.
         guard !editing else { return }
+        if selected?.path != target.path { outlineJumpRequest = nil }
         // The screen already shows this note — it was just created, or renamed into this path — so
         // re-reading it would only replace what is on screen with the same note.
         if selected?.path == target.path, note?.path == target.path, !busy { return }
@@ -313,10 +696,14 @@ final class OnyxModel: ObservableObject {
         let sameNote = selected?.path == target.path
         selected = target
         if !sameNote {
+            unlinkedMentionsGeneration += 1
             note = nil
             backlinks = []
+            unlinkedMentions = []
         }
         backlinksError = nil
+        unlinkedMentionsError = nil
+        unlinkedMentionsLoading = false
         let mine = begin()
         defer { end(mine) }
 
@@ -326,11 +713,20 @@ final class OnyxModel: ObservableObject {
         switch shown {
         case let .failure(message):
             error = message
+            unlinkedMentionsLoading = false
             return
         case let .value(document):
             note = document
             shownDocument = document
         }
+
+        if case let .value(tree) = await engine.tree() {
+            guard isCurrent(mine) else { return }
+            treeEntries = tree
+        }
+
+        await refreshUnlinkedMentions(target)
+        guard isCurrent(mine) else { return }
 
         let incoming = await engine.backlinks(target.title)
         guard isCurrent(mine) else { return }
@@ -350,6 +746,32 @@ final class OnyxModel: ObservableObject {
         // now open.
         if notePaneMode == .graph {
             await loadGraph()
+        }
+    }
+
+    /// Toggles the selected note's vault-level starred state without changing its Markdown.
+    func toggleStarred() async {
+        guard isOpen, !editing, !busy,
+              let target = selected,
+              let shown = note,
+              shown.path == target.path
+        else { return }
+
+        let mine = begin()
+        defer { end(mine) }
+        switch await engine.setStarred(target.path, starred: !shown.starred) {
+        case let .failure(message):
+            guard isCurrent(mine) else { return }
+            error = message
+        case let .value(saved):
+            guard isCurrent(mine) else { return }
+            notes = notes.map { $0.path == saved.path ? NoteSummary(saved) : $0 }
+            guard let fresh = await listed(saved, current: mine) else { return }
+            selected = fresh
+            note = saved
+            if let searchResults {
+                self.searchResults = searchResults.map { $0.path == fresh.path ? fresh : $0 }
+            }
         }
     }
 
@@ -388,6 +810,42 @@ final class OnyxModel: ObservableObject {
         guard notePaneMode == .graph else { return }
         notePaneMode = .document
         clearGraph()
+    }
+
+    /// Opens the document pane and asks it to scroll to [line].
+    func jumpToHeading(line: Int) {
+        guard !editing, let selected,
+              outlineHeadings.contains(where: { $0.line == line })
+        else { return }
+        if notePaneMode != .document { showDocument() }
+        outlineJumpSequence += 1
+        outlineJumpRequest = NoteHeadingJump(
+            path: selected.path,
+            line: line,
+            sequence: outlineJumpSequence)
+    }
+
+    /// Resolves an embed with the same note-first and ambiguity rules as Compose.
+    func resolveEmbedTarget(_ target: String) -> MarkdownEmbedTarget? {
+        MarkdownKt.markdownResolveEmbedTarget(
+            entries: treeEntries,
+            notes: notes.map(\.reference),
+            target: target)
+    }
+
+    /// Reads an embedded note without changing the note selected in the main pane.
+    func embeddedNote(path: String) async -> NoteDocument? {
+        switch await engine.show(path) {
+        case .failure:
+            return nil
+        case let .value(document):
+            return document
+        }
+    }
+
+    /// Parses one embedded note on the engine queue, optionally slicing it to a heading.
+    func embeddedBlocks(_ body: String, heading: String?, blockId: String?) async -> [NoteBlock]? {
+        await engine.parseEmbeddedBlocks(body, heading: heading, blockId: blockId)
     }
 
     /// Reads the neighbourhood of `selected` again, for the pane's `Try again`.
@@ -449,10 +907,406 @@ final class OnyxModel: ObservableObject {
     func startEdit() {
         guard let shown = note else { return }
         draft = shown.body
+        draftSelection = NSRange(location: (draft as NSString).length, length: 0)
         seededDraft = draft
         editedNote = selected ?? NoteSummary(shown)
         saveError = nil
+        clearSlashCommandState()
+        audioRecordingError = nil
         editing = true
+    }
+
+    /// Recomputes the slash token after the body or selection changes in the native editor.
+    func updateSlashCommandContext() {
+        guard editing else {
+            clearSlashCommandState()
+            return
+        }
+        let length = (draft as NSString).length
+        let start = min(max(draftSelection.location, 0), length)
+        let endValue = draftSelection.location.addingReportingOverflow(draftSelection.length)
+        let end = endValue.overflow ? length : min(max(endValue.partialValue, start), length)
+        guard let detected = MarkdownKt.markdownSlashCommandContext(
+            text: draft,
+            selectionStart: Int32(start),
+            selectionEnd: Int32(end))
+        else {
+            slashCommandContext = nil
+            slashCommandSelection = 0
+            currentSlashCommandKey = nil
+            dismissedSlashCommandKey = nil
+            return
+        }
+
+        let key = "\(detected.slashStart):\(detected.cursor):\(detected.query)"
+        if currentSlashCommandKey != key { slashCommandSelection = 0 }
+        currentSlashCommandKey = key
+        if dismissedSlashCommandKey == key {
+            slashCommandContext = nil
+        } else {
+            dismissedSlashCommandKey = nil
+            slashCommandContext = detected
+        }
+    }
+
+    /// Closes suggestions until the draft or caret changes.
+    func dismissSlashCommand() {
+        dismissedSlashCommandKey = currentSlashCommandKey
+        slashCommandContext = nil
+        slashCommandSelection = 0
+    }
+
+    /// Moves the highlighted suggestion, wrapping at either end of the list.
+    func moveSlashCommandSelection(_ delta: Int) {
+        let count = slashCommandResults.count
+        guard count > 0 else { return }
+        slashCommandSelection = (slashCommandSelection + delta + count) % count
+    }
+
+    /// Removes the active slash token and runs its editor action. Returns true when the view must
+    /// open the template picker for `editor.insert-template`.
+    @discardableResult
+    func runSlashCommand(_ commandId: String) -> Bool {
+        guard let context = slashCommandContext,
+              let removed = MarkdownKt.markdownRemoveSlashCommandInput(text: draft, context: context)
+        else { return false }
+        draft = removed.text
+        draftSelection = NSRange(location: Int(removed.selection), length: 0)
+        clearSlashCommandState()
+
+        switch commandId {
+        case "draft.save":
+            Task { await save() }
+        case "draft.cancel":
+            cancelEdit()
+        case "editor.insert-template":
+            return true
+        default:
+            guard let edit = MarkdownKt.markdownEditorFormatCommand(
+                text: draft,
+                selectionStart: Int32(draftSelection.location),
+                selectionLength: Int32(draftSelection.length),
+                commandId: commandId)
+            else { return false }
+            draft = edit.text
+            draftSelection = NSRange(
+                location: Int(edit.selectionStart),
+                length: Int(edit.selectionLength))
+        }
+        return false
+    }
+
+    /// Loads the current vault's settings and configured Markdown template paths for the selector.
+    func loadTemplates() async {
+        guard isOpen else { return }
+        templatesGeneration += 1
+        let mine = templatesGeneration
+        let openedVault = vaultPath
+        templateLoading = true
+        templateError = nil
+        templatePaths = []
+        defer {
+            if mine == templatesGeneration { templateLoading = false }
+        }
+
+        switch await engine.templatesConfig() {
+        case let .failure(message):
+            guard mine == templatesGeneration, vaultPath == openedVault else { return }
+            templateError = message
+            return
+        case let .value(configuration):
+            guard mine == templatesGeneration, vaultPath == openedVault else { return }
+            templateConfiguration = configuration
+        }
+
+        switch await engine.templates() {
+        case let .failure(message):
+            guard mine == templatesGeneration, vaultPath == openedVault else { return }
+            templateError = message
+        case let .value(paths):
+            guard mine == templatesGeneration, vaultPath == openedVault else { return }
+            templatePaths = paths
+        }
+    }
+
+    /// Saves settings for the open vault and refreshes the paths shown in its selector.
+    func saveTemplateConfiguration(_ configuration: TemplateConfiguration) async {
+        guard isOpen else { return }
+        templatesGeneration += 1
+        let mine = templatesGeneration
+        let openedVault = vaultPath
+        templateSaving = true
+        templateError = nil
+        defer {
+            if mine == templatesGeneration { templateSaving = false }
+        }
+
+        switch await engine.setTemplatesConfig(configuration) {
+        case let .failure(message):
+            guard mine == templatesGeneration, vaultPath == openedVault else { return }
+            templateError = message
+        case let .value(saved):
+            guard mine == templatesGeneration, vaultPath == openedVault else { return }
+            templateConfiguration = saved
+            switch await engine.templates() {
+            case let .failure(message):
+                guard mine == templatesGeneration, vaultPath == openedVault else { return }
+                templatePaths = []
+                templateError = message
+            case let .value(paths):
+                guard mine == templatesGeneration, vaultPath == openedVault else { return }
+                templatePaths = paths
+            }
+        }
+    }
+
+    /// Loads the current vault's Daily Notes settings and available template paths.
+    func loadDailyNotes() async {
+        guard isOpen else { return }
+        dailyNotesGeneration += 1
+        let mine = dailyNotesGeneration
+        let openedVault = vaultPath
+        dailyNotesLoading = true
+        dailyNotesError = nil
+        defer {
+            if mine == dailyNotesGeneration { dailyNotesLoading = false }
+        }
+
+        switch await engine.dailyNotesConfig() {
+        case let .failure(message):
+            guard mine == dailyNotesGeneration, vaultPath == openedVault else { return }
+            dailyNotesError = message
+            return
+        case let .value(configuration):
+            guard mine == dailyNotesGeneration, vaultPath == openedVault else { return }
+            dailyNotesConfiguration = configuration
+        }
+
+        switch await engine.templates() {
+        case let .failure(message):
+            guard mine == dailyNotesGeneration, vaultPath == openedVault else { return }
+            dailyNotesTemplatePaths = []
+            dailyNotesError = message
+        case let .value(paths):
+            guard mine == dailyNotesGeneration, vaultPath == openedVault else { return }
+            dailyNotesTemplatePaths = paths
+        }
+    }
+
+    /// Saves the Daily Notes settings for the open vault.
+    func saveDailyNotesConfiguration(_ configuration: DailyNotesConfiguration) async {
+        guard isOpen else { return }
+        dailyNotesGeneration += 1
+        let mine = dailyNotesGeneration
+        let openedVault = vaultPath
+        dailyNotesSaving = true
+        dailyNotesError = nil
+        defer {
+            if mine == dailyNotesGeneration { dailyNotesSaving = false }
+        }
+
+        switch await engine.setDailyNotesConfig(configuration) {
+        case let .failure(message):
+            guard mine == dailyNotesGeneration, vaultPath == openedVault else { return }
+            dailyNotesError = message
+        case let .value(saved):
+            guard mine == dailyNotesGeneration, vaultPath == openedVault else { return }
+            dailyNotesConfiguration = saved
+            dailyNotesError = nil
+        }
+    }
+
+    /// Loads the current vault's ZK Prefixer settings and available templates.
+    func loadZkPrefixerSettings() async {
+        guard isOpen, !zkPrefixerLoading, !zkPrefixerSaving else { return }
+        zkPrefixerGeneration += 1
+        let mine = zkPrefixerGeneration
+        let openedVault = vaultPath
+        zkPrefixerLoading = true
+        zkPrefixerError = nil
+        defer {
+            if mine == zkPrefixerGeneration { zkPrefixerLoading = false }
+        }
+
+        switch await engine.zkPrefixerConfig() {
+        case let .failure(message):
+            guard mine == zkPrefixerGeneration, vaultPath == openedVault else { return }
+            zkPrefixerError = message
+            return
+        case let .value(configuration):
+            guard mine == zkPrefixerGeneration, vaultPath == openedVault else { return }
+            zkPrefixerConfiguration = configuration
+        }
+
+        switch await engine.templates() {
+        case let .failure(message):
+            guard mine == zkPrefixerGeneration, vaultPath == openedVault else { return }
+            zkPrefixerTemplatePaths = []
+            zkPrefixerError = message
+        case let .value(paths):
+            guard mine == zkPrefixerGeneration, vaultPath == openedVault else { return }
+            zkPrefixerTemplatePaths = paths
+        }
+    }
+
+    /// Saves the ZK Prefixer settings for the open vault.
+    func saveZkPrefixerConfiguration(_ configuration: ZkPrefixerConfiguration) async {
+        guard isOpen else { return }
+        zkPrefixerGeneration += 1
+        let mine = zkPrefixerGeneration
+        let openedVault = vaultPath
+        zkPrefixerSaving = true
+        zkPrefixerError = nil
+        defer {
+            if mine == zkPrefixerGeneration { zkPrefixerSaving = false }
+        }
+
+        switch await engine.setZkPrefixerConfig(configuration) {
+        case let .failure(message):
+            guard mine == zkPrefixerGeneration, vaultPath == openedVault else { return }
+            zkPrefixerError = message
+        case let .value(saved):
+            guard mine == zkPrefixerGeneration, vaultPath == openedVault else { return }
+            zkPrefixerConfiguration = saved
+            zkPrefixerError = nil
+        }
+    }
+
+    /// Creates a uniquely prefixed Zettelkasten note, optionally expanded from its saved template.
+    func openZettel() async {
+        guard isOpen else { return }
+        if editing {
+            error = "Save or cancel the body of \(editedTitle) before creating a Zettelkasten note."
+            return
+        }
+
+        let mine = begin()
+        defer { end(mine) }
+        let openedVault = vaultPath
+        let configuration: ZkPrefixerConfiguration
+        switch await engine.zkPrefixerConfig() {
+        case let .failure(message):
+            guard isCurrent(mine), vaultPath == openedVault else { return }
+            error = message
+            return
+        case let .value(value):
+            guard isCurrent(mine), vaultPath == openedVault else { return }
+            configuration = value
+        }
+
+        let templateConfiguration: TemplateConfiguration
+        switch await engine.templatesConfig() {
+        case let .failure(message):
+            guard isCurrent(mine), vaultPath == openedVault else { return }
+            error = message
+            return
+        case let .value(value):
+            guard isCurrent(mine), vaultPath == openedVault else { return }
+            templateConfiguration = value
+        }
+
+        let processor = ZkPrefixerProcessor(
+            clock: TemplateSystemClock(),
+            timeZone: Kotlinx_datetimeTimeZone.companion.currentSystemDefault())
+        let prefix = processor.prefix(
+            config: configuration.sharedLogicValue,
+            templatesConfig: templateConfiguration.sharedLogicValue)
+        let title = MarkdownKt.markdownUniqueZkPrefix(
+            prefix: prefix,
+            existingPaths: notes.map(\.path))
+        var body = ""
+        var templateSource: String?
+        if let template = configuration.template {
+            switch await engine.readTemplate(template) {
+            case let .failure(message):
+                guard isCurrent(mine), vaultPath == openedVault else { return }
+                error = message
+                return
+            case let .value(source):
+                guard isCurrent(mine), vaultPath == openedVault else { return }
+                templateSource = source
+                body = processor.expandTemplate(
+                    template: source,
+                    title: title,
+                    config: templateConfiguration.sharedLogicValue)
+            }
+        }
+
+        switch await engine.createZettel(prefix: prefix, body: body) {
+        case let .failure(message):
+            guard isCurrent(mine), vaultPath == openedVault else { return }
+            error = message
+        case let .value(created):
+            guard isCurrent(mine), vaultPath == openedVault else { return }
+            var document = created
+            if document.title != title, let templateSource {
+                let updatedBody = processor.expandTemplate(
+                    template: templateSource,
+                    title: document.title,
+                    config: templateConfiguration.sharedLogicValue)
+                switch await engine.saveBody(document.path, body: updatedBody) {
+                case let .failure(message):
+                    guard isCurrent(mine), vaultPath == openedVault else { return }
+                    error = message
+                    return
+                case let .value(saved):
+                    guard isCurrent(mine), vaultPath == openedVault else { return }
+                    document = saved
+                }
+            }
+            let fresh = NoteSummary(document)
+            notes = NoteOrderKt.notesInPaneOrder(notes: (notes + [fresh]).map(\.reference))
+                .map { NoteSummary($0) }
+            if let searchResults {
+                self.searchResults = NoteOrderKt.notesInPaneOrder(notes: (searchResults + [fresh]).map(\.reference))
+                    .map { NoteSummary($0) }
+            }
+            await select(fresh)
+        }
+    }
+
+    /// Reads, expands and inserts one template into the draft without saving the note.
+    func insertTemplate(_ path: String) async throws -> Bool {
+        guard isOpen, editing, !templateReading, let target = editedNote else { return false }
+        templateReading = true
+        defer { templateReading = false }
+
+        try Task.checkCancellation()
+        let openedVault = vaultPath
+        let configuration = templateConfiguration
+        templateError = nil
+
+        let answer = await engine.readTemplate(path)
+        try Task.checkCancellation()
+
+        switch answer {
+        case let .failure(message):
+            guard isOpen, vaultPath == openedVault, editing, editedNote?.path == target.path else {
+                return false
+            }
+            templateError = message
+            return false
+        case let .value(source):
+            guard isOpen, vaultPath == openedVault, editing, editedNote?.path == target.path else {
+                return false
+            }
+            let processor = TemplateProcessor(
+                clock: TemplateSystemClock(),
+                timeZone: Kotlinx_datetimeTimeZone.companion.currentSystemDefault())
+            let expanded = processor.expand(
+                template: source,
+                title: target.title,
+                config: configuration.sharedLogicValue)
+            guard let insertion = TemplateTextAdapter.replacingSelection(
+                draftSelection, in: draft, with: expanded)
+            else {
+                templateError = "The selected text range is no longer available."
+                return false
+            }
+            draft = insertion.text
+            draftSelection = insertion.selectedRange
+            return true
+        }
     }
 
     /// Leaves the editor and throws the draft away. No request is sent, so the file keeps its body.
@@ -461,12 +1315,227 @@ final class OnyxModel: ObservableObject {
         clearEdit()
     }
 
+
+    private func removePendingAudioFiles() {
+        let vault = URL(fileURLWithPath: vaultPath, isDirectory: true)
+        for path in pendingAudioPaths {
+            try? FileManager.default.removeItem(at: vault.appendingPathComponent(path))
+        }
+        pendingAudioPaths = []
+    }
+
+    /// Requests microphone access and starts a mono 16-bit PCM WAV capture in `Audio/`.
+    func startAudioRecording() async {
+        guard editing, let target = editedNote, !audioRecordingBusy, !audioRecording else { return }
+        audioGeneration += 1
+        let mine = audioGeneration
+        let openedVault = vaultPath
+        audioRecordingBusy = true
+        audioRecordingError = nil
+        defer { if mine == audioGeneration { audioRecordingBusy = false } }
+
+        let allowed = await withCheckedContinuation { continuation in
+            AVAudioApplication.requestRecordPermission { continuation.resume(returning: $0) }
+        }
+        guard mine == audioGeneration, editing, editedNote?.path == target.path, vaultPath == openedVault else { return }
+        guard allowed else {
+            audioRecordingError = "Microphone permission is required to record audio."
+            return
+        }
+
+        let directory = URL(fileURLWithPath: openedVault, isDirectory: true)
+            .appendingPathComponent("Audio", isDirectory: true)
+        do {
+            let fileManager = FileManager.default
+            if fileManager.fileExists(atPath: directory.path) {
+                let values = try directory.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])
+                guard values.isDirectory == true, values.isSymbolicLink != true else {
+                    throw OnyxEngineError("The vault's Audio folder is not a regular directory.")
+                }
+            } else {
+                try fileManager.createDirectory(at: directory, withIntermediateDirectories: true)
+            }
+            try await activateAudioCaptureSession()
+            guard mine == audioGeneration, editing, editedNote?.path == target.path, vaultPath == openedVault else {
+                await deactivateAudioCaptureSession()
+                return
+            }
+            let formatter = DateFormatter()
+            formatter.locale = Locale(identifier: "en_US_POSIX")
+            formatter.timeZone = .current
+            formatter.dateFormat = "yyyyMMddHHmmss"
+            let prefix = "Recording-\(formatter.string(from: Date()))"
+            var title = MarkdownKt.markdownUniqueZkPrefix(
+                prefix: prefix,
+                existingPaths: treeEntries.map(\.path) + pendingAudioPaths)
+            var relativePath = "Audio/\(title).wav"
+            var suffix = 1
+            while fileExistsOrSymbolicLink(
+                URL(fileURLWithPath: openedVault, isDirectory: true).appendingPathComponent(relativePath)) {
+                title = "\(prefix)-\(suffix)"
+                relativePath = "Audio/\(title).wav"
+                suffix += 1
+            }
+            let temporaryURL = directory.appendingPathComponent(".onyx-recording-\(UUID().uuidString).wav")
+            let settings: [String: Any] = [
+                AVFormatIDKey: kAudioFormatLinearPCM,
+                AVSampleRateKey: 44_100,
+                AVNumberOfChannelsKey: 1,
+                AVLinearPCMBitDepthKey: 16,
+                AVLinearPCMIsFloatKey: false,
+                AVLinearPCMIsBigEndianKey: false,
+            ]
+            let recorder = try AVAudioRecorder(url: temporaryURL, settings: settings)
+            guard recorder.record() else {
+                try? FileManager.default.removeItem(at: temporaryURL)
+                await deactivateAudioCaptureSession()
+                audioRecordingError = "The microphone could not start recording."
+                return
+            }
+            audioRecorder = recorder
+            audioRecordingPath = relativePath
+            audioRecordingTemporaryURL = temporaryURL
+            audioRecordingPrefix = prefix
+            audioRecording = true
+        } catch {
+            await deactivateAudioCaptureSession()
+            audioRecordingError = error.localizedDescription
+        }
+    }
+
+    /// Stops WAV capture, inserts its embed at the draft selection and refreshes the attachment tree.
+    func stopAudioRecording() async {
+        guard audioRecording, let recorder = audioRecorder,
+              let plannedPath = audioRecordingPath,
+              let temporaryURL = audioRecordingTemporaryURL,
+              let prefix = audioRecordingPrefix
+        else { return }
+        let mine = audioGeneration
+        let openedVault = vaultPath
+        let notePath = editedNote?.path
+        audioRecordingBusy = true
+        defer { audioRecordingBusy = false }
+        let url = recorder.url
+        recorder.stop()
+        audioRecorder = nil
+        audioRecording = false
+        await deactivateAudioCaptureSession()
+        guard mine == audioGeneration, editing, editedNote?.path == notePath, vaultPath == openedVault else {
+            try? FileManager.default.removeItem(at: temporaryURL)
+            return
+        }
+        let byteCount = (try? FileManager.default.attributesOfItem(atPath: url.path)[.size] as? NSNumber)?.intValue ?? 0
+        guard byteCount > 44 else {
+            try? FileManager.default.removeItem(at: temporaryURL)
+            audioRecordingPath = nil
+            audioRecordingTemporaryURL = nil
+            audioRecordingPrefix = nil
+            audioRecordingError = "The recording contains no audio data."
+            return
+        }
+        let vault = URL(fileURLWithPath: openedVault, isDirectory: true)
+        var relativePath = plannedPath
+        var suffix = 1
+        while fileExistsOrSymbolicLink(vault.appendingPathComponent(relativePath)) {
+            relativePath = "Audio/\(prefix)-\(suffix).wav"
+            suffix += 1
+        }
+        let destination = vault.appendingPathComponent(relativePath)
+        do {
+            try FileManager.default.moveItem(at: temporaryURL, to: destination)
+        } catch {
+            try? FileManager.default.removeItem(at: temporaryURL)
+            audioRecordingPath = nil
+            audioRecordingTemporaryURL = nil
+            audioRecordingPrefix = nil
+            audioRecordingError = error.localizedDescription
+            return
+        }
+        audioRecordingPath = nil
+        audioRecordingTemporaryURL = nil
+        audioRecordingPrefix = nil
+        guard insertAudioAttachmentLink(relativePath) else {
+            try? FileManager.default.removeItem(at: destination)
+            return
+        }
+        Task {
+            if case let .value(entries) = await engine.tree() { treeEntries = entries }
+        }
+    }
+
+    /// Inserts a valid WAV attachment link at the current native text selection.
+    @discardableResult
+    func insertAudioAttachmentLink(_ path: String) -> Bool {
+        guard let edit = MarkdownKt.markdownAudioAttachmentEdit(
+            text: draft,
+            selectionStart: Int32(draftSelection.location),
+            selectionLength: Int32(draftSelection.length),
+            path: path)
+        else {
+            audioRecordingError = "The audio attachment path is invalid."
+            return false
+        }
+        draft = edit.text
+        draftSelection = NSRange(location: Int(edit.selectionStart), length: 0)
+        pendingAudioPaths.append(path)
+        audioRecordingError = nil
+        return true
+    }
+
+    /// Cancels an active recorder and removes audio files that have not been saved with the draft.
+    func cancelAudioRecording() {
+        audioGeneration += 1
+        audioRecorder?.stop()
+        audioRecorder = nil
+        audioRecording = false
+        audioRecordingBusy = false
+        if let temporaryURL = audioRecordingTemporaryURL { try? FileManager.default.removeItem(at: temporaryURL) }
+        audioRecordingPath = nil
+        audioRecordingTemporaryURL = nil
+        audioRecordingPrefix = nil
+        for path in pendingAudioPaths {
+            try? FileManager.default.removeItem(at: URL(fileURLWithPath: vaultPath).appendingPathComponent(path))
+        }
+        pendingAudioPaths = []
+        Task { await deactivateAudioCaptureSession() }
+    }
+
+    private func activateAudioCaptureSession() async throws {
+        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+            DispatchQueue.global(qos: .userInitiated).async {
+                do {
+                    let session = AVAudioSession.sharedInstance()
+                    try session.setCategory(.playAndRecord, mode: .default, options: [.defaultToSpeaker])
+                    try session.setActive(true)
+                    continuation.resume()
+                } catch {
+                    continuation.resume(throwing: error)
+                }
+            }
+        }
+    }
+
+    private func deactivateAudioCaptureSession() async {
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            DispatchQueue.global(qos: .utility).async {
+                try? AVAudioSession.sharedInstance().setActive(
+                    false,
+                    options: .notifyOthersOnDeactivation)
+                continuation.resume()
+            }
+        }
+    }
+
     /// Sends the draft as the body of the edited note and shows the note the engine answers.
     ///
     /// A rejected save keeps the editor open, the draft untouched and the engine's own message on
     /// screen: nothing the user typed is lost, and nothing is guessed.
     func save() async {
         guard editing, let target = editedNote else { return }
+        guard !audioRecording && !audioRecordingBusy else {
+            audioRecordingError = "Stop the audio recording before saving the note."
+            return
+        }
         let mine = begin()
         defer { end(mine) }
         saveError = nil
@@ -480,9 +1549,38 @@ final class OnyxModel: ObservableObject {
         case let .value(document):
             note = document
             selected = notes.first { $0.path == document.path } ?? NoteSummary(document)
-            clearEdit()
+            clearEdit(deletePendingAudio: false)
             // A saved body is a new body: its blocks are re-parsed the same way they were first.
             await parseBody(document)
+        }
+    }
+
+    /// Moves a heading section and saves the resulting note body through the engine.
+    func moveOutlineHeading(fromLine: Int, toLine: Int) async {
+        guard isOpen, !editing, !busy, notePaneMode == .document,
+              let target = selected,
+              let shown = note,
+              shown.path == target.path
+        else { return }
+
+        let mine = begin()
+        defer { end(mine) }
+        let updated = await engine.reorderedBody(shown.body, fromLine: fromLine, toLine: toLine)
+        guard isCurrent(mine), updated != shown.body else { return }
+        switch await engine.saveBody(target.path, body: updated) {
+        case let .failure(message):
+            guard isCurrent(mine) else { return }
+            error = message
+        case let .value(saved):
+            guard isCurrent(mine) else { return }
+            note = saved
+            let fresh = NoteSummary(saved)
+            selected = fresh
+            notes = notes.map { $0.path == fresh.path ? fresh : $0 }
+            if let searchResults {
+                self.searchResults = searchResults.map { $0.path == fresh.path ? fresh : $0 }
+            }
+            await parseBody(saved)
         }
     }
 
@@ -547,8 +1645,14 @@ final class OnyxModel: ObservableObject {
         let mine = bodyGeneration
         let parsed = await engine.parseBlocks(document.body)
         guard mine == bodyGeneration else { return }
+        let slides = await engine.parseSlides(document.body)
+        guard mine == bodyGeneration else { return }
         blocks = parsed
         blocksPath = document.path
+        blocksBody = document.body
+        parsedSlides = slides
+        slidesPath = document.path
+        slidesBody = document.body
     }
 
     // MARK: - Creating a note
@@ -640,14 +1744,19 @@ final class OnyxModel: ObservableObject {
         case let .value(document):
             let fresh = await listed(document, current: mine)
             guard let fresh, isCurrent(mine) else { return }
+            unlinkedMentionsGeneration += 1
             selected = fresh
             note = document
             // A note that did not exist a moment ago cannot have backlinks yet.
             backlinks = []
             backlinksError = nil
+            unlinkedMentions = []
+            unlinkedMentionsError = nil
+            unlinkedMentionsLoading = false
             creating = false
             createBusy = false
             createError = nil
+            await refreshUnlinkedMentions(fresh)
             await parseBody(document)
             // The pane keeps its view: a create from the graph re-centres what it is showing.
             if notePaneMode == .graph { await loadGraph() }
@@ -727,11 +1836,18 @@ final class OnyxModel: ObservableObject {
             let fresh = await listed(renamed.document, removing: renamed.previousPath, current: mine)
             guard let fresh, isCurrent(mine) else { return }
             if wasOpen {
+                unlinkedMentionsGeneration += 1
                 selected = fresh
                 note = renamed.document
+                unlinkedMentions = []
+                unlinkedMentionsError = nil
+                unlinkedMentionsLoading = false
+                await refreshUnlinkedMentions(fresh)
                 await parseBody(renamed.document)
                 await refreshBacklinks(fresh)
                 if notePaneMode == .graph { await loadGraph() }
+            } else if let open = selected {
+                await refreshUnlinkedMentions(open)
             }
             renameTarget = nil
             renameBusy = false
@@ -798,19 +1914,26 @@ final class OnyxModel: ObservableObject {
             // A notice about links the deleted note took part in would outlive the note.
             renameNotice = nil
             if selected?.path == target.path {
+                unlinkedMentionsGeneration += 1
                 selected = nil
                 note = nil
                 blocks = []
                 blocksPath = nil
                 backlinks = []
                 backlinksError = nil
+                unlinkedMentions = []
+                unlinkedMentionsError = nil
+                unlinkedMentionsLoading = false
                 notePaneMode = .document
                 clearGraph()
                 return
             }
             // The deleted note may have been one of the notes pointing at the one on screen, so that
             // panel is re-read instead of keeping a row that cannot open.
-            if let open = selected { await refreshBacklinks(open) }
+            if let open = selected {
+                await refreshBacklinks(open)
+                await refreshUnlinkedMentions(open)
+            }
         }
     }
 
@@ -851,6 +1974,12 @@ final class OnyxModel: ObservableObject {
         }
     }
 
+    /// Shows only starred notes, or restores the current search or full vault listing.
+    func toggleStarredFilter() {
+        guard isOpen else { return }
+        starredOnly.toggle()
+    }
+
     // MARK: - The recent list
 
     /// The list of files this app keeps: the seeded vault plus `recent-vaults.properties`.
@@ -861,6 +1990,35 @@ final class OnyxModel: ObservableObject {
         documentsDirectoryURL = documents
         recentsFileURL = documents.appendingPathComponent(Self.recentsFileName)
         return documents
+    }
+
+    private func workspaceFile(createParent: Bool) throws -> URL {
+        guard !vaultPath.isEmpty else { throw OnyxEngineError("No vault is open.") }
+        let manager = FileManager.default
+        let directory = URL(fileURLWithPath: vaultPath, isDirectory: true)
+            .appendingPathComponent(".onyx", isDirectory: true)
+        if manager.fileExists(atPath: directory.path) {
+            let attributes = try manager.attributesOfItem(atPath: directory.path)
+            guard attributes[.type] as? FileAttributeType == .typeDirectory else {
+                throw OnyxEngineError("The workspace directory is not a regular directory.")
+            }
+        } else if createParent {
+            try manager.createDirectory(at: directory, withIntermediateDirectories: true)
+        }
+
+        let file = directory.appendingPathComponent("workspace.json")
+        if manager.fileExists(atPath: file.path) {
+            let attributes = try manager.attributesOfItem(atPath: file.path)
+            guard attributes[.type] as? FileAttributeType == .typeRegular,
+                  (attributes[.size] as? NSNumber)?.intValue ?? 0 <= 64 * 1024
+            else { throw OnyxEngineError("The workspace path is not a small regular file.") }
+        }
+        return file
+    }
+
+    private func fileExistsOrSymbolicLink(_ url: URL) -> Bool {
+        if FileManager.default.fileExists(atPath: url.path) { return true }
+        return (try? url.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink) == true
     }
 
     /// Remembers `path` as the newest recent vault, keeping the label it already had.
@@ -959,14 +2117,37 @@ final class OnyxModel: ObservableObject {
         }
     }
 
+    /// Re-reads the notes whose prose mentions `target`, without changing the backlink result.
+    private func refreshUnlinkedMentions(_ target: NoteSummary) async {
+        unlinkedMentionsGeneration += 1
+        let mine = unlinkedMentionsGeneration
+        unlinkedMentionsLoading = true
+        unlinkedMentionsError = nil
+        let answer = await engine.unlinkedMentions(target.title)
+        guard mine == unlinkedMentionsGeneration, selected?.path == target.path else { return }
+        switch answer {
+        case let .failure(message):
+            unlinkedMentionsError = message
+        case let .value(listed):
+            unlinkedMentions = listed
+        }
+        unlinkedMentionsLoading = false
+    }
+
     /// Forgets the pane's selection and everything that belonged to the note it showed.
     private func resetPane() {
+        unlinkedMentionsGeneration += 1
         selected = nil
         note = nil
+        treeEntries = []
         blocks = []
         blocksPath = nil
         backlinks = []
         backlinksError = nil
+        unlinkedMentions = []
+        unlinkedMentionsError = nil
+        unlinkedMentionsLoading = false
+        clearSlashCommandState()
         notePaneMode = .document
         clearGraph()
     }
@@ -974,12 +2155,53 @@ final class OnyxModel: ObservableObject {
     // MARK: - Generations
 
     /// Leaves edit mode and forgets the draft; only a save or a cancel reaches here.
-    private func clearEdit() {
+    private func clearEdit(deletePendingAudio: Bool = true) {
+        if deletePendingAudio {
+            cancelAudioRecording()
+        } else {
+            audioGeneration += 1
+            audioRecorder = nil
+            audioRecordingPath = nil
+            audioRecording = false
+            audioRecordingBusy = false
+            pendingAudioPaths = []
+        }
         editing = false
         editedNote = nil
         draft = ""
+        draftSelection = NSRange(location: 0, length: 0)
         seededDraft = ""
+        clearSlashCommandState()
         saveError = nil
+    }
+
+    private func clearSlashCommandState() {
+        slashCommandContext = nil
+        slashCommandSelection = 0
+        currentSlashCommandKey = nil
+        dismissedSlashCommandKey = nil
+    }
+
+    /// Drops per-vault template data and invalidates template requests still in flight.
+    private func clearTemplateState() {
+        templatesGeneration += 1
+        templateConfiguration = .defaults
+        templatePaths = []
+        templateError = nil
+        templateLoading = false
+        templateSaving = false
+    }
+
+    /// Drops per-vault Daily Notes data and invalidates reads or writes still in flight.
+    private func clearDailyNotesState() {
+        dailyNotesGeneration += 1
+        dailyNoteGeneration += 1
+        dailyNotesConfiguration = .defaults
+        dailyNotesTemplatePaths = []
+        dailyNotesLoading = false
+        dailyNotesSaving = false
+        dailyNoteBusy = false
+        dailyNotesError = nil
     }
 
     /// Starts one query and returns its generation, so its answer can be recognised as current.
@@ -991,6 +2213,10 @@ final class OnyxModel: ObservableObject {
     }
 
     private func isCurrent(_ mine: Int) -> Bool { mine == generation }
+
+    private func isCurrentDailyNote(_ mine: Int, query: Int, vault: String) -> Bool {
+        mine == dailyNoteGeneration && isCurrent(query) && isOpen && vaultPath == vault
+    }
 
     private func end(_ mine: Int) {
         if isCurrent(mine) { busy = false }

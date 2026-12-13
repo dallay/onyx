@@ -8,8 +8,8 @@ import KotlinModules
 /// per note from the document `parseMarkdown` returned, so the renderer switches over cases
 /// instead of casting.
 indirect enum NoteBlock: Hashable, Sendable {
-    /// An ATX heading with the level it was written at, 1 to 6.
-    case heading(level: Int, spans: [NoteSpan])
+    /// An ATX or Setext heading with the level it was written at and its source line.
+    case heading(level: Int, spans: [NoteSpan], line: Int)
     /// A run of body text, already joined into one line.
     case paragraph([NoteSpan])
     /// A `-`/`*`/`+` list.
@@ -26,6 +26,20 @@ indirect enum NoteBlock: Hashable, Sendable {
     case rule
 }
 
+struct NoteOutlineHeading: Identifiable, Hashable, Sendable {
+    let level: Int
+    let title: String
+    let line: Int
+
+    var id: Int { line }
+}
+
+struct NoteHeadingJump: Equatable, Sendable {
+    let path: String
+    let line: Int
+    let sequence: Int
+}
+
 /// One styled run inside a block.
 enum NoteSpan: Hashable, Sendable {
     /// Text that carries no markup. Also what an unmatched marker becomes.
@@ -40,6 +54,10 @@ enum NoteSpan: Hashable, Sendable {
     case wikiLink(target: String, label: String)
     /// `[label](target)`.
     case link(label: String, target: String)
+    /// `![[target]]` or `![[target#heading|label]]`.
+    case embed(target: String, heading: String?, label: String?)
+    /// `![alt](target)`.
+    case image(alt: String, target: String)
 }
 
 extension NoteBlock {
@@ -51,7 +69,10 @@ extension NoteBlock {
     private static func block(from source: MarkdownBlock) -> NoteBlock? {
         switch source {
         case let heading as MarkdownBlockHeading:
-            return .heading(level: Int(heading.level), spans: inlineSpans(heading.spans))
+            return .heading(
+                level: Int(heading.level),
+                spans: inlineSpans(heading.spans),
+                line: Int(heading.line))
         case let paragraph as MarkdownBlockParagraph:
             return .paragraph(inlineSpans(paragraph.spans))
         case let bullets as MarkdownBlockBulletList:
@@ -92,9 +113,33 @@ extension NoteBlock {
                 return .wikiLink(target: wiki.target, label: wiki.label)
             case let link as MarkdownSpanLink:
                 return .link(label: link.label, target: link.target)
+            case let embed as MarkdownSpanEmbed:
+                return .embed(target: embed.target, heading: embed.heading, label: embed.label)
+            case let image as MarkdownSpanImage:
+                return .image(alt: image.alt, target: image.target)
             default:
                 return nil
             }
+        }
+    }
+}
+
+extension NoteBlock {
+    var outlineHeading: NoteOutlineHeading? {
+        guard case let .heading(level, spans, line) = self else { return nil }
+        return NoteOutlineHeading(level: level, title: spans.map(\.outlineText).joined(), line: line)
+    }
+}
+
+private extension NoteSpan {
+    var outlineText: String {
+        switch self {
+        case let .text(text), let .code(text): return text
+        case let .strong(spans), let .emphasis(spans): return spans.map(\.outlineText).joined()
+        case let .wikiLink(_, label): return label
+        case let .link(label, _): return label
+        case let .embed(_, _, label): return label ?? ""
+        case let .image(alt, _): return alt
         }
     }
 }

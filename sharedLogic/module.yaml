@@ -7,6 +7,7 @@ product:
 # links, so a stray UI dependency here would cost every iOS user the Compose runtime.
 dependencies:
   - $libs.kotlinx.serialization.json
+  - $libs.kotlinx.datetime
   - $libs.kotlinx.atomicfu
 
 settings:

@@ -7,9 +7,9 @@ import kotlin.test.assertNull
 /**
  * Hit testing: which node a click lands on, if any.
  *
- * The reach is the size the eye sees — the focused node's radius at the current zoom plus one label
- * gap — so a click between two nodes opens neither and a click on a dot opens it. A graph that
- * opened the wrong node, or one on a click that hit nothing, would be a bug no screenshot shows.
+ * The reach is the size the eye sees: the focused node's drawn radius plus one label gap. A click
+ * between two nodes opens neither and a click on a dot opens it. A graph that opened the wrong node,
+ * or one on a click that hit nothing, would be a bug no screenshot shows.
  */
 class GraphHitTestTest {
     @Test
@@ -21,11 +21,33 @@ class GraphHitTestTest {
 
     @Test
     fun `a point just inside the reach of a node still hits it`() {
-        val at = FRAME.place(GraphPoint.Centre, VIEW)
-        val reach = METRICS.focusRadius * VIEW.scale + METRICS.labelGap
+        for (scale in listOf(GRAPH_MIN_SCALE, 0.25f, 4f, GRAPH_MAX_SCALE)) {
+            val viewport = GraphViewport(scale = scale)
+            val at = FRAME.place(GraphPoint.Centre, viewport)
+            val reach = METRICS.focusRadius + METRICS.labelGap
 
-        assertEquals("focus", hitTest(NODES, at + GraphOffset(reach - 0.5f, 0f), FRAME, VIEW, METRICS)?.id)
-        assertNull(hitTest(NODES, at + GraphOffset(reach + 0.5f, 0f), FRAME, VIEW, METRICS))
+            assertEquals("focus", hitTest(NODES, at + GraphOffset(reach - 0.5f, 0f), FRAME, viewport, METRICS)?.id)
+            assertNull(hitTest(NODES, at + GraphOffset(reach + 0.5f, 0f), FRAME, viewport, METRICS))
+        }
+    }
+
+    @Test
+    fun `a neighbour hit area follows its own radius`() {
+        val at = FRAME.place(NEIGHBOUR.position, VIEW)
+        val reach = METRICS.nodeRadius + METRICS.labelGap
+
+        assertEquals("neighbour", hitTest(listOf(NEIGHBOUR), at + GraphOffset(reach - 0.5f, 0f), FRAME, VIEW, METRICS)?.id)
+        assertNull(hitTest(listOf(NEIGHBOUR), at + GraphOffset(reach + 0.5f, 0f), FRAME, VIEW, METRICS))
+    }
+
+    @Test
+    fun `a scaled node hit area follows its drawn radius`() {
+        val scaled = NEIGHBOUR.copy(dotScale = 0.25f)
+        val at = FRAME.place(scaled.position, VIEW)
+        val reach = METRICS.nodeRadius * scaled.dotScale + METRICS.labelGap
+
+        assertEquals("neighbour", hitTest(listOf(scaled), at + GraphOffset(reach - 0.5f, 0f), FRAME, VIEW, METRICS)?.id)
+        assertNull(hitTest(listOf(scaled), at + GraphOffset(reach + 0.5f, 0f), FRAME, VIEW, METRICS))
     }
 
     @Test
@@ -63,6 +85,30 @@ class GraphHitTestTest {
         val onLabel = GraphOffset(box.left + 8f, box.top + 4f)
 
         assertEquals("neighbour", labelHitTest(NODES, onLabel, FRAME, VIEW, PANE, METRICS)?.id)
+    }
+
+    @Test
+    fun `a label hit area follows its painter offset at every viewport scale`() {
+        for (scale in listOf(0.25f, 4f)) {
+            val viewport = GraphViewport(scale = scale)
+            val at = FRAME.place(NEIGHBOUR.position, viewport)
+            val box = titleRect(NEIGHBOUR, at, PANE, METRICS)
+            val onLabel = GraphOffset(box.left + 1f, box.top + 4f)
+
+            assertEquals("neighbour", labelHitTest(NODES, onLabel, FRAME, viewport, PANE, METRICS)?.id)
+            if (scale < 1f) {
+                assertNull(
+                    labelHitTest(
+                        NODES,
+                        GraphOffset(box.left - 1f, box.top + 4f),
+                        FRAME,
+                        viewport,
+                        PANE,
+                        METRICS,
+                    ),
+                )
+            }
+        }
     }
 
     @Test

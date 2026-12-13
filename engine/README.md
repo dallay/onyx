@@ -57,7 +57,7 @@ Un destino puede ser un ID, un nombre de nota o una ruta relativa a la raíz de 
 
 ## Salida JSON
 
-La bandera global `--json` sustituye el texto por un objeto JSON de una sola línea, pensado para un cliente de escritorio que consume el motor por un subproceso. Funciona con `check`, `list`, `search`, `graph`, `graph-all`, `layout`, `shared`, `backlinks`, `show`, `rename`, `delete`, `tree`, `new-note`, `new-folder`, `move`, `trash`, `snapshots`, `restore-snapshot` y `set-properties`; `new`, `edit` y `set-body` no la usan, y `serve` la acepta pero la ignora porque su salida ya es JSON. En `rename` y `delete` el objeto es el mismo que responde el protocolo: `rename` publica además `previous_path`, `rewritten` y `rewritten_paths`, y el aviso de enlaces rotos viaja dentro de `broken_links` en vez de por la salida de error, y `move` publica además `links_updated` y `updated_paths` (ver más abajo). Sin la bandera, cada comando imprime exactamente lo mismo que antes, incluidos los avisos `Warning:` en la salida de error.
+La bandera global `--json` sustituye el texto por un objeto JSON de una sola línea, pensado para un cliente de escritorio que consume el motor por un subproceso. Funciona con `check`, `list`, `search`, `graph`, `graph-all`, `layout`, `shared`, `backlinks`, `show`, `rename`, `delete`, `tree`, `new-note`, `new-folder`, `import-markdown`, `create-zettel`, `move`, `trash`, `snapshots`, `restore-snapshot` y `set-properties`; `new`, `edit` y `set-body` no la usan, y `serve` la acepta pero la ignora porque su salida ya es JSON. En `rename` y `delete` el objeto es el mismo que responde el protocolo: `rename` publica además `previous_path`, `rewritten` y `rewritten_paths`, y el aviso de enlaces rotos viaja dentro de `broken_links` en vez de por la salida de error, y `move` publica además `links_updated` y `updated_paths` (ver más abajo). Sin la bandera, cada comando imprime exactamente lo mismo que antes, incluidos los avisos `Warning:` en la salida de error.
 
 Una nota se serializa como `{id, title, kind, path, tags}`: `id` vale `null` si el frontmatter no declara ninguno y `path` es la ruta relativa a la raíz de notas, con `/` como separador. Todas las respuestas llevan `warnings` en el nivel superior, así que un cliente ve los destinos que faltan o son ambiguos en un solo sitio. Con `--json` no se escribe ninguna línea `Warning:`; los errores de resolución siguen saliendo en la salida de error con el mismo código de salida que el modo de texto. Una raíz de notas ausente o que no es un directorio también es un fallo en este modo: no se imprime ningún objeto en la salida estándar, el mensaje sale en la salida de error y el código de salida no es cero.
 
@@ -73,6 +73,8 @@ Una nota se serializa como `{id, title, kind, path, tags}`: `id` vale `null` si 
 | `tree` | `{entries, warnings}`, y cada entrada es `{kind, path}`: `folder`, `note` o `file` (un adjunto —un archivo que no es Markdown, con la extensión que sea o sin ella—), con la ruta relativa a la raíz de notas, ordenada por ruta |
 | `new-note` | la nota en la forma de `show`, porque el archivo acaba de escribirse y no lleva frontmatter |
 | `new-folder` | `{path, warnings}`, con la ruta relativa a la raíz de notas |
+| `import-markdown` | `{count, imported}`, con el total y las rutas relativas de los archivos copiados |
+| `create-zettel` | la nota creada en la forma de `show`, con el ID final y su path único |
 | `move` | `{path, previous_path, links_updated, updated_paths, warnings}`, con la ruta que la entrada tiene ahora, la que tenía, cuántas referencias `[[...]]` se reescribieron y en qué notas |
 | `trash` | `{path, trashed, warnings}`, con la ruta que tenía la entrada y el camino absoluto donde la papelera del sistema la dejó |
 | `snapshots` | `{path, snapshots, warnings}`, y cada entrada es `{index, timestamp, op}` con el índice (0 la más nueva), la hora y la operación que produjo el snapshot |
@@ -120,7 +122,7 @@ El protocolo acepta además tandas: `{"cmd": "layout", "seed": 1, "iterations": 
 
 Defectos conocidos de la simulación, medidos y no supuestos: una imagen grande no llega al equilibrio de fuerzas —queda tensión interna congelada por el enfriamiento— y el criterio de parada es por lo tanto el movimiento, no el equilibrio; y `LayoutResponse.movement` mide lo que se movió, no la fuerza que queda, precisamente porque la fuerza que queda nunca llega a cero en un grafo real.
 
-Los comandos `tree`, `new-note`, `new-folder`, `move` y `trash` existen en las dos superficies: como subcomandos de la CLI y en el protocolo (ver [La estructura del vault](#la-estructura-del-vault-tree-new-note-new-folder-move-y-trash)). Los comandos del protocolo que quedan sin subcomando (`create`, `set-body`, `set-property`) se piden por `serve` o por `Session`.
+Los comandos `tree`, `new-note`, `new-folder`, `move` y `trash` existen en las dos superficies: como subcomandos de la CLI y en el protocolo (ver [La estructura del vault](#la-estructura-del-vault-tree-new-note-new-folder-move-y-trash)). Los comandos del protocolo que quedan sin subcomando (`create`, `create-zettel`, `set-body`, `set-property`, `set-starred`, `import-markdown`, `zk-prefixer-config` y `set-zk-prefixer-config`) se piden por `serve` o por `Session`.
 
 ```sh
 ./target/debug/onyx -w examples/profile-tailors --notes-root notes --json check
@@ -133,7 +135,7 @@ Los comandos `tree`, `new-note`, `new-folder`, `move` y `trash` existen en las d
 
 ### El frontmatter completo en `show`
 
-`show` añade el campo `frontmatter`: un objeto con **todas** las claves del bloque, las modele el motor o no, cada una con su nombre original (`type`, no `kind`) y ordenadas por clave, de modo que el panel de propiedades se dibuja siempre igual. Los cinco campos modelados siguen apareciendo además como campos propios del payload, con el mismo significado que tenían, así que un cliente que solo los lee no cambia.
+`show` añade el campo `frontmatter`: un objeto con **todas** las claves del bloque, las modele el motor o no, cada una con su nombre original (`type`, no `kind`) y ordenadas por clave, de modo que el panel de propiedades se dibuja siempre igual. Los campos `id`, `title`, `kind`, `path` y `tags` conservan su significado. `starred` también aparece como campo propio, pero representa el estado del manifiesto del vault, no una clave YAML.
 
 ```json
 {
@@ -142,6 +144,7 @@ Los comandos `tree`, `new-note`, `new-folder`, `move` y `trash` existen en las d
   "kind": "Project",
   "path": "profile.md",
   "tags": ["saas"],
+  "starred": false,
   "source": "---\nid: profile-tailors\n...",
   "links": [],
   "frontmatter": {
@@ -160,6 +163,40 @@ Los comandos `tree`, `new-note`, `new-folder`, `move` y `trash` existen en las d
 Los valores conservan la forma que tienen en el YAML: una cadena sigue siendo una cadena, un entero no se convierte en decimal, y las listas y los mapas anidados llegan como listas y objetos JSON anidados. Una nota sin frontmatter publica `{}`, nunca `null`, así que el panel puede dibujar una tabla vacía sin distinguir los dos casos. Ningún otro payload lleva este campo; la respuesta de `set-body` lo incluye porque tiene exactamente la misma forma que `show`, y también lo publican el protocolo, la ABI de C y JNI sin código extra, porque las tres superficies comparten el mismo constructor de payload.
 
 Dos claves repetidas en el mismo bloque invalidan el bloque entero, como antes: la nota no se carga y `check` informa `duplicate mapping key` con la línea del archivo.
+
+### Favoritos del vault
+
+`starred` aparece en los objetos de nota de `list`, `search`, `graph`, backlinks y `show`. El motor obtiene el valor de `.onyx/starred.json`, un arreglo JSON de rutas relativas a la raíz de notas. Ordena las rutas de forma estable y no modifica los archivos Markdown. Una clave YAML llamada `starred` sigue siendo un dato de frontmatter y no cambia el estado de favorito.
+
+El protocolo usa `set-starred` para marcar o desmarcar una nota; la respuesta tiene la misma forma que `show`:
+
+```json
+{"id":42,"cmd":"set-starred","note":"Profile Tailors","starred":true}
+```
+
+El motor actualiza las rutas del manifiesto al renombrar o mover notas y carpetas, y elimina las referencias cuando una nota o carpeta pasa a Trash.
+
+### Importar archivos Markdown
+
+`import-markdown` copia archivos `.md` desde un archivo individual, una carpeta o un ZIP. Para una carpeta, busca de forma recursiva; para ZIP, conserva las rutas internas seguras. Ignora archivos que no sean Markdown y rutas ocultas. No convierte el formato de las notas.
+
+```json
+{"id":43,"cmd":"import-markdown","source":"/Users/me/Export","destination":"Imported"}
+```
+
+`destination` es opcional; una cadena vacía importa en la raíz de notas. El motor rechaza el lote completo si una ruta ya existe, si el origen está dentro del vault, si el archivo no es UTF-8 o si un ZIP contiene una ruta insegura. No reemplaza ni modifica archivos existentes. La respuesta enumera los paths copiados; el límite es 20.000 archivos, 32 MiB por archivo y 256 MiB en total.
+
+### ZK Prefixer
+
+ZK Prefixer usa un formato de fecha para formar el prefijo del nombre de una nota. El default es `YYYYMMDDHHmm`; si ese path ya existe, el cliente añade `-1`, `-2` y así sucesivamente. Una plantilla Markdown es opcional y se expande con el mismo prefijo como título. El formato y la plantilla se guardan por vault en `.onyx/zk-prefixer.json`.
+
+```json
+{"id":44,"cmd":"zk-prefixer-config"}
+{"id":45,"cmd":"set-zk-prefixer-config","format":"YYYYMMDD-HHmmss","template":"Templates/Zettel.md"}
+{"id":46,"cmd":"create-zettel","prefix":"202612121329","body":"Created 202612121329.\n"}
+```
+
+`template` puede ser `null`; los formatos vacíos, separadores de ruta, caracteres de control y plantillas que no sean paths Markdown relativos se rechazan. El ZK Prefixer conserva las notas existentes y usa el mismo `create` sin sobrescritura.
 
 ## Editar el cuerpo de una nota
 

@@ -1,5 +1,7 @@
 package com.dallay.onyx.graphmodel
 
+import kotlin.math.sqrt
+
 /** Room kept on either side of the drawing for a node's label, so no label runs off the pane. */
 const val LABEL_INSET_X_DP: Float = 96f
 
@@ -73,7 +75,13 @@ data class GraphMetrics(
  * predicate chips are still kept clear of both.
  */
 fun GraphMetrics.withDotScale(scale: Float): GraphMetrics =
-    if (scale == 1f) this else copy(nodeRadius = nodeRadius * scale, focusRadius = focusRadius * scale)
+    if (scale == 1f) this else {
+        copy(nodeRadius = nodeRadius * scale, focusRadius = focusRadius * scale)
+    }
+
+/** The dot size for a picture whose radii compensate for zoom by the square root of [zoomScale]. */
+fun zoomCompensatedDotScale(baseDotScale: Float, zoomScale: Float): Float =
+    baseDotScale * sqrt(zoomScale)
 
 /**
  * The drawing's sizes for a screen of [densityScale] — the number of pixels in a device

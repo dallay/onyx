@@ -17,9 +17,12 @@ import androidx.compose.ui.graphics.toComposeImageBitmap
 import androidx.compose.ui.unit.DpOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.awt.ComposeWindow
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import java.awt.Desktop
 import java.awt.Frame
 import java.awt.image.BufferedImage
+import java.io.ByteArrayInputStream
 import java.net.URI
 import java.nio.file.Files
 import java.nio.file.Path
@@ -66,6 +69,11 @@ class DesktopHostServices(
         get() = if (isMacPlatform) "Reveal in Finder" else "Show in File Manager"
 
     override val canChooseFolders: Boolean get() = true
+
+    override val supportsAudioRecording: Boolean get() = true
+
+    override suspend fun startAudioRecording(destination: Path): AudioCaptureResult =
+        withContext(Dispatchers.IO) { startDesktopWavRecording(destination) }
 
     /** A desktop always has a folder chooser, so there is nothing to explain. */
     override val folderPickingLimitation: String? get() = null
@@ -160,6 +168,31 @@ class DesktopHostServices(
                     }
                     val image = reader.read(0, parameter)
                     image?.toComposeBitmap()
+                } finally {
+                    reader.dispose()
+                }
+            }
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    override fun decodeImageBytes(bytes: ByteArray, maxWidthPx: Int): ImageBitmap? {
+        if (maxWidthPx <= 0) return null
+        return try {
+            ImageIO.createImageInputStream(ByteArrayInputStream(bytes)).use { input ->
+                val readers = ImageIO.getImageReaders(input)
+                if (!readers.hasNext()) return null
+                val reader = readers.next()
+                try {
+                    reader.input = input
+                    val width = reader.getWidth(0)
+                    val height = reader.getHeight(0)
+                    if (width <= 0 || height <= 0) return null
+                    val parameter = reader.defaultReadParam
+                    val step = maxOf(1, (width + maxWidthPx - 1) / maxWidthPx)
+                    if (step > 1) parameter.setSourceSubsampling(step, step, 0, 0)
+                    reader.read(0, parameter)?.toComposeBitmap()
                 } finally {
                     reader.dispose()
                 }

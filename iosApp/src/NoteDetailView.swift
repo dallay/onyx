@@ -1,12 +1,16 @@
 import SwiftUI
+import KotlinModules
 
-/// One note: its fields, its body drawn from the blocks `parseMarkdown` produced, its link targets
-/// and its backlinks.
+/// One note: its fields, its body drawn from the blocks `parseMarkdown` produced, its link targets,
+/// its backlinks and its unlinked mentions.
 ///
 /// Nothing here parses: the blocks arrive from `OnyxModel`, which builds them on the engine's queue,
 /// so opening a long note never puts its parse on the main actor.
 struct NoteDetailView: View {
     @ObservedObject var model: OnyxModel
+    @State private var outlinePresented = false
+    @State private var outlineEditMode: EditMode = .inactive
+    @State private var presentingSlides = false
 
     /// The note this screen was pushed with.
     let note: NoteSummary
@@ -45,9 +49,39 @@ struct NoteDetailView: View {
                 }
             }
             ToolbarItem(placement: .primaryAction) {
+                if model.notePaneMode == .document, !model.outlineHeadings.isEmpty {
+                    Button {
+                        outlineEditMode = .inactive
+                        outlinePresented = true
+                    } label: {
+                        Label("Outline", systemImage: "list.bullet.indent")
+                    }
+                    .disabled(shown == nil || model.busy || model.editing)
+                }
+            }
+            ToolbarItem(placement: .primaryAction) {
+                if model.notePaneMode == .document, !model.slideDeck.isEmpty {
+                    Button {
+                        presentingSlides = true
+                    } label: {
+                        Label("Present", systemImage: "play.rectangle")
+                    }
+                    .disabled(shown == nil || model.busy || model.editing)
+                }
+            }
+            ToolbarItem(placement: .primaryAction) {
                 // Rename and delete are the note's own lifecycle, so they are on the note: the
                 // list offers the same two a swipe away, for a note that is not open.
                 Menu {
+                    Button {
+                        Task { await model.toggleStarred() }
+                    } label: {
+                        Label(
+                            shown?.starred == true ? "Remove star" : "Star note",
+                            systemImage: shown?.starred == true ? "star.fill" : "star"
+                        )
+                    }
+                    .disabled(shown == nil || model.busy || model.editing)
                     Button {
                         model.beginRename(note)
                     } label: {
@@ -67,6 +101,10 @@ struct NoteDetailView: View {
             }
         }
         .task(id: note.path) { await model.select(note) }
+        .sheet(isPresented: $outlinePresented) { outlineSheet }
+        .fullScreenCover(isPresented: $presentingSlides) {
+            SlidePresentationView(model: model, notePath: note.path, title: note.title, slides: model.slideDeck, open: open)
+        }
     }
 
     /// The pane's own view switch: the note, or the notes around it.
@@ -100,27 +138,85 @@ struct NoteDetailView: View {
             })
     }
 
-    /// The note: its fields, its body drawn from the model's parsed blocks, its link targets and its
-    /// backlinks.
+    /// The note: its fields, its body drawn from the model's parsed blocks, its link targets,
+    /// backlinks and unlinked mentions.
     private var document: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 16) {
-                if let shown {
-                    content(shown)
-                } else if let message = model.error {
-                    ErrorBanner(text: message)
+        ScrollViewReader { proxy in
+            ScrollView {
+                VStack(alignment: .leading, spacing: 16) {
+                    if let shown {
+                        content(shown)
+                    } else if let message = model.error {
+                        ErrorBanner(text: message)
+                    } else {
+                        HStack(spacing: 8) {
+                            ProgressView()
+                            Text("Loading \(note.title)\u{2026}")
+                                .font(.callout)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                }
+                .padding(20)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .onChange(of: model.outlineJumpRequest) { _, jump in
+                guard let jump, jump.path == note.path else { return }
+                withAnimation(.easeInOut(duration: 0.25)) {
+                    proxy.scrollTo(jump.line, anchor: .top)
+                }
+            }
+            .onAppear {
+                guard let jump = model.outlineJumpRequest, jump.path == note.path else { return }
+                proxy.scrollTo(jump.line, anchor: .top)
+            }
+        }
+    }
+
+    private var outlineSheet: some View {
+        NavigationStack {
+            List {
+                if model.outlineHeadings.isEmpty {
+                    Text("No headings in this note.")
+                        .foregroundStyle(.secondary)
                 } else {
-                    HStack(spacing: 8) {
-                        ProgressView()
-                        Text("Loading \(note.title)\u{2026}")
-                            .font(.callout)
-                            .foregroundStyle(.secondary)
+                    ForEach(model.outlineHeadings) { heading in
+                        Button {
+                            model.jumpToHeading(line: heading.line)
+                            outlinePresented = false
+                        } label: {
+                            Text(heading.title)
+                                .lineLimit(1)
+                                .padding(.leading, CGFloat((heading.level - 1) * 12))
+                        }
+                        .disabled(outlineEditMode.isEditing || model.busy)
+                    }
+                    .onMove { source, destination in
+                        guard let sourceIndex = source.first,
+                              model.outlineHeadings.indices.contains(sourceIndex)
+                        else { return }
+                        let destinationIndex = sourceIndex < destination
+                            ? min(destination - 1, model.outlineHeadings.count - 1)
+                            : min(destination, model.outlineHeadings.count - 1)
+                        guard model.outlineHeadings.indices.contains(destinationIndex),
+                              sourceIndex != destinationIndex
+                        else { return }
+                        let headings = model.outlineHeadings
+                        Task {
+                            await model.moveOutlineHeading(
+                                fromLine: headings[sourceIndex].line,
+                                toLine: headings[destinationIndex].line)
+                        }
                     }
                 }
             }
-            .padding(20)
-            .frame(maxWidth: .infinity, alignment: .leading)
+            .environment(\.editMode, $outlineEditMode)
+            .navigationTitle("Outline")
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) { EditButton() }
+            }
         }
+        .presentationDetents([.medium, .large])
     }
 
     // MARK: - The note
@@ -151,9 +247,11 @@ struct NoteDetailView: View {
             // answer: this view never parses Markdown, so the main actor is never the parser's
             // thread (see `OnyxModel.parseBody`). Until they arrive the pane keeps the previous
             // note's blocks or says quietly that it is working, instead of showing an empty body.
-            if model.blocksPath == document.path {
+            if model.blocksPath == document.path && model.blocksBody == document.body {
                 MarkdownBodyView(
+                    model: model,
                     blocks: model.blocks,
+                    chain: [document.path],
                     isResolved: { model.resolve($0) != nil },
                     open: { target in
                         if let resolved = model.resolve(target) { open(resolved) }
@@ -175,6 +273,8 @@ struct NoteDetailView: View {
         links(document)
         Divider()
         backlinks
+        Divider()
+        unlinkedMentions
     }
 
     // MARK: - Links
@@ -246,6 +346,114 @@ struct NoteDetailView: View {
                     Divider()
                 }
             }
+        }
+    }
+
+    // MARK: - Unlinked mentions
+
+    @ViewBuilder
+    private var unlinkedMentions: some View {
+        Text("Unlinked mentions").font(.headline)
+        if let message = model.unlinkedMentionsError {
+            Text("Unlinked mentions are unavailable: \(message)")
+                .font(.callout)
+                .foregroundStyle(.secondary)
+        } else if model.unlinkedMentionsLoading && model.unlinkedMentions.isEmpty {
+            HStack(spacing: 8) {
+                ProgressView()
+                Text("Looking for notes that mention this one\u{2026}")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+            }
+        } else if model.unlinkedMentions.isEmpty {
+            Text("No unlinked mentions found.")
+                .font(.callout)
+                .foregroundStyle(.secondary)
+        } else {
+            VStack(alignment: .leading, spacing: 0) {
+                ForEach(model.unlinkedMentions) { mention in
+                    Button {
+                        open(mention.source)
+                    } label: {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(mention.source.title)
+                                .font(.body)
+                                .lineLimit(1)
+                            Text("\(mention.source.kind) \u{00B7} mentions “\(mention.term)”")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    Divider()
+                }
+            }
+        }
+    }
+}
+
+private struct SlidePresentationView: View {
+    @ObservedObject var model: OnyxModel
+    @Environment(\.dismiss) private var dismiss
+    let notePath: String
+    let title: String
+    let slides: [String]
+    let open: (NoteSummary) -> Void
+
+    @State private var index = 0
+
+    private var slide: String { slides.indices.contains(index) ? slides[index] : "" }
+    private var blocks: [NoteBlock] {
+        NoteBlock.blocks(from: MarkdownKt.parseMarkdown(source: slide))
+    }
+
+    var body: some View {
+        NavigationStack {
+            VStack(spacing: 0) {
+                HStack {
+                    Button("Previous") { index = max(0, index - 1) }
+                        .disabled(index == 0)
+                    Spacer()
+                    Text("\(index + 1) / \(slides.count)")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    Button("Next") { index = min(slides.count - 1, index + 1) }
+                        .disabled(index >= slides.count - 1)
+                }
+                .padding(.horizontal, 20)
+                .padding(.vertical, 12)
+                Divider()
+                ScrollView {
+                    MarkdownBodyView(
+                        model: model,
+                        blocks: blocks,
+                        chain: [notePath],
+                        isResolved: { target in note(for: target) != nil },
+                        open: { target in
+                            guard let note = note(for: target) else { return }
+                            dismiss()
+                            open(note)
+                        })
+                    .padding(28)
+                }
+            }
+            .navigationTitle(title)
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Done") { dismiss() }
+                }
+            }
+        }
+    }
+
+    private func note(for target: String) -> NoteSummary? {
+        model.notes.first {
+            $0.title.localizedCaseInsensitiveCompare(target) == .orderedSame || $0.path == target
         }
     }
 }

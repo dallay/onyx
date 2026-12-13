@@ -11,7 +11,7 @@ import kotlin.test.assertTrue
 /**
  * The rules an embed span resolves by, before anything is drawn: what a target names in the open
  * vault — the engine's own stem rules, the tree and the listing as sources — how a resolved file
- * classifies between an inline image and an embed card, and whether a transclusion may be rendered
+ * classifies between an inline image, playable media and an embed card, and whether a transclusion may be rendered
  * inside the chain of notes already on the page.
  *
  * These are the pure halves of the embed feature; the drawing itself is the renderer's and is
@@ -111,7 +111,7 @@ class EmbedsJvmTest {
         entries: List<TreeEntry> = emptyList(),
     ): EmbedTarget? = resolveEmbedTarget(entries, notes, target)
 
-    // -- Classification: inline image or embed card -----------------------------------------
+    // -- Classification: inline image, playable media or embed card -------------------------
 
     @Test
     fun `an image extension draws inline`() {
@@ -125,11 +125,17 @@ class EmbedsJvmTest {
     }
 
     @Test
-    fun `anything that is not an image draws as an embed card`() {
-        assertEquals(EmbedFileClass.Card, embedFileClass("song.mp3"))
+    fun `audio and video extensions classify as playable media`() {
+        assertEquals(EmbedFileClass.Audio, embedFileClass("song.mp3"))
+        assertEquals(EmbedFileClass.Audio, embedFileClass("voice.WAV"))
+        assertEquals(EmbedFileClass.Video, embedFileClass("video.mp4"))
+        assertEquals(EmbedFileClass.Video, embedFileClass("video.MOV"))
+    }
+
+    @Test
+    fun `unsupported attachments draw as embed cards`() {
         assertEquals(EmbedFileClass.Card, embedFileClass("doc.pdf"))
         assertEquals(EmbedFileClass.Card, embedFileClass("drawing.svg"))
-        assertEquals(EmbedFileClass.Card, embedFileClass("video.mp4"))
         assertEquals(EmbedFileClass.Card, embedFileClass("no-extension"))
         assertEquals(EmbedFileClass.Card, embedFileClass("archive.tar.gz"))
     }

@@ -27,6 +27,59 @@ class GraphSceneTest {
     }
 
     @Test
+    fun `node radii and label offsets match the painter at every viewport scale`() {
+        val nodes = listOf(FOCUS, NEIGHBOUR.copy(position = GraphPoint(0.53f, 0.5f)))
+
+        for (scale in listOf(GRAPH_MIN_SCALE, 0.25f, 4f, GRAPH_MAX_SCALE)) {
+            val viewport = GraphViewport(scale = scale)
+            val scene = GraphScene().plot(nodes, GraphNodeLookup(nodes), emptyList(), FRAME, viewport, PANE, METRICS)
+
+            assertEquals(nodes.size, scene.nodeCount)
+            nodes.forEachIndexed { index, node ->
+                val at = FRAME.place(node.position, viewport)
+                val expectedRadius = if (node.focused) METRICS.focusRadius else METRICS.nodeRadius
+                val expectedLabel = titleRect(node, at, PANE, METRICS)
+
+                assertEquals(at.x, scene.nodeX[index])
+                assertEquals(at.y, scene.nodeY[index])
+                assertEquals(expectedRadius, scene.nodeRadius[index])
+                assertEquals(expectedLabel.left, scene.labelLeft[index])
+                assertEquals(expectedLabel.top, scene.labelTop[index])
+            }
+        }
+    }
+
+    @Test
+    fun `dot scale changes radii linearly`() {
+        val quarterScale = METRICS.withDotScale(0.25f)
+        val quadrupleScale = METRICS.withDotScale(4f)
+
+        assertEquals(METRICS.nodeRadius * 0.25f, quarterScale.nodeRadius)
+        assertEquals(METRICS.focusRadius * 0.25f, quarterScale.focusRadius)
+        assertEquals(METRICS.nodeRadius * 4f, quadrupleScale.nodeRadius)
+        assertEquals(METRICS.focusRadius * 4f, quadrupleScale.focusRadius)
+    }
+
+    @Test
+    fun `node-specific dot scales change plotted radii`() {
+        val nodes = listOf(FOCUS.copy(dotScale = 0.5f), NEIGHBOUR.copy(dotScale = 0.25f))
+
+        val scene = GraphScene().plot(nodes, GraphNodeLookup(nodes), emptyList(), FRAME, GraphViewport(), PANE, METRICS)
+
+        assertEquals(METRICS.focusRadius * 0.5f, scene.nodeRadius[0], 0.001f)
+        assertEquals(METRICS.nodeRadius * 0.25f, scene.nodeRadius[1], 0.001f)
+    }
+
+    @Test
+    fun `whole-vault dot scale compensates for zoom with its square root`() {
+        assertEquals(0.225f, zoomCompensatedDotScale(0.45f, 0.25f), 0.0001f)
+        assertEquals(0.45f, zoomCompensatedDotScale(0.45f, 1f), 0.0001f)
+        assertEquals(0.9f, zoomCompensatedDotScale(0.45f, 4f), 0.0001f)
+        assertEquals(0.45f * kotlin.math.sqrt(GRAPH_MIN_SCALE), zoomCompensatedDotScale(0.45f, GRAPH_MIN_SCALE), 0.0001f)
+        assertEquals(0.45f * kotlin.math.sqrt(GRAPH_MAX_SCALE), zoomCompensatedDotScale(0.45f, GRAPH_MAX_SCALE), 0.0001f)
+    }
+
+    @Test
     fun `a label is plotted exactly where the chip placement expects it`() {
         val scene = GraphScene().plot(NODES, LOOKUP, emptyList(), FRAME, GraphViewport(), PANE, METRICS)
 
@@ -122,6 +175,30 @@ class GraphSceneTest {
         val armA = GraphOffset(backX + side.x, backY + side.y)
         val armB = GraphOffset(backX - side.x, backY - side.y)
         assertEquals(2f * side.getDistance(), (armA - armB).getDistance(), 0.001f)
+    }
+
+    @Test
+    fun `edge arrow geometry keeps a constant visual stroke at every zoom`() {
+        val edge = GraphEdge(sourceId = "focus", targetId = "neighbour")
+        val expectedStroke = METRICS.hairline * GRAPH_EDGE_STROKE_DP
+
+        for (scale in listOf(0.25f, 4f)) {
+            val scene = GraphScene().plot(
+                NODES,
+                LOOKUP,
+                listOf(edge),
+                FRAME,
+                GraphViewport(scale = scale),
+                PANE,
+                METRICS,
+            )
+            val tip = GraphOffset(scene.arrowTipX[0], scene.arrowTipY[0])
+            val back = GraphOffset(scene.arrowBackX[0], scene.arrowBackY[0])
+            val side = GraphOffset(scene.arrowSideX[0], scene.arrowSideY[0])
+
+            assertEquals(expectedStroke * GRAPH_ARROW_LENGTH_STROKES, (tip - back).getDistance(), 0.001f)
+            assertEquals(expectedStroke * GRAPH_ARROW_WIDTH_STROKES, side.getDistance(), 0.001f)
+        }
     }
 
     @Test

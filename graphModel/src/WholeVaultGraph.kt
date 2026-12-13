@@ -2,6 +2,7 @@ package com.dallay.onyx.graphmodel
 
 import kotlin.math.cos
 import kotlin.math.sin
+import kotlin.math.sqrt
 
 /**
  * How many whole-vault graph nodes the picture draws at most.
@@ -32,6 +33,8 @@ data class VaultNote(
     val tags: List<String> = emptyList(),
     val type: VaultNodeType = VaultNodeType.Note,
     val id: String = path,
+    val createdAt: Long? = null,
+    val modifiedAt: Long? = null,
 )
 
 /** The kind of graph node, independent of the note's own frontmatter type. */
@@ -41,6 +44,20 @@ enum class VaultNodeType {
     Tag,
     Unresolved,
 }
+
+/** Paths returned by the engine for one query. */
+data class WholeVaultQueryMatches(
+    val query: String,
+    val paths: Set<String>,
+)
+
+/** An ordered, query-backed color and visibility rule for note paths. */
+data class WholeVaultColorGroup(
+    val id: String,
+    val query: String,
+    val color: String,
+    val visible: Boolean = true,
+)
 
 /** One relationship of the whole vault: two node indices and the predicate that names it. */
 data class VaultEdge(val source: Int, val target: Int, val predicate: String)
@@ -52,6 +69,7 @@ data class WholeVaultFilters(
     val showOrphans: Boolean = true,
     val showUnresolved: Boolean = false,
     val searchQuery: String = "",
+    val colorGroups: List<WholeVaultColorGroup> = emptyList(),
 )
 
 /**
@@ -77,7 +95,7 @@ data class VaultGraph(
 data class WholeVaultPicture(
     val nodes: List<GraphNode>,
     val edges: List<GraphEdge>,
-    /** The kinds on screen, ordered, so the legend and the palette agree on one sequence. */
+    /** The style keys on screen, ordered, so the legend and the palette agree on one sequence. */
     val kinds: List<String>,
     val totalNodes: Int,
     val totalEdges: Int,
@@ -96,6 +114,41 @@ data class WholeVaultPicture(
 
     /** Whether there is a picture at all. */
     val isEmpty: Boolean get() = nodes.isEmpty()
+}
+
+/** Note indices ordered for a timelapse, with undated notes after dated notes. */
+fun wholeVaultTimelapseNoteIndices(graph: VaultGraph): List<Int> = graph.nodes.indices
+    .filter { index -> graph.nodes[index].type == VaultNodeType.Note }
+    .sortedWith(
+        compareBy<Int> { index -> graph.nodes[index].timelapseTimestamp() == null }
+            .thenBy { index -> graph.nodes[index].timelapseTimestamp() ?: 0L }
+            .thenBy { index -> graph.nodes[index].path }
+            .thenBy { index -> index },
+    )
+
+/** Notes revealed per second for a graph with [numLinks] relationships. */
+fun wholeVaultTimelapseNotesPerSecond(numLinks: Int): Double =
+    (0.5 * sqrt(numLinks.coerceAtLeast(0).toDouble())).coerceIn(5.0, 100.0)
+
+/** How many notes to reveal at [elapsedMillis], bounded to the note count of [graph]. */
+fun wholeVaultTimelapseRevealCount(graph: VaultGraph, elapsedMillis: Long): Int {
+    val noteCount = graph.noteCount
+    if (elapsedMillis <= 0L || noteCount == 0) return 0
+
+    val revealCount = wholeVaultTimelapseNotesPerSecond(graph.edgeCount) * (elapsedMillis.toDouble() / 1_000.0)
+    return if (revealCount >= noteCount) noteCount else revealCount.toInt().coerceAtLeast(0)
+}
+
+/** The graph-list indices of the first [revealCount] notes in timelapse order. */
+fun wholeVaultTimelapseVisibleNoteIndices(graph: VaultGraph, revealCount: Int): Set<Int> =
+    wholeVaultTimelapseNoteIndices(graph)
+        .take(revealCount.coerceAtLeast(0))
+        .toSet()
+
+private fun VaultNote.timelapseTimestamp(): Long? = when {
+    createdAt == null -> modifiedAt
+    modifiedAt == null -> createdAt
+    else -> minOf(createdAt, modifiedAt)
 }
 
 /**
@@ -162,12 +215,18 @@ fun fittedPositions(
  * [positions] is `x, y` per note in [VaultGraph.nodes] order and is expected to be already fitted
  * into `0..1` (see [fittedPositions]); synthetic nodes are positioned beside their neighbors, and a
  * missing or short array places notes in the middle rather than throwing.
+ *
+ * [queryMatches] supplies engine results for search and color-group queries; absent search results
+ * use the literal path, title and tag filter. [visibleNoteIndices], when provided, limits notes to
+ * those graph-list indices and synthetic nodes to those connected to a visible note.
  */
 fun wholeVaultPicture(
     graph: VaultGraph,
     positions: FloatArray,
     cap: Int = WHOLE_VAULT_NODE_CAP,
     filters: WholeVaultFilters = WholeVaultFilters(),
+    queryMatches: List<WholeVaultQueryMatches> = emptyList(),
+    visibleNoteIndices: Set<Int>? = null,
 ): WholeVaultPicture {
     val drawable = cap.coerceAtLeast(0)
     val neighbors = Array(graph.nodes.size) { mutableListOf<Int>() }
@@ -177,8 +236,63 @@ fun wholeVaultPicture(
             neighbors[edge.target] += edge.source
         }
     }
+    val matchesByQuery = buildMap {
+        for (matches in queryMatches) {
+            val query = matches.query.trim()
+            if (query !in this) put(query, matches.paths)
+        }
+    }
     val query = filters.searchQuery.trim()
     val tagQuery = query.removePrefix("#")
+    val searchPaths = matchesByQuery[query]
+    val groupForNode = arrayOfNulls<WholeVaultColorGroup>(graph.nodes.size)
+    val visibleNoteCandidates = mutableSetOf<Int>()
+    for (index in graph.nodes.indices) {
+        val note = graph.nodes[index]
+        if (note.type != VaultNodeType.Note) continue
+
+        val matchesSearch = when {
+            query.isEmpty() -> true
+            searchPaths != null -> note.path in searchPaths
+            else -> note.path.contains(query, ignoreCase = true) ||
+                note.title.contains(query, ignoreCase = true) ||
+                (tagQuery.isNotEmpty() && note.tags.any { tag ->
+                    tag.trim().removePrefix("#").contains(tagQuery, ignoreCase = true)
+                })
+        }
+        val matchingGroup = filters.colorGroups.firstNotNullOfOrNull { group ->
+            val groupPaths = matchesByQuery[group.query.trim()] ?: return@firstNotNullOfOrNull null
+            group.takeIf { note.path in groupPaths }
+        }
+        groupForNode[index] = matchingGroup
+        if (
+            matchesSearch &&
+            matchingGroup?.visible != false &&
+            (visibleNoteIndices == null || index in visibleNoteIndices)
+        ) {
+            visibleNoteCandidates += index
+        }
+    }
+
+    val syntheticConnectedToVisibleNote = mutableSetOf<Int>()
+    if (visibleNoteIndices != null) {
+        for (edge in graph.edges) {
+            if (
+                edge.source in visibleNoteCandidates &&
+                edge.target in graph.nodes.indices &&
+                graph.nodes[edge.target].type != VaultNodeType.Note
+            ) {
+                syntheticConnectedToVisibleNote += edge.target
+            }
+            if (
+                edge.target in visibleNoteCandidates &&
+                edge.source in graph.nodes.indices &&
+                graph.nodes[edge.source].type != VaultNodeType.Note
+            ) {
+                syntheticConnectedToVisibleNote += edge.source
+            }
+        }
+    }
     val candidates = graph.nodes.indices.filter { index ->
         val note = graph.nodes[index]
         val typeVisible = when (note.type) {
@@ -187,13 +301,17 @@ fun wholeVaultPicture(
             VaultNodeType.Tag -> filters.showTags
             VaultNodeType.Unresolved -> filters.showUnresolved
         }
-        val matchesQuery = query.isEmpty() ||
-            note.path.contains(query, ignoreCase = true) ||
-            note.title.contains(query, ignoreCase = true) ||
-            (tagQuery.isNotEmpty() && note.tags.any { tag ->
-                tag.trim().removePrefix("#").contains(tagQuery, ignoreCase = true)
-            })
-        typeVisible && matchesQuery
+        val queryVisible = if (note.type == VaultNodeType.Note) {
+            index in visibleNoteCandidates
+        } else {
+            note.matchesQueryMetadata(query)
+        }
+        val timelineVisible = visibleNoteIndices == null || if (note.type == VaultNodeType.Note) {
+            index in visibleNoteCandidates
+        } else {
+            index in syntheticConnectedToVisibleNote
+        }
+        typeVisible && queryVisible && timelineVisible
     }
     val candidateSet = candidates.toHashSet()
     val degree = IntArray(graph.nodes.size)
@@ -217,7 +335,7 @@ fun wholeVaultPicture(
         nodes += GraphNode(
             id = note.id,
             label = note.title,
-            styleKey = note.kind,
+            styleKey = groupForNode[index]?.let { group -> "group:${group.color}" } ?: note.kind,
             position = GraphPoint(x, y),
             // A name is drawn away from the middle of the picture, where the pane still has room for
             // it: the canvas clamps every label inside the frame, and pointing outwards is what keeps
@@ -242,6 +360,29 @@ fun wholeVaultPicture(
         totalNodes = filteredNodes.size,
         totalEdges = filteredEdges.size,
     )
+}
+
+private fun VaultNote.matchesQueryMetadata(query: String): Boolean {
+    if (query.isEmpty()) return true
+    val pattern = when {
+        query.startsWith("line:") -> return false
+        query.startsWith("path:") -> query.removePrefix("path:").trim()
+        query.startsWith("tag:") -> query.removePrefix("tag:").trim().removePrefix("#")
+        query.startsWith("/") && query.endsWith("/") && query.length >= 2 -> {
+            val regex = try {
+                Regex(query.substring(1, query.lastIndex))
+            } catch (_: IllegalArgumentException) {
+                return false
+            }
+            return regex.containsMatchIn(path) || regex.containsMatchIn(title) ||
+                tags.any { tag -> regex.containsMatchIn(tag) }
+        }
+        else -> query.removePrefix("#")
+    }
+    if (pattern.isEmpty()) return false
+    return path.contains(pattern, ignoreCase = true) ||
+        title.contains(pattern, ignoreCase = true) ||
+        tags.any { tag -> tag.trim().removePrefix("#").contains(pattern, ignoreCase = true) }
 }
 
 /** Use the engine position for notes and a stable, offset average for nodes the engine does not lay out. */

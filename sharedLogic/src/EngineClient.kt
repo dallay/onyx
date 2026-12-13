@@ -101,6 +101,16 @@ class OnyxClient(private val transport: EngineTransport) : AutoCloseable {
         json.decodeFromJsonElement(NotesResult.serializer(), result)
     }
 
+    /** Searches the whole vault with advanced filters and returns relative paths, never note text. */
+    @Throws(EngineException::class)
+    fun graphQuery(queries: List<String>): GraphQueryResult = call("graph-query", buildJsonObject {
+        putJsonArray("queries") {
+            queries.forEach { add(it) }
+        }
+    }) { result ->
+        json.decodeFromJsonElement(GraphQueryResult.serializer(), result)
+    }
+
     /** The note with its original Markdown and the `[[...]]` destinations of its body. */
     @Throws(EngineException::class)
     fun show(note: String): ShowResult = call("show", buildJsonObject {
@@ -230,6 +240,20 @@ class OnyxClient(private val transport: EngineTransport) : AutoCloseable {
     fun setTextProperty(note: String, key: String, value: String): ShowResult =
         setProperties(note, listOf(PropertyOperation.Set(key, JsonPrimitive(value))))
 
+    /** Sets one property as a boolean and answers the note as it now reads. */
+    @Throws(EngineException::class)
+    fun setBooleanProperty(note: String, key: String, value: Boolean): ShowResult =
+        setProperty(note, key, JsonPrimitive(value))
+
+    /** Sets the vault-level starred state without changing the note's frontmatter. */
+    @Throws(EngineException::class)
+    fun setStarred(note: String, starred: Boolean): ShowResult = call("set-starred", buildJsonObject {
+        put("note", note)
+        put("starred", starred)
+    }) { result ->
+        json.decodeFromJsonElement(ShowResult.serializer(), result)
+    }
+
     /**
      * Creates a note with [title], an optional [type], optional [tags] and an optional [body].
      *
@@ -257,6 +281,15 @@ class OnyxClient(private val transport: EngineTransport) : AutoCloseable {
         type?.let { put("type", it) }
         if (tags.isNotEmpty()) putJsonArray("tags") { tags.forEach { add(it) } }
         body?.let { put("body", it) }
+    }) { result ->
+        json.decodeFromJsonElement(ShowResult.serializer(), result)
+    }
+
+    /** Creates a ZK note with an atomically unique title suffix and answers the created note. */
+    @Throws(EngineException::class)
+    fun createZettel(prefix: String, body: String = ""): ShowResult = call("create-zettel", buildJsonObject {
+        put("prefix", prefix)
+        put("body", body)
     }) { result ->
         json.decodeFromJsonElement(ShowResult.serializer(), result)
     }
@@ -317,6 +350,92 @@ class OnyxClient(private val transport: EngineTransport) : AutoCloseable {
         json.decodeFromJsonElement(TreeResult.serializer(), result)
     }
 
+    /** The vault's template folder and date/time formats. */
+    @Throws(EngineException::class)
+    fun templatesConfig(): TemplatesConfig = call("templates-config", buildJsonObject {}) { result ->
+        json.decodeFromJsonElement(TemplatesConfig.serializer(), result)
+    }
+
+    /** Saves the vault's template folder and date/time formats. */
+    @Throws(EngineException::class)
+    fun setTemplatesConfig(config: TemplatesConfig): TemplatesConfig = call(
+        "set-templates-config",
+        templatesConfigPayload(config),
+    ) { result ->
+        json.decodeFromJsonElement(TemplatesConfig.serializer(), result)
+    }
+
+    /** Markdown template paths relative to the notes root, in deterministic order. */
+    @Throws(EngineException::class)
+    fun templates(): TemplatesResult = call("templates", buildJsonObject {}) { result ->
+        json.decodeFromJsonElement(TemplatesResult.serializer(), result)
+    }
+
+    /** Reads the original Markdown of the selected template at its vault-relative [path]. */
+    @Throws(EngineException::class)
+    fun readTemplate(path: String): TemplateResult = call("read-template", buildJsonObject {
+        put("path", path)
+    }) { result ->
+        json.decodeFromJsonElement(TemplateResult.serializer(), result)
+    }
+
+    /** The current vault's Daily Notes destination, date format, and optional template. */
+    @Throws(EngineException::class)
+    fun dailyNotesConfig(): DailyNotesConfig = call("daily-notes-config", buildJsonObject {}) { result ->
+        json.decodeFromJsonElement(DailyNotesConfig.serializer(), result)
+    }
+
+    /** Saves the Daily Notes settings for the current vault. */
+    @Throws(EngineException::class)
+    fun setDailyNotesConfig(config: DailyNotesConfig): DailyNotesConfig = call(
+        "set-daily-notes-config",
+        dailyNotesConfigPayload(config),
+    ) { result ->
+        json.decodeFromJsonElement(DailyNotesConfig.serializer(), result)
+    }
+
+    /** The current vault's Zettelkasten ID format and optional template path. */
+    @Throws(EngineException::class)
+    fun zkPrefixerConfig(): ZkPrefixerConfig = call("zk-prefixer-config", buildJsonObject {}) { result ->
+        json.decodeFromJsonElement(ZkPrefixerConfig.serializer(), result)
+    }
+
+    /** Saves the Zettelkasten ID format and optional template path for this vault. */
+    @Throws(EngineException::class)
+    fun setZkPrefixerConfig(config: ZkPrefixerConfig): ZkPrefixerConfig = call(
+        "set-zk-prefixer-config",
+        zkPrefixerConfigPayload(config),
+    ) { result ->
+        json.decodeFromJsonElement(ZkPrefixerConfig.serializer(), result)
+    }
+
+    /** Opens today's note at [datePath], creating it with [body] only when absent. */
+    @Throws(EngineException::class)
+    fun dailyNote(title: String, body: String, datePath: String = title): ShowResult = call("daily-note", buildJsonObject {
+        put("title", title)
+        put("date_path", datePath)
+        put("body", body)
+    }) { result ->
+        json.decodeFromJsonElement(ShowResult.serializer(), result)
+    }
+
+    private fun templatesConfigPayload(config: TemplatesConfig): JsonObject = buildJsonObject {
+        put("folder", config.folder)
+        put("date_format", config.dateFormat)
+        put("time_format", config.timeFormat)
+    }
+
+    private fun dailyNotesConfigPayload(config: DailyNotesConfig): JsonObject = buildJsonObject {
+        put("folder", config.folder)
+        put("date_format", config.dateFormat)
+        put("template", config.template)
+    }
+
+    private fun zkPrefixerConfigPayload(config: ZkPrefixerConfig): JsonObject = buildJsonObject {
+        put("format", config.format)
+        put("template", config.template)
+    }
+
     /**
      * Creates an empty note at [path] — creating the folders it needs on the way — and answers with
      * the file as it now reads, in the same shape [show] returns.
@@ -347,6 +466,16 @@ class OnyxClient(private val transport: EngineTransport) : AutoCloseable {
     }) { result ->
         json.decodeFromJsonElement(NewFolderResult.serializer(), result)
     }
+
+    /** Copies `.md` files from [source] into [destination] without replacing existing vault paths. */
+    @Throws(EngineException::class)
+    fun importMarkdown(source: String, destination: String = ""): ImportMarkdownResult =
+        call("import-markdown", buildJsonObject {
+            put("source", source)
+            put("destination", destination)
+        }) { result ->
+            json.decodeFromJsonElement(ImportMarkdownResult.serializer(), result)
+        }
 
     /**
      * Moves the note or folder at [path] — with everything under it — to [newPath], the way
@@ -410,12 +539,35 @@ class OnyxClient(private val transport: EngineTransport) : AutoCloseable {
         json.decodeFromJsonElement(GraphResult.serializer(), result)
     }
 
+    /** A note-centred breadth-first graph with independent direction and internal-link options. */
+    @Throws(EngineException::class)
+    fun localGraph(
+        note: String,
+        options: LocalGraphOptions = LocalGraphOptions(),
+    ): LocalGraphResult = call("local-graph", buildJsonObject {
+        put("note", note)
+        put("depth", options.depth)
+        put("outgoing", options.outgoing)
+        put("backlinks", options.backlinks)
+        put("internal_links", options.internalLinks)
+    }) { result ->
+        json.decodeFromJsonElement(LocalGraphResult.serializer(), result)
+    }
+
     /** The notes whose relationships point at [note]. */
     @Throws(EngineException::class)
     fun backlinks(note: String): BacklinksResult = call("backlinks", buildJsonObject {
         put("note", note)
     }) { result ->
         json.decodeFromJsonElement(BacklinksResult.serializer(), result)
+    }
+
+    /** Notes whose prose mentions [note]'s title or aliases without a wikilink. */
+    @Throws(EngineException::class)
+    fun unlinkedMentions(note: String): UnlinkedMentionsResult = call("unlinked-mentions", buildJsonObject {
+        put("note", note)
+    }) { result ->
+        json.decodeFromJsonElement(UnlinkedMentionsResult.serializer(), result)
     }
 
     /**

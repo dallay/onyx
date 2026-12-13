@@ -9,6 +9,7 @@ import kotlinx.coroutines.SupervisorJob
 import java.nio.file.Path
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFalse
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
@@ -49,6 +50,11 @@ class SharedScreenHostTest {
 
         assertTrue(!android.canChooseFolders)
         assertEquals("Onyx keeps this vault in the app's own storage.", android.folderPickingLimitation)
+    }
+
+    @Test
+    fun aHostWithoutAnEmbeddedPlayerKeepsMediaOnTheExternalOpenPath() {
+        assertFalse(FakeHost().supportsEmbeddedMediaPlayback)
     }
 
     @Test

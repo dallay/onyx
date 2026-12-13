@@ -465,7 +465,7 @@ mod tests {
         );
         assert_eq!(
             exchange(session, r#"{"id":"dos","cmd":"show","note":"B"}"#),
-            r#"{"id":"dos","ok":true,"result":{"id":null,"title":"B","kind":"Note","path":"b.md","tags":[],"source":"---\ntitle: B\n---\n\nB.\n","links":[],"frontmatter":{"title":"B"},"warnings":[]}}"#
+            r#"{"id":"dos","ok":true,"result":{"id":null,"title":"B","kind":"Note","path":"b.md","tags":[],"starred":false,"source":"---\ntitle: B\n---\n\nB.\n","links":[],"frontmatter":{"title":"B"},"warnings":[]}}"#
         );
         unsafe { onyx_session_close(session) };
     }
@@ -483,7 +483,7 @@ mod tests {
         let session = open(dir.path(), ".");
         assert_eq!(
             exchange(session, r#"{"id":1,"cmd":"show","note":"Alpine"}"#),
-            r#"{"id":1,"ok":true,"result":{"id":null,"title":"Alpine","kind":"Note","path":"note.md","tags":[],"source":"---\ntitle: Alpine\nstatus: active\nauthor: Alguien\n---\n\nCuerpo.\n","links":[],"frontmatter":{"author":"Alguien","status":"active","title":"Alpine"},"warnings":[]}}"#,
+            r#"{"id":1,"ok":true,"result":{"id":null,"title":"Alpine","kind":"Note","path":"note.md","tags":[],"starred":false,"source":"---\ntitle: Alpine\nstatus: active\nauthor: Alguien\n---\n\nCuerpo.\n","links":[],"frontmatter":{"author":"Alguien","status":"active","title":"Alpine"},"warnings":[]}}"#,
             "a key the engine does not model must reach the host inside `frontmatter`"
         );
         unsafe { onyx_session_close(session) };

@@ -12,6 +12,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.material3.Checkbox
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.remember
@@ -20,6 +21,8 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.lerp
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 import com.dallay.onyx.engine.NoteRef
 import com.dallay.onyx.graphcanvas.GraphCanvas
@@ -31,6 +34,7 @@ import com.dallay.onyx.graphmodel.GraphNode
 import com.dallay.onyx.graphmodel.GraphPoint
 import com.dallay.onyx.graphmodel.LocalGraphNode
 import com.dallay.onyx.graphmodel.LocalNoteGraph
+import com.dallay.onyx.graphmodel.localGraphWeightScale
 
 /**
  * The note pane's graph: the selected note in the middle, the notes it links to and the notes that
@@ -71,14 +75,14 @@ internal fun NoteGraphPane(state: OnyxDesktopState, modifier: Modifier) {
                 else "There is no graph to draw for ${target.title}.",
             )
 
-            else -> GraphBody(graph = graph, onOpenNote = state::select)
+            else -> GraphBody(graph = graph, state = state)
         }
     }
 }
 
 /** Everything the graph view needs: its toolbar, what it has to say, and the drawing itself. */
 @Composable
-private fun GraphBody(graph: LocalNoteGraph, onOpenNote: (NoteRef) -> Unit) {
+private fun GraphBody(graph: LocalNoteGraph, state: OnyxDesktopState) {
     // A re-centre is a new note in the middle, so the view the old picture was panned to is not the
     // view of the new one: keying on the focus puts both back to the framing the layout chose.
     val view = remember(graph.focusKey) { GraphCanvasState() }
@@ -89,13 +93,13 @@ private fun GraphBody(graph: LocalNoteGraph, onOpenNote: (NoteRef) -> Unit) {
     }
     val nodesByKey = remember(graph) { graph.nodes.associateBy { node -> node.key } }
     Column(Modifier.fillMaxSize()) {
+        GraphToolbar(graph = graph, state = state, view = view)
         if (!graph.hasNeighbours) {
-            // Nothing to frame and nothing to zoom: a note with no relationships gets its sentence
-            // and no controls, rather than a legend and a reset button for a picture that is not there.
+            // Keep the query controls available so the reader can change direction or depth even
+            // when the current options produce no neighbours.
             GraphEmptyState(graph)
             return@Column
         }
-        GraphToolbar(graph = graph, view = view)
         if (graph.truncated) CapNotice(graph)
         GraphCanvas(
             nodes = nodes,
@@ -109,7 +113,7 @@ private fun GraphBody(graph: LocalNoteGraph, onOpenNote: (NoteRef) -> Unit) {
                 if (node.placeholder) "${node.label}, not in this vault" else "Open ${node.label}"
             },
             onNodeActivate = { node ->
-                nodesByKey[node.id]?.takeIf { it -> !it.unknown }?.let { it -> onOpenNote(it.note) }
+                nodesByKey[node.id]?.takeIf { it -> !it.unknown }?.let { it -> state.select(it.note) }
             },
         )
     }
@@ -126,46 +130,98 @@ private fun GraphBody(graph: LocalNoteGraph, onOpenNote: (NoteRef) -> Unit) {
  */
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun GraphToolbar(graph: LocalNoteGraph, view: GraphCanvasState) {
+private fun GraphToolbar(graph: LocalNoteGraph, state: OnyxDesktopState, view: GraphCanvasState) {
     val colors = Onyx.colors
     val palette = remember(colors) { graphKindColors(colors) }
-    Row(
+    val options = state.localGraphOptions
+    Column(
         modifier = Modifier.fillMaxWidth().padding(horizontal = Onyx.space.xxl, vertical = Onyx.space.md),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(Onyx.space.md),
+        verticalArrangement = Arrangement.spacedBy(Onyx.space.xs),
     ) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(Onyx.space.md),
+        ) {
+            FlowRow(
+                modifier = Modifier.weight(1f),
+                horizontalArrangement = Arrangement.spacedBy(Onyx.space.md),
+                verticalArrangement = Arrangement.spacedBy(Onyx.space.xs),
+            ) {
+                graph.kinds.forEach { kind ->
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(Onyx.space.xs),
+                    ) {
+                        Box(
+                            Modifier
+                                .size(8.dp)
+                                .clip(CircleShape)
+                                .background(graphKindColor(kind, graph.kinds, palette)),
+                        )
+                        Text(
+                            text = kind,
+                            style = Onyx.type.badge,
+                            color = colors.textSecondary,
+                            maxLines = 1,
+                        )
+                    }
+                }
+            }
+            OnyxGlyphButton(description = "Zoom out of the graph", onClick = { view.zoom(1f / GRAPH_ZOOM_STEP) }) { tint ->
+                Text(text = "−", style = Onyx.type.button, color = tint)
+            }
+            OnyxGlyphButton(description = "Zoom into the graph", onClick = { view.zoom(GRAPH_ZOOM_STEP) }) { tint ->
+                Text(text = "+", style = Onyx.type.button, color = tint)
+            }
+            OnyxSecondaryButton(label = "Reset view", onClick = view::reset, enabled = view.isMoved)
+        }
         FlowRow(
-            modifier = Modifier.weight(1f),
             horizontalArrangement = Arrangement.spacedBy(Onyx.space.md),
             verticalArrangement = Arrangement.spacedBy(Onyx.space.xs),
         ) {
-            graph.kinds.forEach { kind ->
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(Onyx.space.xs),
-                ) {
-                    Box(
-                        Modifier
-                            .size(8.dp)
-                            .clip(CircleShape)
-                            .background(graphKindColor(kind, graph.kinds, palette)),
-                    )
-                    Text(
-                        text = kind,
-                        style = Onyx.type.badge,
-                        color = colors.textSecondary,
-                        maxLines = 1,
-                    )
-                }
+            OnyxGlyphButton(
+                description = "Decrease local graph depth",
+                onClick = { state.updateLocalGraphOptions(options.copy(depth = options.depth - 1)) },
+                enabled = options.depth > 1,
+            ) { tint -> Text(text = "−", style = Onyx.type.button, color = tint) }
+            Text(
+                text = "Depth ${options.depth}",
+                modifier = Modifier.semantics { contentDescription = "Local graph depth ${options.depth} of 5" },
+                style = Onyx.type.caption,
+                color = colors.textSecondary,
+            )
+            OnyxGlyphButton(
+                description = "Increase local graph depth",
+                onClick = { state.updateLocalGraphOptions(options.copy(depth = options.depth + 1)) },
+                enabled = options.depth < 5,
+            ) { tint -> Text(text = "+", style = Onyx.type.button, color = tint) }
+            LocalGraphOptionToggle("Outgoing", "Follow links from this note", options.outgoing) { checked ->
+                state.updateLocalGraphOptions(options.copy(outgoing = checked))
+            }
+            LocalGraphOptionToggle("Backlinks", "Follow links to this note", options.backlinks) { checked ->
+                state.updateLocalGraphOptions(options.copy(backlinks = checked))
+            }
+            LocalGraphOptionToggle("Internal links", "Show links between reached notes", options.internalLinks) { checked ->
+                state.updateLocalGraphOptions(options.copy(internalLinks = checked))
             }
         }
-        OnyxGlyphButton(description = "Zoom out of the graph", onClick = { view.zoom(1f / GRAPH_ZOOM_STEP) }) { tint ->
-            Text(text = "−", style = Onyx.type.button, color = tint)
-        }
-        OnyxGlyphButton(description = "Zoom into the graph", onClick = { view.zoom(GRAPH_ZOOM_STEP) }) { tint ->
-            Text(text = "+", style = Onyx.type.button, color = tint)
-        }
-        OnyxSecondaryButton(label = "Reset view", onClick = view::reset, enabled = view.isMoved)
+    }
+}
+
+@Composable
+private fun LocalGraphOptionToggle(
+    label: String,
+    description: String,
+    checked: Boolean,
+    onCheckedChange: (Boolean) -> Unit,
+) {
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        Checkbox(
+            checked = checked,
+            onCheckedChange = onCheckedChange,
+            modifier = Modifier.semantics { contentDescription = description },
+        )
+        Text(text = label, style = Onyx.type.caption, color = Onyx.colors.textSecondary)
     }
 }
 
@@ -214,6 +270,7 @@ private fun LocalGraphNode.toGraphNode(): GraphNode = GraphNode(
     labelSide = labelSide,
     focused = focused,
     placeholder = unknown,
+    dotScale = localGraphWeightScale(weight),
     detail = if (unknown) {
         "${note.kind} · not in this vault"
     } else {

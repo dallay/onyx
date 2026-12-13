@@ -42,6 +42,8 @@ data class GraphNode(
     val placeholder: Boolean = false,
     /** A second line for the hover card — whatever the caller wants to say about the node. */
     val detail: String? = null,
+    /** A multiplier for this node's dot radius, independent of the graph's zoom. */
+    val dotScale: Float = 1f,
 )
 
 /**

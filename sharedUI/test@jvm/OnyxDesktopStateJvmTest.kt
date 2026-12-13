@@ -4,6 +4,7 @@ import com.dallay.onyx.engine.Backlink
 import com.dallay.onyx.engine.EngineException
 import com.dallay.onyx.engine.EngineTransport
 import com.dallay.onyx.engine.EngineTransportException
+import com.dallay.onyx.engine.LocalGraphOptions
 import com.dallay.onyx.engine.NoteProperty
 import com.dallay.onyx.engine.NotePropertyValue
 import com.dallay.onyx.engine.NoteRef
@@ -95,7 +96,7 @@ class OnyxDesktopStateJvmTest {
         state.select(ALPINE)
         awaitIdle(state)
 
-        assertEquals(listOf("list", "tree", "show", "backlinks"), transport.commands)
+        assertEquals(listOf("list", "tree", "show", "backlinks", "unlinked-mentions"), transport.commands)
         assertEquals(ALPINE, state.selected)
         assertEquals(FRONTMATTER + "\nBody text.\n", state.note?.source)
         assertEquals("Body text.\n", noteBody(state.note?.source.orEmpty()))
@@ -118,6 +119,48 @@ class OnyxDesktopStateJvmTest {
 
         assertEquals(listOf(Backlink(BOREAL, "LINKS")), state.backlinks)
         assertNull(state.backlinksError)
+    }
+
+    @Test
+    fun `the selected note loads unlinked mentions separately from backlinks`() {
+        val transport = ScriptedTransport()
+        transport.results["list"] = notesPayload(ALPINE, BOREAL)
+        transport.results["show"] = shownPayload(source = FRONTMATTER + "\nBody text.\n")
+        transport.results["backlinks"] = backlinksPayload(BOREAL)
+        transport.results["unlinked-mentions"] = unlinkedMentionsPayload(BOREAL to "Alpine")
+        val state = state(transport, newVaultDir())
+
+        state.openVault()
+        awaitIdle(state)
+        state.select(ALPINE)
+        awaitIdle(state)
+
+        assertEquals("unlinked-mentions", transport.commands.last())
+        assertEquals(listOf("boreal.md"), state.unlinkedMentions.map { it.source.path })
+        assertEquals(listOf("Alpine"), state.unlinkedMentions.map { it.term })
+        assertEquals(listOf(Backlink(BOREAL, "LINKS")), state.backlinks)
+        assertNull(state.unlinkedMentionsError)
+        assertFalse(state.unlinkedMentionsBusy)
+    }
+
+    @Test
+    fun `an unlinked mentions failure does not hide backlinks`() {
+        val transport = ScriptedTransport()
+        transport.results["list"] = notesPayload(ALPINE, BOREAL)
+        transport.results["show"] = shownPayload(source = FRONTMATTER + "\nBody text.\n")
+        transport.results["backlinks"] = backlinksPayload(BOREAL)
+        transport.rejected["unlinked-mentions"] = "Scan unavailable"
+        val state = state(transport, newVaultDir())
+
+        state.openVault()
+        awaitIdle(state)
+        state.select(ALPINE)
+        awaitIdle(state)
+
+        assertEquals(listOf(Backlink(BOREAL, "LINKS")), state.backlinks)
+        assertNull(state.backlinksError)
+        assertEquals("The engine rejected unlinked-mentions: Scan unavailable", state.unlinkedMentionsError)
+        assertFalse(state.unlinkedMentionsBusy)
     }
 
     @Test
@@ -182,14 +225,20 @@ class OnyxDesktopStateJvmTest {
         awaitIdle(state)
         state.select(ALPINE)
         awaitIdle(state)
-        assertEquals(listOf("list", "tree", "show", "backlinks"), transport.commands)
+        assertEquals(listOf("list", "tree", "show", "backlinks", "unlinked-mentions"), transport.commands)
 
         // The file changed on disk, so the same query has a different answer.
         transport.results["show"] = shownPayload(source = FRONTMATTER + "\nA new body, written outside the app.\n")
         state.select(ALPINE)
         awaitIdle(state)
 
-        assertEquals(listOf("list", "tree", "show", "backlinks", "show", "backlinks"), transport.commands)
+        assertEquals(
+            listOf(
+                "list", "tree", "show", "backlinks", "unlinked-mentions",
+                "show", "backlinks", "unlinked-mentions",
+            ),
+            transport.commands,
+        )
         assertEquals("A new body, written outside the app.\n", noteBody(state.note?.source.orEmpty()))
         assertEquals(ALPINE, state.selected)
     }
@@ -214,7 +263,10 @@ class OnyxDesktopStateJvmTest {
         awaitIdle(state)
 
         assertEquals(
-            listOf("list", "tree", "show", "backlinks", "list", "tree", "show", "backlinks"),
+            listOf(
+                "list", "tree", "show", "backlinks", "unlinked-mentions",
+                "list", "tree", "show", "backlinks", "unlinked-mentions",
+            ),
             transport.commands,
         )
         assertEquals(listOf(ALPINE, BOREAL), state.notes)
@@ -257,7 +309,7 @@ class OnyxDesktopStateJvmTest {
         assertFalse(state.draft.contains("---"), state.draft)
         assertFalse(state.draft.contains("id: alpine"), state.draft)
         // Seeding is local: no request is sent to open the editor.
-        assertEquals(listOf("list", "tree", "show", "backlinks"), transport.commands)
+        assertEquals(listOf("list", "tree", "show", "backlinks", "unlinked-mentions"), transport.commands)
     }
 
     @Test
@@ -279,7 +331,7 @@ class OnyxDesktopStateJvmTest {
         assertFalse(state.editing)
         assertEquals("", state.draft)
         assertEquals(FRONTMATTER + "\nBody text.\n", state.note?.source)
-        assertEquals(listOf("list", "tree", "show", "backlinks"), transport.commands)
+        assertEquals(listOf("list", "tree", "show", "backlinks", "unlinked-mentions"), transport.commands)
         assertNull(state.error)
     }
 
@@ -301,7 +353,10 @@ class OnyxDesktopStateJvmTest {
         state.save()
         awaitIdle(state)
 
-        assertEquals(listOf("list", "tree", "show", "backlinks", "set-body"), transport.commands)
+        assertEquals(
+            listOf("list", "tree", "show", "backlinks", "unlinked-mentions", "set-body"),
+            transport.commands,
+        )
         val request = transport.sent.last()
         assertEquals("Alpine", request.getValue("note").jsonPrimitive.content)
         assertEquals("Saved body.\n", request.getValue("body").jsonPrimitive.content)
@@ -358,7 +413,7 @@ class OnyxDesktopStateJvmTest {
         assertTrue(state.editing)
         assertEquals("Half-written body.\n", state.draft)
         // Nothing was asked of the engine, so the file behind the editor did not move on.
-        assertEquals(listOf("list", "tree", "show", "backlinks"), transport.commands)
+        assertEquals(listOf("list", "tree", "show", "backlinks", "unlinked-mentions"), transport.commands)
     }
 
     @Test
@@ -404,7 +459,7 @@ class OnyxDesktopStateJvmTest {
         assertTrue(state.editing)
         assertEquals("Half-written body.\n", state.draft)
         assertEquals("Save or cancel the body of Alpine before opening another vault.", state.error)
-        assertEquals(listOf("list", "tree", "show", "backlinks"), transport.commands)
+        assertEquals(listOf("list", "tree", "show", "backlinks", "unlinked-mentions"), transport.commands)
     }
 
     @Test
@@ -878,7 +933,9 @@ class OnyxDesktopStateJvmTest {
         assertEquals(0, state.activeTabIndex)
         assertEquals(
             listOf(
-                "list", "tree", "show", "backlinks", "show", "backlinks", "show", "backlinks",
+                "list", "tree", "show", "backlinks", "unlinked-mentions",
+                "show", "backlinks", "unlinked-mentions",
+                "show", "backlinks", "unlinked-mentions",
             ),
             transport.commands,
         )
@@ -1757,10 +1814,14 @@ class OnyxDesktopStateJvmTest {
         transport.results["list"] = notesPayload(ALPINE, BOREAL)
         transport.results["show"] = shownPayload(source = FRONTMATTER + "\nSee [[Boreal]].\n")
         transport.results["backlinks"] = backlinksPayload()
-        transport.results["graph"] = graphPayload(
-            edgePayload(ALPINE, "LINKS", BOREAL),
-            // The same relationship the body already publishes: the graph must not count it twice.
-            edgePayload(ALPINE, "links", BOREAL),
+        transport.results["local-graph"] = localGraphPayload(
+            localGraphNodePayload(ALPINE, hop = 0, weight = 30f),
+            localGraphNodePayload(BOREAL, hop = 1, weight = 0f),
+            edges = listOf(
+                edgePayload(ALPINE, "LINKS", BOREAL),
+                // The same relationship the body already publishes: the graph must not count it twice.
+                edgePayload(ALPINE, "links", BOREAL),
+            ),
         )
         val state = state(transport, newVaultDir())
 
@@ -1775,19 +1836,77 @@ class OnyxDesktopStateJvmTest {
         // The note itself is untouched: the graph replaces the pane's view, not its content.
         assertEquals(ALPINE, state.selected)
         assertEquals(FRONTMATTER + "\nSee [[Boreal]].\n", state.note?.source)
-        assertTrue("graph" in transport.commands, "the pane asked the engine for a graph")
-        val request = lastGraphRequest(transport)
+        assertTrue("local-graph" in transport.commands, "the pane asked the engine for a local graph")
+        val request = lastLocalGraphRequest(transport)
         assertEquals("Alpine", request.getValue("note").jsonPrimitive.content)
-        assertEquals(
-            "both",
-            request.getValue("direction").jsonPrimitive.content,
-            "the neighbourhood is asked for in both directions and never for the whole vault",
-        )
+        assertEquals("1", request.getValue("depth").jsonPrimitive.content)
         val graph = assertNotNull(state.graph)
         assertEquals(listOf("Alpine", "Boreal"), graph.nodes.map { it.note.title })
+        assertEquals(listOf(30f, 0f), graph.nodes.map { it.weight })
         assertEquals(1, graph.neighbourCount)
         assertEquals(1, graph.edges.size)
         assertNull(state.graphError)
+    }
+
+    @Test
+    fun `the local graph state requests default bfs options in one query`() {
+        val transport = ScriptedTransport()
+        transport.results["list"] = notesPayload(ALPINE, BOREAL)
+        transport.results["show"] = shownPayload(source = FRONTMATTER + "\nBody text.\n")
+        transport.results["backlinks"] = backlinksPayload()
+        transport.results["local-graph"] = localGraphPayload(
+            localGraphNodePayload(ALPINE, hop = 0, weight = 30f),
+            localGraphNodePayload(BOREAL, hop = 1, weight = 0f),
+            edges = listOf(edgePayload(ALPINE, "LINKS", BOREAL)),
+        )
+        val state = state(transport, newVaultDir())
+
+        state.openVault()
+        awaitIdle(state)
+        state.select(ALPINE)
+        awaitIdle(state)
+        state.showGraph()
+        awaitGraph(state)
+
+        val request = transport.sent.single {
+            it.getValue("cmd").jsonPrimitive.content == "local-graph"
+        }
+        assertEquals("Alpine", request.getValue("note").jsonPrimitive.content)
+        assertEquals("1", request.getValue("depth").jsonPrimitive.content)
+        assertEquals("true", request.getValue("outgoing").jsonPrimitive.content)
+        assertEquals("true", request.getValue("backlinks").jsonPrimitive.content)
+        assertEquals("false", request.getValue("internal_links").jsonPrimitive.content)
+        assertNull(state.graphError)
+    }
+
+    @Test
+    fun `the local graph state forwards custom depth and direction options`() {
+        val transport = ScriptedTransport()
+        transport.results["list"] = notesPayload(ALPINE)
+        transport.results["show"] = shownPayload(source = FRONTMATTER + "\nBody text.\n")
+        transport.results["backlinks"] = backlinksPayload()
+        transport.results["local-graph"] = localGraphPayload(
+            localGraphNodePayload(ALPINE, hop = 0, weight = 30f),
+        )
+        val state = state(transport, newVaultDir())
+        state.updateLocalGraphOptions(
+            LocalGraphOptions(depth = 3, outgoing = false, backlinks = true, internalLinks = true),
+        )
+
+        state.openVault()
+        awaitIdle(state)
+        state.select(ALPINE)
+        awaitIdle(state)
+        state.showGraph()
+        awaitGraph(state)
+
+        val request = transport.sent.single {
+            it.getValue("cmd").jsonPrimitive.content == "local-graph"
+        }
+        assertEquals("3", request.getValue("depth").jsonPrimitive.content)
+        assertEquals("false", request.getValue("outgoing").jsonPrimitive.content)
+        assertEquals("true", request.getValue("backlinks").jsonPrimitive.content)
+        assertEquals("true", request.getValue("internal_links").jsonPrimitive.content)
     }
 
     @Test
@@ -1796,7 +1915,11 @@ class OnyxDesktopStateJvmTest {
         transport.results["list"] = notesPayload(ALPINE, BOREAL)
         transport.results["show"] = shownPayload(source = FRONTMATTER + "\nBody text.\n")
         transport.results["backlinks"] = backlinksPayload()
-        transport.results["graph"] = graphPayload(edgePayload(ALPINE, "LINKS", BOREAL))
+        transport.results["local-graph"] = localGraphPayload(
+            localGraphNodePayload(ALPINE, hop = 0, weight = 30f),
+            localGraphNodePayload(BOREAL, hop = 1, weight = 0f),
+            edges = listOf(edgePayload(ALPINE, "LINKS", BOREAL)),
+        )
         val state = state(transport, newVaultDir())
         state.openVault()
         awaitIdle(state)
@@ -1806,13 +1929,17 @@ class OnyxDesktopStateJvmTest {
         awaitGraph(state)
 
         // A second answer for the note that is now in the middle, as the engine would give it.
-        transport.results["graph"] = graphPayload(edgePayload(ALPINE, "LINKS", BOREAL))
+        transport.results["local-graph"] = localGraphPayload(
+            localGraphNodePayload(BOREAL, hop = 0, weight = 30f),
+            localGraphNodePayload(ALPINE, hop = 1, weight = 0f),
+            edges = listOf(edgePayload(ALPINE, "LINKS", BOREAL)),
+        )
         state.select(BOREAL)
         awaitIdle(state)
         awaitGraph(state)
 
         assertEquals(BOREAL, state.selected)
-        assertEquals("Boreal", lastGraphRequest(transport).getValue("note").jsonPrimitive.content)
+        assertEquals("Boreal", lastLocalGraphRequest(transport).getValue("note").jsonPrimitive.content)
         assertEquals(BOREAL, assertNotNull(state.graph).focus)
         assertEquals(listOf("Alpine"), state.graph?.nodes?.drop(1)?.map { it.note.title })
     }
@@ -1823,7 +1950,9 @@ class OnyxDesktopStateJvmTest {
         transport.results["list"] = notesPayload(ALPINE)
         transport.results["show"] = shownPayload(source = FRONTMATTER + "\nAlone.\n")
         transport.results["backlinks"] = backlinksPayload()
-        transport.results["graph"] = graphPayload()
+        transport.results["local-graph"] = localGraphPayload(
+            localGraphNodePayload(ALPINE, hop = 0, weight = 30f),
+        )
         val state = state(transport, newVaultDir())
         state.openVault()
         awaitIdle(state)
@@ -1846,19 +1975,21 @@ class OnyxDesktopStateJvmTest {
         transport.results["list"] = notesPayload(ALPINE, BOREAL)
         transport.results["show"] = shownPayload(source = FRONTMATTER + "\nBody text.\n")
         transport.results["backlinks"] = backlinksPayload()
-        transport.results["graph"] = graphPayload()
+        transport.results["local-graph"] = localGraphPayload(
+            localGraphNodePayload(ALPINE, hop = 0, weight = 30f),
+        )
         val state = state(transport, newVaultDir())
         state.openVault()
         awaitIdle(state)
         state.select(ALPINE)
         awaitIdle(state)
-        transport.rejected["graph"] = "Note not found: \"Alpine\""
+        transport.rejected["local-graph"] = "Note not found: \"Alpine\""
 
         state.showGraph()
         awaitGraph(state)
 
         assertEquals(
-            "The engine rejected graph: Note not found: \"Alpine\"",
+            "The engine rejected local-graph: Note not found: \"Alpine\"",
             state.graphError,
         )
         assertNull(state.graph)
@@ -1873,7 +2004,11 @@ class OnyxDesktopStateJvmTest {
         transport.results["list"] = notesPayload(ALPINE, BOREAL)
         transport.results["show"] = shownPayload(source = FRONTMATTER + "\nBody text.\n")
         transport.results["backlinks"] = backlinksPayload()
-        transport.results["graph"] = graphPayload(edgePayload(ALPINE, "LINKS", BOREAL))
+        transport.results["local-graph"] = localGraphPayload(
+            localGraphNodePayload(ALPINE, hop = 0, weight = 30f),
+            localGraphNodePayload(BOREAL, hop = 1, weight = 0f),
+            edges = listOf(edgePayload(ALPINE, "LINKS", BOREAL)),
+        )
         val state = state(transport, newVaultDir())
         state.openVault()
         awaitIdle(state)
@@ -1897,7 +2032,11 @@ class OnyxDesktopStateJvmTest {
         transport.results["list"] = notesPayload(ALPINE, BOREAL)
         transport.results["show"] = shownPayload(source = FRONTMATTER + "\nBody text.\n")
         transport.results["backlinks"] = backlinksPayload()
-        transport.results["graph"] = graphPayload(edgePayload(ALPINE, "LINKS", BOREAL))
+        transport.results["local-graph"] = localGraphPayload(
+            localGraphNodePayload(ALPINE, hop = 0, weight = 30f),
+            localGraphNodePayload(BOREAL, hop = 1, weight = 0f),
+            edges = listOf(edgePayload(ALPINE, "LINKS", BOREAL)),
+        )
         val state = state(transport, newVaultDir())
         state.openVault()
         awaitIdle(state)
@@ -2450,9 +2589,9 @@ class OnyxDesktopStateJvmTest {
         }
     }
 
-    /** The last `graph` request the pane sent, which is the one that decides the picture. */
-    private fun lastGraphRequest(transport: ScriptedTransport): JsonObject =
-        transport.sent.last { it.getValue("cmd").jsonPrimitive.content == "graph" }
+    /** The last `local-graph` request the pane sent, which is the one that decides the picture. */
+    private fun lastLocalGraphRequest(transport: ScriptedTransport): JsonObject =
+        transport.sent.last { it.getValue("cmd").jsonPrimitive.content == "local-graph" }
 
     /** The queries the palette sent, in order, so a debounce is visible as one entry. */
     private fun searchedQueries(transport: ScriptedTransport): List<String> =
@@ -2640,7 +2779,17 @@ internal fun edgePayload(source: NoteRef, predicate: String, target: NoteRef): J
         put("target", noteJson(target))
     }
 
-internal fun graphPayload(vararg edges: JsonObject): JsonObject = buildJsonObject {
+internal fun localGraphNodePayload(note: NoteRef, hop: Int, weight: Float): JsonObject = buildJsonObject {
+    put("note", noteJson(note))
+    put("hop", hop)
+    put("weight", weight.toDouble())
+}
+
+internal fun localGraphPayload(
+    vararg nodes: JsonObject,
+    edges: List<JsonObject> = emptyList(),
+): JsonObject = buildJsonObject {
+    putJsonArray("nodes") { nodes.forEach { add(it) } }
     putJsonArray("edges") { edges.forEach { add(it) } }
     putJsonArray("warnings") {}
 }
@@ -2702,6 +2851,18 @@ internal fun backlinksPayload(vararg sources: NoteRef): JsonObject = buildJsonOb
             addJsonObject {
                 put("source", noteJson(source))
                 put("predicate", "LINKS")
+            }
+        }
+    }
+    putJsonArray("warnings") {}
+}
+
+internal fun unlinkedMentionsPayload(vararg mentions: Pair<NoteRef, String>): JsonObject = buildJsonObject {
+    putJsonArray("mentions") {
+        mentions.forEach { (source, term) ->
+            addJsonObject {
+                put("source", noteJson(source))
+                put("term", term)
             }
         }
     }
