@@ -36,7 +36,7 @@ Cerrar las brechas de capacidades locales de Obsidian ya enumeradas para Onyx, v
 | Audio Recorder | Implementada; micrófono real pendiente | WAV/PCM mono 44.1 kHz/16-bit en `Audio/`, link en el borrador y cleanup al cancelar en desktop/Android/iOS. Rust, Kotlin/JVM 409/409, XCTest 38/38 y builds pasan; no se probó captura/permiso en dispositivos reales. |
 | Selección móvil de vaults | Implementada con copia privada | Android copia SAF a `filesDir/selected-vaults`; iOS copia Files a `Documents/Imported Vaults`. XCTest valida copia iOS y build Android pasa; falta QA manual SAF/Files. |
 | Carga de imágenes remotas | Implementada bajo demanda | Compose e iOS cargan tras toque; solo HTTP(S), MIME image, máximo 5 MiB, timeout y downsampling. Kotlin/JVM 409/409 y XCTest 38/38. |
-| Reproducción de audio/vídeo | Working | Android inició audio y mostró frames de vídeo con `libvlc-all:3.7.8`; build y QA en emulador pasan. No se capturó salida acústica. Desktop (`vlcj` + runtime), iOS (`VLCKit`) y los avisos legales de distribución siguen pendientes; ver `obsidian-libvlc-playback.md`. |
+| Reproducción de audio/vídeo | Working | Android inició audio y mostró frames con `libvlc-all:3.7.8`. En macOS, el runner JNI pasó contra el runtime staged y `Onyx.app/Contents/app-content/libvlc`: audio Play/Pause/Resume y SMPTE 1280×720 con pausa/reanudación. No se capturó salida acústica; falta interacción manual con la UI del `.app`. Ver `obsidian-libvlc-playback.md`. |
 
 1. **Cerrar brechas del editor y navegación**
    - Slash Commands y Outline completadas con integración Compose/iOS y pruebas; Starred está completada como una tarea acoplada de motor, estado y UI; Daily Notes, Word Count, Random Note y Editor Status ya se completaron según la tabla de estado.
@@ -55,7 +55,7 @@ Cerrar las brechas de capacidades locales de Obsidian ya enumeradas para Onyx, v
    - Audio Recorder implementado en desktop, Android e iOS con WAV/PCM, permisos, cleanup y link en el borrador. **Pendiente:** grabar en dispositivos reales y comprobar permiso denegado/dispositivo ocupado.
    - Los block IDs se extraen fuera de fences y se renderizan en Compose/iOS; imágenes locales/remotas también se muestran en iOS.
    - Imágenes remotas se cargan solo al tocar, con límite de 5 MiB, timeouts, MIME y downsampling. Suites JVM/XCTest y build Android/iOS pasaron.
-   - Android tiene un reproductor integrado LibVLC con controles de reproducción/pausa y QA en emulador. Desktop, iOS y la validación final de packaging/licencia siguen pendientes según `obsidian-libvlc-playback.md`.
+   - Android tiene un reproductor integrado LibVLC con controles de reproducción/pausa y QA en emulador. Desktop macOS entrega frames mediante callbacks y el payload nativo del `.app` pasó el smoke JNI; falta QA manual de la UI empaquetada. iOS sigue pendiente según `obsidian-libvlc-playback.md`.
    - Captura con micrófonos reales y permiso denegado en cada host quedan pendientes.
 
 5. **Habilitar selección móvil de vaults**

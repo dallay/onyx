@@ -127,6 +127,14 @@ fun resolveEmbedTarget(
     val noteMatches = notePaths.values.filter { note -> noteKeys(note).any { it == key } }
     if (noteMatches.size == 1) return EmbedTarget.Note(noteMatches.single(), blockId)
 
+    val exactFileMatches = entries
+        .filter { it.kind == TREE_KIND_FILE }
+        .filter { it.path.trim().lowercase() == key }
+        .map { EmbedTarget.File(it.path) }
+        .distinct()
+    if (exactFileMatches.size == 1) return exactFileMatches.single()
+    if (exactFileMatches.size > 1) return null
+
     val fileMatches = entries
         .filter { it.kind == TREE_KIND_FILE }
         .filter { fileKeys(it.path).any { fileKey -> fileKey == key } }

@@ -64,6 +64,22 @@ class VaultStructureEndToEndJvmTest {
     }
 
     @Test
+    fun `tree includes local media attachments in the vault root`() {
+        val vault = Files.createTempDirectory("onyx-media-tree").also { scratch.add(it) }
+        val audioDirectory = Files.createDirectories(vault.resolve("Audio"))
+        Files.write(audioDirectory.resolve("voice.wav"), byteArrayOf(1, 2, 3, 4))
+        Files.writeString(vault.resolve("AudioSmoke.md"), "![[Audio/voice.wav]]\n")
+
+        ProcessEngineTransport.launch(locateOnyxBinary(), vault).use { transport ->
+            OnyxClient(transport).use { client ->
+                val entries = client.tree().entries
+
+                assertTrue(TreeEntry(kind = "file", path = "Audio/voice.wav") in entries)
+            }
+        }
+    }
+
+    @Test
     fun `moving a note keeps its bytes and rewrites the links that pointed here`() {
         val vault = Files.createTempDirectory("onyx-structure-move").also { scratch.add(it) }
         val note = vault.resolve("plan.md")

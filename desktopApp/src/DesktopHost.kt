@@ -57,6 +57,7 @@ class DesktopHostServices(
      */
     override val autoOpenVault: Path? = null,
 ) : HostServices {
+    private val mediaRuntime: DesktopLibVlcRuntime? by lazy { DesktopLibVlcRuntime.discover() }
     override val chrome: OnyxChrome = if (isMacPlatform) {
         OnyxChrome(contentTopInset = 34.dp, sidebarTopInset = 40.dp, isMac = true)
     } else {
@@ -71,6 +72,14 @@ class DesktopHostServices(
     override val canChooseFolders: Boolean get() = true
 
     override val supportsAudioRecording: Boolean get() = true
+
+    override val supportsEmbeddedMediaPlayback: Boolean get() = mediaRuntime != null
+
+    @Composable
+    override fun EmbeddedMediaPlayer(path: Path, mediaClass: EmbedFileClass, modifier: Modifier) {
+        val runtime = mediaRuntime ?: return
+        DesktopLibVlcPlayer(path, mediaClass, runtime, modifier)
+    }
 
     override suspend fun startAudioRecording(destination: Path): AudioCaptureResult =
         withContext(Dispatchers.IO) { startDesktopWavRecording(destination) }
