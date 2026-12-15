@@ -37,6 +37,37 @@ class EmbedsTest {
     }
 
     @Test
+    fun `audio attachment resolves by its vault path`() {
+        val path = "Audio/junie-smoke-tone-20s-2026-12-13.wav"
+
+        assertEquals(
+            EmbedTarget.File(path),
+            resolveEmbedTarget(
+                entries = listOf(TreeEntry(kind = "file", path = path)),
+                notes = emptyList(),
+                target = path,
+            ),
+        )
+    }
+
+    @Test
+    fun `exact file paths disambiguate duplicate file names`() {
+        val entries = listOf(
+            TreeEntry(kind = "file", path = "smpte-bars.mp4"),
+            TreeEntry(kind = "file", path = "notes/smpte-bars.mp4"),
+        )
+
+        assertEquals(
+            EmbedTarget.File("smpte-bars.mp4"),
+            resolveEmbedTarget(entries, notes = emptyList(), target = "smpte-bars.mp4"),
+        )
+        assertEquals(
+            EmbedTarget.File("notes/smpte-bars.mp4"),
+            resolveEmbedTarget(entries, notes = emptyList(), target = "notes/smpte-bars.mp4"),
+        )
+    }
+
+    @Test
     fun `common video extensions classify as video media`() {
         assertEquals(EmbedFileClass.Video, embedFileClass("Clips/intro.mp4"))
         assertEquals(EmbedFileClass.Video, embedFileClass("Clips/intro.MOV"))
