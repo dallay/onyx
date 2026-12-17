@@ -163,10 +163,17 @@ data class LocalGraphOptions(
     }
 }
 
-/** One note in a local graph, with its hop distance and depth-derived visual weight. */
+/** One typed node in a local graph, with its hop distance and depth-derived visual weight. */
 @Serializable
 data class LocalGraphNodeResult(
-    val note: NoteRef,
+    val index: Int,
+    val id: String,
+    @SerialName("note_id") val noteId: String? = null,
+    val path: String,
+    val title: String,
+    val kind: String,
+    val tags: List<String> = emptyList(),
+    @SerialName("node_type") val nodeType: String,
     val hop: Int,
     val weight: Float,
 )
@@ -175,7 +182,7 @@ data class LocalGraphNodeResult(
 @Serializable
 data class LocalGraphResult(
     val nodes: List<LocalGraphNodeResult>,
-    val edges: List<GraphEdge>,
+    val edges: List<LocalGraphEdgeResult>,
     override val warnings: List<String> = emptyList(),
 ) : WithWarnings
 
@@ -194,6 +201,14 @@ data class DeleteResult(
 
 /** `tree`: `{entries, warnings}`, and each entry is `{kind, path}` with `folder` or `note` as kind. */
 @Serializable
+/** One indexed edge in a local graph. */
+@Serializable
+data class LocalGraphEdgeResult(
+    val source: Int,
+    val target: Int,
+    val predicate: String,
+)
+
 data class TreeResult(
     val entries: List<TreeEntry>,
     override val warnings: List<String> = emptyList(),
