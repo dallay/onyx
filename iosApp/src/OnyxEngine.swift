@@ -366,6 +366,11 @@ final class VaultEngine: @unchecked Sendable {
         await perform { $0.search(query) }
     }
 
+    /// The vault-wide typed search results, or the engine's message.
+    func globalSearch(_ query: String) async -> EngineAnswer<GlobalSearchResult> {
+        await perform { $0.globalSearch(query) }
+    }
+
     /// The open vault's template folder and date/time formats, or the engine's message.
     func templatesConfig() async -> EngineAnswer<TemplateConfiguration> {
         await perform { $0.templatesConfig() }
@@ -642,6 +647,11 @@ private final class EngineCore: @unchecked Sendable {
             NoteOrderKt.notesInPaneOrder(notes: try client.search(query: query, type: nil).notes)
                 .map { NoteSummary($0) }
         }
+    }
+
+    /// Searches note titles, paths, Markdown lines, tags, and supported file names.
+    func globalSearch(_ query: String) -> EngineAnswer<GlobalSearchResult> {
+        answer { client in try client.globalSearch(query: query) }
     }
 
     /// The relationships of one note, focused on it and in both directions.

@@ -450,6 +450,7 @@ final class OnyxModel: ObservableObject {
             return
         }
         generation += 1
+        clearGlobalSearch()
         busy = false
         vaultPath = ""
         notes = []
@@ -504,6 +505,7 @@ final class OnyxModel: ObservableObject {
         }
         clearTemplateState()
         clearDailyNotesState()
+        clearGlobalSearch()
         // A new session is a new vault: the pane starts on the document with nothing drawn around a
         // note that belonged to the vault that has gone.
         notePaneMode = .document
@@ -1948,6 +1950,21 @@ final class OnyxModel: ObservableObject {
     /// Increases with every search, so an answer for an older query is dropped.
     private var searchGeneration = 0
 
+    /// The latest global-search results, kept separate from the quick-switcher note list.
+    @Published private(set) var globalSearchResults: [GlobalSearchHit] = []
+
+    /// Warnings returned with the latest global-search answer.
+    @Published private(set) var globalSearchWarnings: [String] = []
+
+    /// Why the latest global-search query failed, if it failed.
+    @Published private(set) var globalSearchError: String?
+
+    /// Whether the current global-search query is waiting for its engine answer.
+    @Published private(set) var globalSearchBusy = false
+
+    /// Increases with every query or vault change, so an older global-search answer is dropped.
+    private var globalSearchGeneration = 0
+
     /// Replaces the list with the engine's matches for `text`, or with the vault when it is empty.
     ///
     /// It is the engine's own `search`: a literal, case-insensitive match over titles, paths and
@@ -1972,6 +1989,44 @@ final class OnyxModel: ObservableObject {
             searchResults = found
             searchError = nil
         }
+    }
+
+    /// Replaces the global-search result set without changing the note-list search or selection.
+    func globalSearch(_ text: String) async {
+        globalSearchGeneration += 1
+        let mine = globalSearchGeneration
+        let query = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard isOpen, !query.isEmpty else {
+            globalSearchResults = []
+            globalSearchWarnings = []
+            globalSearchError = nil
+            globalSearchBusy = false
+            return
+        }
+
+        globalSearchBusy = true
+        let answer = await engine.globalSearch(query)
+        guard mine == globalSearchGeneration else { return }
+        globalSearchBusy = false
+        switch answer {
+        case let .failure(message):
+            globalSearchResults = []
+            globalSearchWarnings = []
+            globalSearchError = message
+        case let .value(result):
+            globalSearchResults = result.results
+            globalSearchWarnings = result.warnings
+            globalSearchError = nil
+        }
+    }
+
+    /// Invalidates pending work and clears results when the active vault changes or closes.
+    private func clearGlobalSearch() {
+        globalSearchGeneration += 1
+        globalSearchResults = []
+        globalSearchWarnings = []
+        globalSearchError = nil
+        globalSearchBusy = false
     }
 
     /// Shows only starred notes, or restores the current search or full vault listing.
