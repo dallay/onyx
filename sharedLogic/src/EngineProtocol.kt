@@ -65,6 +65,29 @@ data class NotesResult(
     override val warnings: List<String> = emptyList(),
 ) : WithWarnings
 
+/** One global-search result and its matching Markdown lines, or an attachment with no snippets. */
+@Serializable
+data class GlobalSearchResult(
+    val results: List<GlobalSearchHit>,
+    override val warnings: List<String> = emptyList(),
+) : WithWarnings
+
+/** One matching vault file. `type` is `note` or `attachment`. */
+@Serializable
+data class GlobalSearchHit(
+    val title: String,
+    val path: String,
+    @SerialName("type") val type: String,
+    val snippets: List<SearchSnippet> = emptyList(),
+)
+
+/** A matching Markdown line; line numbers are one-based in the complete file. */
+@Serializable
+data class SearchSnippet(
+    val line: Int,
+    val text: String,
+)
+
 /**
  * `show`: the note fields flattened next to `source` and `links`, plus `warnings`.
  *
