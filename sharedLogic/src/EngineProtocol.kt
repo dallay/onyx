@@ -199,8 +199,6 @@ data class DeleteResult(
     override val warnings: List<String> = emptyList(),
 ) : WithWarnings
 
-/** `tree`: `{entries, warnings}`, and each entry is `{kind, path}` with `folder` or `note` as kind. */
-@Serializable
 /** One indexed edge in a local graph. */
 @Serializable
 data class LocalGraphEdgeResult(
@@ -209,6 +207,8 @@ data class LocalGraphEdgeResult(
     val predicate: String,
 )
 
+/** `tree`: `{entries, warnings}`, and each entry is `{kind, path}` with `folder` or `note` as kind. */
+@Serializable
 data class TreeResult(
     val entries: List<TreeEntry>,
     override val warnings: List<String> = emptyList(),
