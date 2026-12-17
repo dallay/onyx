@@ -3827,3 +3827,77 @@ fn global_search_rejects_an_empty_query() {
     assert_eq!(stderr, "");
     assert_eq!(stray, "");
 }
+
+#[test]
+fn global_search_bare_quoted_phrase_matches_as_one_literal() {
+    let workspace = tempdir().unwrap();
+    note_file(
+        workspace.path(),
+        "Journal/Weekly.md",
+        "The release plan is current.\nA plan for later is separate.\n",
+    );
+    let mut server = Server::open(workspace.path());
+
+    let response = server.request(json!({
+        "id": 1,
+        "cmd": "global-search",
+        "query": "\"release plan\"",
+    }));
+    let (status, stderr, stray) = server.close();
+
+    assert_eq!(response["ok"], json!(true), "{response}");
+    assert_eq!(
+        response["result"]["results"],
+        json!([{
+            "title": "Weekly",
+            "path": "Journal/Weekly.md",
+            "type": "note",
+            "snippets": [{"line": 1, "text": "The release plan is current."}],
+        }]),
+        "quoted free text must match as a phrase rather than as independent terms"
+    );
+    assert!(status.success());
+    assert_eq!(stderr, "");
+    assert_eq!(stray, "");
+}
+
+#[test]
+fn global_search_rejects_unclosed_and_empty_quotes() {
+    let workspace = tempdir().unwrap();
+    note_file(
+        workspace.path(),
+        "Notes/Release.md",
+        "The release plan is current.\n",
+    );
+    let mut server = Server::open(workspace.path());
+
+    let unclosed = server.request(json!({
+        "id": 1,
+        "cmd": "global-search",
+        "query": "\"release plan",
+    }));
+    let empty = server.request(json!({
+        "id": 2,
+        "cmd": "global-search",
+        "query": "\"\"",
+    }));
+    let (status, stderr, stray) = server.close();
+
+    assert_eq!(unclosed["ok"], json!(false), "{unclosed}");
+    assert!(
+        unclosed["error"]
+            .as_str()
+            .unwrap()
+            .contains("unclosed quote")
+    );
+    assert_eq!(empty["ok"], json!(false), "{empty}");
+    assert!(
+        empty["error"]
+            .as_str()
+            .unwrap()
+            .contains("must not be empty")
+    );
+    assert!(status.success());
+    assert_eq!(stderr, "");
+    assert_eq!(stray, "");
+}
