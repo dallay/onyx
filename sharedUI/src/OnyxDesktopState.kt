@@ -7,6 +7,7 @@ import com.dallay.onyx.engine.Backlink
 import com.dallay.onyx.engine.EngineRequestException
 import com.dallay.onyx.engine.EngineTransport
 import com.dallay.onyx.engine.EngineTransportException
+import com.dallay.onyx.engine.GlobalSearchHit
 import com.dallay.onyx.engine.LocalGraphOptions
 import com.dallay.onyx.engine.NoteProperty
 import com.dallay.onyx.engine.NotePropertySave
@@ -555,6 +556,30 @@ class OnyxDesktopState(
     var quickSwitcherError by mutableStateOf<String?>(null)
         private set
 
+    /** Whether the global-search workspace is selected in the sidebar or compact pane. */
+    var globalSearchOpen by mutableStateOf(false)
+        private set
+
+    /** The query currently displayed by global search; not written to the vault or preferences. */
+    var globalSearchQuery by mutableStateOf("")
+        private set
+
+    /** Global-search results in the order returned by the engine. */
+    var globalSearchResults by mutableStateOf<List<GlobalSearchHit>>(emptyList())
+        private set
+
+    /** Warnings attached to the latest global-search snapshot. */
+    var globalSearchWarnings by mutableStateOf<List<String>>(emptyList())
+        private set
+
+    /** Whether the current global-search query is waiting for its answer. */
+    var globalSearchBusy by mutableStateOf(false)
+        private set
+
+    /** Why the last global-search query failed, if it failed. */
+    var globalSearchError by mutableStateOf<String?>(null)
+        private set
+
     /** Whether the command palette is on screen. */
     var commandPaletteOpen by mutableStateOf(false)
         private set
@@ -572,6 +597,12 @@ class OnyxDesktopState(
 
     /** The search waiting out the debounce, so the next keystroke can replace it. */
     private var quickSwitcherJob: Job? = null
+
+    /** Bumped by each global-search query and close, so an older answer cannot replace a newer one. */
+    private var globalSearchGeneration = 0
+
+    /** The global-search request waiting out the typing debounce. */
+    private var globalSearchJob: Job? = null
 
     /**
      * Which view of the note pane is on screen: the document, or the local graph.
@@ -1226,6 +1257,7 @@ class OnyxDesktopState(
         clearGraph()
         clearWholeVault()
         closeQuickSwitcher()
+        resetGlobalSearch()
         closeCommandPalette()
         cancelCreate()
         cancelRename()
@@ -1388,6 +1420,7 @@ class OnyxDesktopState(
                 clearPropertyEdit()
                 clearPropertyDrafts()
                 closeQuickSwitcher()
+                resetGlobalSearch()
                 closeCommandPalette()
                 cancelCreate()
                 cancelRename()
@@ -4618,9 +4651,85 @@ class OnyxDesktopState(
     fun openQuickSwitcher() {
         if (client == null) return
         if (refuseWhileEditing("opening the quick switcher")) return
+        closeGlobalSearch()
         closeCommandPalette()
         quickSwitcherOpen = true
         updateQuickSwitcherQuery("")
+    }
+
+    /** Opens the persistent global-search surface, unless there is no vault or a draft is pinned. */
+    fun openGlobalSearch() {
+        if (client == null) return
+        if (refuseWhileEditing("searching the vault")) return
+        closeQuickSwitcher()
+        closeCommandPalette()
+        globalSearchOpen = true
+    }
+
+    /** Closes global search and cancels in-flight work, while retaining the query for this session. */
+    fun closeGlobalSearch() {
+        if (!globalSearchOpen && globalSearchJob == null && !globalSearchBusy) return
+        globalSearchJob?.cancel()
+        globalSearchJob = null
+        globalSearchGeneration += 1
+        globalSearchOpen = false
+        globalSearchBusy = false
+        globalSearchError = null
+    }
+
+    /** Replaces the global-search query and asks the engine after typing pauses. */
+    fun updateGlobalSearchQuery(text: String) {
+        if (!globalSearchOpen) return
+        globalSearchQuery = text
+        globalSearchJob?.cancel()
+        globalSearchJob = null
+        globalSearchGeneration += 1
+        val mine = globalSearchGeneration
+        globalSearchError = null
+        globalSearchWarnings = emptyList()
+        val query = text.trim()
+        val active = client
+        if (query.isEmpty() || active == null) {
+            globalSearchResults = emptyList()
+            globalSearchBusy = false
+            return
+        }
+        globalSearchResults = emptyList()
+        globalSearchBusy = true
+        globalSearchJob = scope.launch {
+            delay(QUICK_SWITCHER_DEBOUNCE_MS)
+            if (mine != globalSearchGeneration) return@launch
+            try {
+                val found = withContext(Dispatchers.IO) { active.globalSearch(query) }
+                if (mine != globalSearchGeneration) return@launch
+                globalSearchResults = found.results
+                globalSearchWarnings = found.warnings
+            } catch (failure: CancellationException) {
+                throw failure
+            } catch (failure: Exception) {
+                if (mine == globalSearchGeneration) {
+                    globalSearchResults = emptyList()
+                    globalSearchWarnings = emptyList()
+                    globalSearchError = describe(failure)
+                }
+            } finally {
+                if (mine == globalSearchGeneration) globalSearchBusy = false
+            }
+        }
+    }
+
+    /** Opens a matching note while leaving global search visible; attachment opening belongs to a host. */
+    fun openGlobalSearchResult(result: GlobalSearchHit) {
+        if (result.type != "note") return
+        notes.firstOrNull { it.path == result.path }?.let(::select)
+    }
+
+    private fun resetGlobalSearch() {
+        closeGlobalSearch()
+        globalSearchQuery = ""
+        globalSearchResults = emptyList()
+        globalSearchWarnings = emptyList()
+        globalSearchError = null
     }
 
     /** Closes the palette and forgets its query, its results and any answer still in flight. */
@@ -4707,6 +4816,7 @@ class OnyxDesktopState(
     fun openCommandPalette() {
         if (client == null) return
         closeQuickSwitcher()
+        closeGlobalSearch()
         commandPaletteOpen = true
         updateCommandPaletteQuery("")
     }
