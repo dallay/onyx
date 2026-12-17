@@ -4611,27 +4611,90 @@ pub enum Selection<'a> {
     Backlinks(Vec<&'a Edge>),
 }
 
-fn global_search_hits(graph: &Graph, query: &str) -> Result<Vec<GlobalSearchHit>> {
-    let terms: Vec<String> = query
-        .split_whitespace()
-        .map(normalize)
-        .filter(|term| !term.is_empty())
-        .collect();
-    if terms.is_empty() {
+enum GlobalSearchFilter {
+    Text(String),
+}
+
+fn global_search_filters(query: &str) -> Result<Vec<GlobalSearchFilter>> {
+    let mut characters = query.chars().peekable();
+    let mut filters = Vec::new();
+    loop {
+        while characters
+            .peek()
+            .is_some_and(|character| character.is_whitespace())
+        {
+            characters.next();
+        }
+        if characters.peek().is_none() {
+            break;
+        }
+
+        let value = normalize(&global_search_value(&mut characters)?);
+        if value.is_empty() {
+            return Err("global search terms must not be empty".into());
+        }
+        filters.push(GlobalSearchFilter::Text(value));
+    }
+    if filters.is_empty() {
         return Err("Enter a nonempty search query".into());
     }
+    Ok(filters)
+}
+
+fn global_search_value(
+    characters: &mut std::iter::Peekable<std::str::Chars<'_>>,
+) -> Result<String> {
+    let quoted = characters.peek() == Some(&'"');
+    if quoted {
+        characters.next();
+    }
+    let mut value = String::new();
+    if quoted {
+        let mut closed = false;
+        for character in characters.by_ref() {
+            if character == '"' {
+                closed = true;
+                break;
+            }
+            value.push(character);
+        }
+        if !closed {
+            return Err("global search query has an unclosed quote".into());
+        }
+        if characters
+            .peek()
+            .is_some_and(|character| !character.is_whitespace())
+        {
+            return Err("quoted global search values must end before the next term".into());
+        }
+    } else {
+        while let Some(&character) = characters.peek() {
+            if character.is_whitespace() {
+                break;
+            }
+            value.push(character);
+            characters.next();
+        }
+    }
+    Ok(value)
+}
+
+fn global_search_hits(graph: &Graph, query: &str) -> Result<Vec<GlobalSearchHit>> {
+    let filters = global_search_filters(query)?;
 
     let mut results = Vec::new();
     for note in &graph.notes {
         let mut snippets = Vec::new();
-        let matches = terms.iter().all(|term| {
-            let matches = normalize(&note.title).contains(term)
-                || normalize(&note.relative_path).contains(term)
-                || normalize(note.body()).contains(term);
-            if matches {
-                snippets.extend(search_snippets(note, term));
+        let matches = filters.iter().all(|filter| match filter {
+            GlobalSearchFilter::Text(value) => {
+                let matches = normalize(&note.title).contains(value)
+                    || normalize(&note.relative_path).contains(value)
+                    || normalize(note.body()).contains(value);
+                if matches {
+                    snippets.extend(search_snippets(note, value));
+                }
+                matches
             }
-            matches
         });
         if matches {
             snippets.sort_by_key(|snippet| snippet.line);
