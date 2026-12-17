@@ -24,15 +24,13 @@ final class GraphDrawing {
         nodes = picture.nodes.map { node in
             GraphNode(
                 id: node.key,
-                label: node.note.title,
-                styleKey: node.note.kind,
+                label: node.title,
+                styleKey: node.styleKey,
                 position: node.position,
                 labelSide: node.labelSide,
                 focused: node.focused,
                 placeholder: node.unknown,
-                detail: node.unknown
-                    ? "\(node.note.kind) \u{00B7} not in this vault"
-                    : "\(node.note.kind) \u{00B7} \(node.note.path)",
+                detail: node.detail,
                 dotScale: 1.0)
         }
         edges = picture.edges.map { relation in
@@ -48,10 +46,12 @@ final class GraphDrawing {
 
     /// The note a node stands for, when that node can be opened.
     func openableNote(id: String) -> NoteSummary? {
-        guard let node = picture.nodes.first(where: { $0.key == id }), !node.unknown else {
+        guard let node = picture.nodes.first(where: { $0.key == id }),
+              node.openable,
+              let note = node.note else {
             return nil
         }
-        return NoteSummary(node.note)
+        return NoteSummary(note)
     }
 }
 
