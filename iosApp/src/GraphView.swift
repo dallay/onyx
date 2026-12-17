@@ -177,8 +177,8 @@ struct GraphPane: View {
         .accessibilityLabel("Graph of \(picture.focus.title) and the notes around it")
         .accessibilityHint("Drag to pan, pinch to zoom, and choose a note to open it.")
         .accessibilityActions {
-            ForEach(openable(picture), id: \.key) { node in
-                Button(node.note.title) { open(NoteSummary(node.note)) }
+            ForEach(openable(picture)) { note in
+                Button(note.title) { open(note) }
             }
         }
         // The chips are placed when the pane has a size, when it is resized, and when the picture is
@@ -201,8 +201,11 @@ struct GraphPane: View {
 
     /// The nodes of `picture` a reader can open, in picture order: what the canvas offers as its
     /// accessibility actions. A neighbour the vault does not hold is drawn but has nothing to open.
-    private func openable(_ picture: LocalNoteGraph) -> [LocalGraphNode] {
-        picture.nodes.filter { !$0.unknown }
+    private func openable(_ picture: LocalNoteGraph) -> [NoteSummary] {
+        picture.nodes.compactMap { node in
+            guard node.openable, let note = node.note else { return nil }
+            return NoteSummary(note)
+        }
     }
 
     // MARK: - Gestures
