@@ -4567,6 +4567,9 @@ pub enum Query {
         query: String,
         kind: Option<String>,
     },
+    GlobalSearch {
+        query: String,
+    },
     Show {
         note: String,
     },
@@ -4598,6 +4601,7 @@ pub enum Query {
 pub enum Selection<'a> {
     Check,
     Notes(Vec<&'a Note>),
+    GlobalSearch(Vec<GlobalSearchHit>),
     Show(&'a Note),
     Edges(Vec<&'a Edge>),
     LocalGraph {
@@ -4605,6 +4609,61 @@ pub enum Selection<'a> {
         edges: Vec<&'a Edge>,
     },
     Backlinks(Vec<&'a Edge>),
+}
+
+fn global_search_hits(graph: &Graph, query: &str) -> Result<Vec<GlobalSearchHit>> {
+    let terms: Vec<String> = query
+        .split_whitespace()
+        .map(normalize)
+        .filter(|term| !term.is_empty())
+        .collect();
+    if terms.is_empty() {
+        return Err("Enter a nonempty search query".into());
+    }
+
+    let mut results = Vec::new();
+    for note in &graph.notes {
+        let mut snippets = Vec::new();
+        let matches = terms.iter().all(|term| {
+            let matches = normalize(&note.title).contains(term)
+                || normalize(&note.relative_path).contains(term)
+                || normalize(note.body()).contains(term);
+            if matches {
+                snippets.extend(search_snippets(note, term));
+            }
+            matches
+        });
+        if matches {
+            snippets.sort_by_key(|snippet| snippet.line);
+            snippets.dedup_by_key(|snippet| snippet.line);
+            snippets.truncate(3);
+            results.push(GlobalSearchHit {
+                title: note.title.clone(),
+                path: note.relative_path.clone(),
+                target_type: "note",
+                snippets,
+            });
+        }
+    }
+    results.sort_by(|left, right| left.path.cmp(&right.path));
+    Ok(results)
+}
+
+fn search_snippets(note: &Note, query: &str) -> Vec<SearchSnippet> {
+    let body_start_line = note.source[..note.body_range.start]
+        .bytes()
+        .filter(|byte| *byte == b'\n')
+        .count();
+    note.body()
+        .lines()
+        .enumerate()
+        .filter(|(_, line)| normalize(line).contains(query))
+        .take(3)
+        .map(|(index, line)| SearchSnippet {
+            line: body_start_line + index + 1,
+            text: line.to_owned(),
+        })
+        .collect()
 }
 
 /// The single place that decides which part of the graph a query selects.
@@ -4631,6 +4690,7 @@ pub fn select<'a>(graph: &'a Graph, query: &Query) -> Result<Selection<'a>> {
                     .collect(),
             )
         }
+        Query::GlobalSearch { query } => Selection::GlobalSearch(global_search_hits(graph, query)?),
         Query::Show { note } => Selection::Show(&graph.notes[graph.resolve(note)?]),
         Query::Graph {
             note,
@@ -4739,6 +4799,27 @@ impl<'a> NoteJson<'a> {
 pub struct NotesResponse<'a> {
     notes: Vec<NoteJson<'a>>,
     warnings: &'a [String],
+}
+
+#[derive(Serialize)]
+pub struct GlobalSearchResult<'a> {
+    results: Vec<GlobalSearchHit>,
+    warnings: &'a [String],
+}
+
+#[derive(Serialize)]
+pub struct GlobalSearchHit {
+    pub title: String,
+    pub path: String,
+    #[serde(rename = "type")]
+    pub target_type: &'static str,
+    pub snippets: Vec<SearchSnippet>,
+}
+
+#[derive(Serialize)]
+pub struct SearchSnippet {
+    pub line: usize,
+    pub text: String,
 }
 
 #[derive(Serialize)]
@@ -4984,6 +5065,7 @@ impl LayoutResponse {
 pub enum Payload<'a> {
     Check(CheckResponse<'a>),
     Notes(NotesResponse<'a>),
+    GlobalSearch(GlobalSearchResult<'a>),
     Show(ShowResponse<'a>),
     Graph(GraphResponse<'a>),
     LocalGraph(LocalGraphResponse<'a>),
@@ -5587,6 +5669,10 @@ pub fn payload<'a>(graph: &'a Graph, selection: Selection<'a>) -> Payload<'a> {
         }),
         Selection::Notes(notes) => Payload::Notes(NotesResponse {
             notes: notes.into_iter().map(NoteJson::of).collect(),
+            warnings: &graph.warnings,
+        }),
+        Selection::GlobalSearch(results) => Payload::GlobalSearch(GlobalSearchResult {
+            results,
             warnings: &graph.warnings,
         }),
         Selection::Show(note) => Payload::Show(ShowResponse {
@@ -6405,6 +6491,9 @@ fn query_of(request: &Value) -> Result<Query> {
         "search" => Query::Search {
             query: required(request, "search", "query")?,
             kind: text(request, "type")?,
+        },
+        "global-search" => Query::GlobalSearch {
+            query: required(request, "global-search", "query")?,
         },
         "show" => Query::Show {
             note: required(request, "show", "note")?,
