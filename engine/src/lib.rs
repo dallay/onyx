@@ -4774,10 +4774,25 @@ pub struct GraphResponse<'a> {
 }
 
 #[derive(Serialize)]
-pub struct LocalGraphNodeJson<'a> {
-    note: NoteJson<'a>,
+pub struct LocalGraphNodeJson {
+    index: usize,
+    id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    note_id: Option<String>,
+    path: String,
+    title: String,
+    kind: String,
+    tags: Vec<String>,
+    node_type: &'static str,
     hop: usize,
     weight: f32,
+}
+
+#[derive(Serialize)]
+pub struct LocalGraphEdgeJson {
+    source: usize,
+    target: usize,
+    predicate: String,
 }
 
 #[derive(Serialize)]
@@ -5118,13 +5133,6 @@ pub fn vault_graph_payload(graph: &Graph) -> Payload<'_> {
     let mut relationships = graph.edges.clone();
     for (source, note) in graph.notes.iter().enumerate() {
         for tag in &note.metadata.tags {
-#[derive(Serialize)]
-pub struct LocalGraphEdgeJson {
-    source: usize,
-    target: usize,
-    predicate: String,
-}
-
             let tag = tag.trim().trim_start_matches('#').trim();
             if let Some(&target) = tag_slots.get(&normalize(tag)) {
                 relationships.insert(Edge {
@@ -5132,6 +5140,66 @@ pub struct LocalGraphEdgeJson {
                     predicate: "TAG".to_owned(),
                     target,
                 });
+            }
+        }
+        for name in &note.links {
+            if graph.resolve_body_link(name).is_ok() {
+                continue;
+            }
+            let target = if let Some(attachment) = graph.attachment_index(name) {
+                graph.notes.len() + attachment
+            } else {
+                let key = normalize(link_name(name));
+                let Some(&target) = unresolved_slots.get(&key) else {
+                    continue;
+                };
+                target
+            };
+            relationships.insert(Edge {
+                source,
+                predicate: "LINKS".to_owned(),
+                target,
+            });
+        }
+        for relation in &note.metadata.relations {
+            if graph.resolve(&relation.target).is_ok() || relation.predicate.trim().is_empty() {
+                continue;
+            }
+            let key = normalize(relation.target.trim());
+            let Some(&target) = unresolved_slots.get(&key) else {
+                continue;
+            };
+            relationships.insert(Edge {
+                source,
+                predicate: relation.predicate.trim().to_uppercase(),
+                target,
+            });
+        }
+    }
+
+    let mut slots: BTreeMap<String, usize> = BTreeMap::new();
+    let mut predicates: Vec<String> = Vec::new();
+    let mut edges = Vec::with_capacity(relationships.len());
+    for edge in relationships {
+        let slot = match slots.get(&edge.predicate) {
+            Some(slot) => *slot,
+            None => {
+                let slot = predicates.len();
+                slots.insert(edge.predicate.clone(), slot);
+                predicates.push(edge.predicate);
+                slot
+            }
+        };
+        edges.push([edge.source, edge.target, slot]);
+    }
+    Payload::VaultGraph(VaultGraphResponse {
+        nodes,
+        predicates,
+        edges,
+        warnings: &graph.warnings,
+    })
+}
+
 struct LocalGraphSyntheticNode {
     id: String,
     path: String,
@@ -5369,66 +5437,6 @@ fn local_graph_payload<'a>(
             .collect(),
         warnings: &graph.warnings,
     }
-}
-
-            }
-        }
-        for name in &note.links {
-            if graph.resolve_body_link(name).is_ok() {
-                continue;
-            }
-            let target = if let Some(attachment) = graph.attachment_index(name) {
-                graph.notes.len() + attachment
-            } else {
-                let key = normalize(link_name(name));
-                let Some(&target) = unresolved_slots.get(&key) else {
-                    continue;
-                };
-                target
-            };
-            relationships.insert(Edge {
-                source,
-                predicate: "LINKS".to_owned(),
-                target,
-            });
-        }
-        for relation in &note.metadata.relations {
-            if graph.resolve(&relation.target).is_ok() || relation.predicate.trim().is_empty() {
-                continue;
-            }
-            let key = normalize(relation.target.trim());
-            let Some(&target) = unresolved_slots.get(&key) else {
-                continue;
-            };
-            relationships.insert(Edge {
-                source,
-                predicate: relation.predicate.trim().to_uppercase(),
-                target,
-            });
-        }
-    }
-
-    let mut slots: BTreeMap<String, usize> = BTreeMap::new();
-    let mut predicates: Vec<String> = Vec::new();
-    let mut edges = Vec::with_capacity(relationships.len());
-    for edge in relationships {
-        let slot = match slots.get(&edge.predicate) {
-            Some(slot) => *slot,
-            None => {
-                let slot = predicates.len();
-                slots.insert(edge.predicate.clone(), slot);
-                predicates.push(edge.predicate);
-                slot
-            }
-        };
-        edges.push([edge.source, edge.target, slot]);
-    }
-    Payload::VaultGraph(VaultGraphResponse {
-        nodes,
-        predicates,
-        edges,
-        warnings: &graph.warnings,
-    })
 }
 
 fn graph_query_payload(graph: &Graph, queries: &[String]) -> Payload<'static> {
