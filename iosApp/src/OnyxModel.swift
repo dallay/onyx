@@ -154,6 +154,12 @@ final class OnyxModel: ObservableObject {
     /// Why the graph is missing although the pane is showing it, if the query failed.
     @Published private(set) var graphError: String?
 
+    /// Local graph options and filters restored independently for the open vault.
+    @Published private(set) var localGraphPreferences = IOSGraphPreferences.defaults
+
+    /// Why graph preferences could not be read or written.
+    @Published private(set) var localGraphPreferencesError: String?
+
     /// The last failure, already worded for a human and rendered as an inline banner.
     @Published private(set) var error: String?
 
@@ -274,6 +280,7 @@ final class OnyxModel: ObservableObject {
     private var bodyGeneration = 0
 
     private let engine = VaultEngine()
+    private let graphPreferencesStore: IOSGraphPreferencesStore
 
     /// Where the app keeps its own files: the vault the bundle seeds, and the launcher's list.
     private var documentsDirectoryURL: URL?
@@ -282,7 +289,7 @@ final class OnyxModel: ObservableObject {
     /// Documents directory could not be resolved.
     private var recentsFileURL: URL?
 
-    init(documentsDirectory: URL? = nil) {
+    init(documentsDirectory: URL? = nil, applicationSupportDirectory: URL? = nil) {
         if let documents = documentsDirectory {
             documentsDirectoryURL = documents
             recentsFileURL = documents.appendingPathComponent(Self.recentsFileName)
@@ -291,6 +298,10 @@ final class OnyxModel: ObservableObject {
             documentsDirectoryURL = documents
             recentsFileURL = documents.appendingPathComponent(Self.recentsFileName)
         }
+        let support = applicationSupportDirectory ?? (try? FileManager.default.url(
+            for: .applicationSupportDirectory, in: .userDomainMask, appropriateFor: nil, create: true))
+        graphPreferencesStore = IOSGraphPreferencesStore(
+            directory: support?.appendingPathComponent("Onyx", isDirectory: true))
     }
 
     /// The name of the file the recent vaults are stored in.
@@ -474,7 +485,8 @@ final class OnyxModel: ObservableObject {
         clearEdit()
         clearTemplateState()
         clearDailyNotesState()
-        starredOnly = false
+        localGraphPreferences = .defaults
+        localGraphPreferencesError = nil
         await engine.close()
         refreshRecentsAvailability()
     }
@@ -516,6 +528,8 @@ final class OnyxModel: ObservableObject {
         clearTemplateState()
         clearDailyNotesState()
         clearGlobalSearch()
+        localGraphPreferences = .defaults
+        localGraphPreferencesError = nil
         // A new session is a new vault: the pane starts on the document with nothing drawn around a
         // note that belonged to the vault that has gone.
         notePaneMode = .document
@@ -541,6 +555,8 @@ final class OnyxModel: ObservableObject {
             vaultPath = ""
             notes = []
             resetPane()
+            localGraphPreferences = .defaults
+            localGraphPreferencesError = nil
             error = message
             refreshRecentsAvailability()
         case let .value(listed):
@@ -548,6 +564,7 @@ final class OnyxModel: ObservableObject {
             notes = listed
             resetPane()
             if case let .value(tree) = await engine.tree() { treeEntries = tree }
+            restoreLocalGraphPreferences(for: path)
             error = nil
             // Only a vault that really opened is remembered, exactly as the desktop records it.
             recordRecent(path)
@@ -863,6 +880,33 @@ final class OnyxModel: ObservableObject {
     /// Reads the neighbourhood of `selected` again, for the pane's `Try again`.
     func reloadGraph() async {
         await loadGraph()
+    }
+
+    /// Persists local graph options and filters separately for each open vault.
+    func updateLocalGraphPreferences(_ preferences: IOSGraphPreferences) {
+        guard isOpen else { return }
+        localGraphPreferences = preferences
+        persistLocalGraphPreferences()
+    }
+
+    private func restoreLocalGraphPreferences(for vaultPath: String) {
+        do {
+            localGraphPreferences = try graphPreferencesStore.load(vaultPath: vaultPath)
+            localGraphPreferencesError = nil
+        } catch {
+            localGraphPreferences = .defaults
+            localGraphPreferencesError = "Local graph preferences could not be loaded: \(error.localizedDescription)"
+        }
+    }
+
+    private func persistLocalGraphPreferences() {
+        guard !vaultPath.isEmpty else { return }
+        do {
+            try graphPreferencesStore.save(localGraphPreferences, vaultPath: vaultPath)
+            localGraphPreferencesError = nil
+        } catch {
+            localGraphPreferencesError = "Local graph preferences could not be saved: \(error.localizedDescription)"
+        }
     }
 
     /// Reads the neighbourhood of `selected` and lays it out, replacing the current graph.
