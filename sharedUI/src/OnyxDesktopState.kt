@@ -621,7 +621,12 @@ class OnyxDesktopState(
     var localGraphOptions by mutableStateOf(LocalGraphOptions())
         private set
 
+    /** Filters and color groups saved independently for the local graph. */
+    var localGraphFilters by mutableStateOf(WholeVaultFilters())
+        private set
+
     private var localGraphOptionsChangedBeforeOpen = false
+    private var localGraphFiltersChangedBeforeOpen = false
     private var wholeVaultFiltersChangedBeforeOpen = false
 
     /** Why the last graph-preferences write failed, if it failed at all. */
@@ -1349,6 +1354,11 @@ class OnyxDesktopState(
                     } else {
                         graphPreferences.wholeVaultFilters
                     },
+                    localGraphFilters = if (localGraphFiltersChangedBeforeOpen) {
+                        localGraphFilters
+                    } else {
+                        graphPreferences.localGraphFilters
+                    },
                 )
                 if (!isCurrent(mine)) {
                     return@launch
@@ -1370,8 +1380,10 @@ class OnyxDesktopState(
                 clearGraph()
                 clearWholeVault()
                 localGraphOptions = preferencesToApply.localGraphOptions
+                localGraphFilters = preferencesToApply.localGraphFilters
                 wholeVaultFilters = preferencesToApply.wholeVaultFilters
                 localGraphOptionsChangedBeforeOpen = false
+                localGraphFiltersChangedBeforeOpen = false
                 wholeVaultFiltersChangedBeforeOpen = false
                 clearPropertyEdit()
                 clearPropertyDrafts()
@@ -1487,7 +1499,7 @@ class OnyxDesktopState(
 
     private fun persistGraphPreferences() {
         val vault = openedVault ?: return
-        val preferences = GraphPreferences(localGraphOptions, wholeVaultFilters)
+        val preferences = GraphPreferences(localGraphOptions, wholeVaultFilters, localGraphFilters)
         graphPreferencesError = null
         val previous = graphPreferencesPersistTail
         graphPreferencesPersistTail = scope.launch {
@@ -1699,6 +1711,17 @@ class OnyxDesktopState(
             persistGraphPreferences()
         }
         if (notePaneMode == NotePaneMode.Graph) loadGraph()
+    }
+
+    /** Updates local graph filters and saves them with the current vault's preferences. */
+    fun updateLocalGraphFilters(filters: WholeVaultFilters) {
+        if (localGraphFilters == filters) return
+        localGraphFilters = filters
+        if (openedVault == null) {
+            localGraphFiltersChangedBeforeOpen = true
+        } else {
+            persistGraphPreferences()
+        }
     }
 
     /**
