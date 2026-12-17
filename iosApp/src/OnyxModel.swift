@@ -941,7 +941,10 @@ final class OnyxModel: ObservableObject {
             }
             return true
         }
-        guard editing else { return false }
+        if !editing {
+            startEdit()
+            guard editing else { return false }
+        }
         noteBodyMode = mode
         return true
     }
