@@ -3762,3 +3762,68 @@ fn daily_notes_config_refuses_a_symlinked_config_file() {
     assert_eq!(stderr, "");
     assert_eq!(stray, "");
 }
+
+#[test]
+fn global_search_bare_terms_match_title_path_and_body() {
+    let workspace = tempdir().unwrap();
+    note_file(
+        workspace.path(),
+        "Projects/Release plan.md",
+        "---\ntitle: Release Plan\n---\n\nReview the release notes.\n",
+    );
+    note_file(
+        workspace.path(),
+        "Journal/Weekly.md",
+        "Review the release notes.\n",
+    );
+    let mut server = Server::open(workspace.path());
+
+    let response = server.request(json!({
+        "id": 1,
+        "cmd": "global-search",
+        "query": "release notes",
+    }));
+    let (status, stderr, stray) = server.close();
+
+    assert_eq!(response["ok"], json!(true), "{response}");
+    assert_eq!(
+        response["result"]["results"],
+        json!([
+            {
+                "title": "Weekly",
+                "path": "Journal/Weekly.md",
+                "type": "note",
+                "snippets": [{"line": 1, "text": "Review the release notes."}],
+            },
+            {
+                "title": "Release Plan",
+                "path": "Projects/Release plan.md",
+                "type": "note",
+                "snippets": [{"line": 5, "text": "Review the release notes."}],
+            },
+        ]),
+        "bare terms must all match and snippets must use one-based file lines"
+    );
+    assert!(status.success());
+    assert_eq!(stderr, "");
+    assert_eq!(stray, "");
+}
+
+#[test]
+fn global_search_rejects_an_empty_query() {
+    let workspace = tempdir().unwrap();
+    let mut server = Server::open(workspace.path());
+
+    let response = server.request(json!({
+        "id": 1,
+        "cmd": "global-search",
+        "query": "   ",
+    }));
+    let (status, stderr, stray) = server.close();
+
+    assert_eq!(response["ok"], json!(false), "{response}");
+    assert_eq!(response["error"], json!("Enter a nonempty search query"));
+    assert!(status.success());
+    assert_eq!(stderr, "");
+    assert_eq!(stray, "");
+}

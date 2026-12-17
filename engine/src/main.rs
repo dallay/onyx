@@ -1,10 +1,10 @@
 use clap::{Parser, Subcommand, ValueEnum};
 use onyx_cli::layout::{DEFAULT_MAX_ITERATIONS, DEFAULT_SEED, DEFAULT_TOLERANCE};
 use onyx_cli::{
-    Direction as FilterDirection, Edge, Frontmatter, Graph, LayoutOptions, Note, PropertyOp, Query,
-    Relation, Result, Selection, Session, TreeKind, Vault, broken_links_note, create_note_at,
-    created_payload, delete_payload, layout_payload, move_payload, notes_path, payload,
-    rename_payload, select, snapshots_payload, tree_payload, vault_graph_payload,
+    Direction as FilterDirection, Edge, Frontmatter, GlobalSearchHit, Graph, LayoutOptions, Note,
+    PropertyOp, Query, Relation, Result, Selection, Session, TreeKind, Vault, broken_links_note,
+    create_note_at, created_payload, delete_payload, layout_payload, move_payload, notes_path,
+    payload, rename_payload, select, snapshots_payload, tree_payload, vault_graph_payload,
 };
 use serde::Serialize;
 use std::io::{BufRead, Read, Write};
@@ -663,6 +663,7 @@ fn print_selection(graph: &Graph, selection: Selection) {
             graph.edges.len()
         ),
         Selection::Notes(notes) => print_notes(notes),
+        Selection::GlobalSearch(results) => print_global_search(results),
         Selection::Show(note) => print!("{}", note.source),
         Selection::Edges(edges) | Selection::Backlinks(edges) => print_edges(graph, edges),
         Selection::LocalGraph { nodes, edges } => {
@@ -670,6 +671,18 @@ fn print_selection(graph: &Graph, selection: Selection) {
                 println!("{} [hop {hop}, weight {weight}]", graph.notes[index].title);
             }
             print_edges(graph, edges);
+        }
+    }
+}
+
+fn print_global_search(results: Vec<GlobalSearchHit>) {
+    if results.is_empty() {
+        println!("No matching files.");
+    }
+    for result in results {
+        println!("{}  {}", result.title, result.path);
+        for snippet in result.snippets {
+            println!("  {}: {}", snippet.line, snippet.text);
         }
     }
 }
