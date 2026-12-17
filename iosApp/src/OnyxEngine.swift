@@ -326,6 +326,29 @@ final class VaultEngine: @unchecked Sendable {
         await perform { $0.graph(target) }
     }
 
+    /// The note-centred BFS graph, with independent depth and direction settings.
+    func localGraph(
+        _ target: String,
+        depth: Int,
+        outgoing: Bool,
+        backlinks: Bool,
+        internalLinks: Bool
+    ) async -> EngineAnswer<LocalGraphResult> {
+        await perform {
+            $0.localGraph(
+                target,
+                depth: depth,
+                outgoing: outgoing,
+                backlinks: backlinks,
+                internalLinks: internalLinks)
+        }
+    }
+
+    /// Advanced graph query matches, which contain note paths but never Markdown bodies.
+    func graphQuery(_ queries: [String]) async -> EngineAnswer<GraphQueryResult> {
+        await perform { $0.graphQuery(queries) }
+    }
+
     /// Replaces the body of `target` and answers the note as it now reads, or the engine's message.
     func saveBody(_ target: String, body: String) async -> EngineAnswer<NoteDocument> {
         await perform { $0.saveBody(target, body: body) }
@@ -663,6 +686,27 @@ private final class EngineCore: @unchecked Sendable {
             try client.graph(note: target, direction: EdgeDirection.both, predicate: nil, type: nil)
                 .edges
         }
+    }
+
+    func localGraph(
+        _ target: String,
+        depth: Int,
+        outgoing: Bool,
+        backlinks: Bool,
+        internalLinks: Bool
+    ) -> EngineAnswer<LocalGraphResult> {
+        answer { client in
+            let options = LocalGraphOptions(
+                depth: Int32(depth),
+                outgoing: outgoing,
+                backlinks: backlinks,
+                internalLinks: internalLinks)
+            return try client.localGraph(note: target, options: options)
+        }
+    }
+
+    func graphQuery(_ queries: [String]) -> EngineAnswer<GraphQueryResult> {
+        answer { client in try client.graphQuery(queries: queries) }
     }
 
     func close() {
