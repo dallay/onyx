@@ -3901,3 +3901,168 @@ fn global_search_rejects_unclosed_and_empty_quotes() {
     assert_eq!(stderr, "");
     assert_eq!(stray, "");
 }
+
+#[test]
+fn global_search_file_path_content_and_line_operators_filter_notes() {
+    let workspace = tempdir().unwrap();
+    note_file(
+        workspace.path(),
+        "Projects/Release plan.md",
+        "---\ntitle: Project overview\n---\n\nUnrelated first line.\nReview the staged release notes.\n",
+    );
+    note_file(
+        workspace.path(),
+        "Archive/Other.md",
+        "---\ntitle: Release plan\n---\n\nUnrelated body.\n",
+    );
+    let mut server = Server::open(workspace.path());
+
+    let by_file = server.request(json!({
+        "id": 1,
+        "cmd": "global-search",
+        "query": "file:\"release plan\"",
+    }));
+    let by_path = server.request(json!({
+        "id": 2,
+        "cmd": "global-search",
+        "query": "path:Projects",
+    }));
+    let by_content = server.request(json!({
+        "id": 3,
+        "cmd": "global-search",
+        "query": "content:\"staged release notes\"",
+    }));
+    let by_line = server.request(json!({
+        "id": 4,
+        "cmd": "global-search",
+        "query": "line:\"staged release notes\"",
+    }));
+    let (status, stderr, stray) = server.close();
+
+    for response in [&by_file, &by_path, &by_content, &by_line] {
+        assert_eq!(response["ok"], json!(true), "{response}");
+    }
+    assert_eq!(
+        by_file["result"]["results"][0]["path"],
+        "Projects/Release plan.md"
+    );
+    assert_eq!(by_file["result"]["results"][0]["snippets"], json!([]));
+    assert_eq!(
+        by_path["result"]["results"][0]["path"],
+        "Projects/Release plan.md"
+    );
+    for response in [&by_content, &by_line] {
+        assert_eq!(
+            response["result"]["results"],
+            json!([{
+                "title": "Project overview",
+                "path": "Projects/Release plan.md",
+                "type": "note",
+                "snippets": [{"line": 6, "text": "Review the staged release notes."}],
+            }])
+        );
+    }
+    assert!(status.success());
+    assert_eq!(stderr, "");
+    assert_eq!(stray, "");
+}
+
+#[test]
+fn global_search_tag_operator_matches_frontmatter_and_inline_but_not_code() {
+    let workspace = tempdir().unwrap();
+    note_file(
+        workspace.path(),
+        "Frontmatter.md",
+        "---\ntags: [saas]\n---\n\nFrontmatter tag.\n",
+    );
+    note_file(
+        workspace.path(),
+        "Inline.md",
+        "A note with the #backend tag.\n",
+    );
+    note_file(workspace.path(), "Code.md", "```text\n#hidden\n```\n");
+    let mut server = Server::open(workspace.path());
+
+    let frontmatter = server.request(json!({
+        "id": 1,
+        "cmd": "global-search",
+        "query": "tag:#saas",
+    }));
+    let inline = server.request(json!({
+        "id": 2,
+        "cmd": "global-search",
+        "query": "tag:#backend",
+    }));
+    let code = server.request(json!({
+        "id": 3,
+        "cmd": "global-search",
+        "query": "tag:#hidden",
+    }));
+    let (status, stderr, stray) = server.close();
+
+    assert_eq!(frontmatter["ok"], json!(true), "{frontmatter}");
+    assert_eq!(
+        frontmatter["result"]["results"][0]["path"],
+        "Frontmatter.md"
+    );
+    assert_eq!(inline["ok"], json!(true), "{inline}");
+    assert_eq!(inline["result"]["results"][0]["path"], "Inline.md");
+    assert_eq!(code["ok"], json!(true), "{code}");
+    assert_eq!(code["result"]["results"], json!([]));
+    assert!(status.success());
+    assert_eq!(stderr, "");
+    assert_eq!(stray, "");
+}
+
+#[test]
+fn global_search_combines_operator_filters_and_keeps_unknown_prefixes_literal() {
+    let workspace = tempdir().unwrap();
+    note_file(
+        workspace.path(),
+        "Projects/Release.md",
+        "---\ntags: [saas]\n---\n\nLine one.\nLine two: verify the staged release notes.\nThe status:ready value is literal text.\n",
+    );
+    let mut server = Server::open(workspace.path());
+
+    let combined = server.request(json!({
+        "id": 1,
+        "cmd": "global-search",
+        "query": "path:Projects tag:saas line:\"Line two\"",
+    }));
+    let unknown = server.request(json!({
+        "id": 2,
+        "cmd": "global-search",
+        "query": "status:ready",
+    }));
+    let empty_operator = server.request(json!({
+        "id": 3,
+        "cmd": "global-search",
+        "query": "path:",
+    }));
+    let (status, stderr, stray) = server.close();
+
+    assert_eq!(combined["ok"], json!(true), "{combined}");
+    assert_eq!(
+        combined["result"]["results"][0]["path"],
+        "Projects/Release.md"
+    );
+    assert_eq!(
+        combined["result"]["results"][0]["snippets"],
+        json!([{"line": 6, "text": "Line two: verify the staged release notes."}])
+    );
+    assert_eq!(unknown["ok"], json!(true), "{unknown}");
+    assert_eq!(
+        unknown["result"]["results"][0]["path"],
+        "Projects/Release.md"
+    );
+    assert_eq!(empty_operator["ok"], json!(false), "{empty_operator}");
+    assert!(
+        empty_operator["error"]
+            .as_str()
+            .unwrap()
+            .contains("nonempty value")
+    );
+    assert!(status.success());
+    assert_eq!(stderr, "");
+    assert_eq!(stray, "");
+}
