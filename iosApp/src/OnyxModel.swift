@@ -4,6 +4,13 @@ import Foundation
 import KotlinModules
 import SwiftUI
 
+/// How the selected note's Markdown body is presented.
+enum NoteBodyMode: Hashable {
+    case read
+    case livePreview
+    case source
+}
+
 /// Which of the note screen's two views is on screen.
 ///
 /// The screen reads one note either way; the mode only decides whether it draws the note's document or
@@ -158,6 +165,9 @@ final class OnyxModel: ObservableObject {
 
     /// Whether the editor is open on the body of `editedNote`.
     @Published private(set) var editing = false
+
+    /// The selected read or edit presentation for the body of the open note.
+    @Published private(set) var noteBodyMode = NoteBodyMode.read
 
     /// The body being edited, without the frontmatter of the note it belongs to.
     @Published var draft = ""
@@ -916,6 +926,27 @@ final class OnyxModel: ObservableObject {
         clearSlashCommandState()
         audioRecordingError = nil
         editing = true
+        noteBodyMode = .livePreview
+    }
+
+    /// Selects a body presentation without replacing the draft or its caret.
+    @discardableResult
+    func selectNoteBodyMode(_ mode: NoteBodyMode) -> Bool {
+        if mode == .read {
+            guard !hasUnsavedDraft else { return false }
+            if editing {
+                cancelEdit()
+            } else {
+                noteBodyMode = .read
+            }
+            return true
+        }
+        if !editing {
+            startEdit()
+            guard editing else { return false }
+        }
+        noteBodyMode = mode
+        return true
     }
 
     /// Recomputes the slash token after the body or selection changes in the native editor.
@@ -2222,6 +2253,7 @@ final class OnyxModel: ObservableObject {
             pendingAudioPaths = []
         }
         editing = false
+        noteBodyMode = .read
         editedNote = nil
         draft = ""
         draftSelection = NSRange(location: 0, length: 0)
