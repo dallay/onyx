@@ -301,69 +301,13 @@ private fun WholeVaultToolbar(
                 enabled = view.isMoved && !busy,
             )
         }
-        FlowRow(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(Onyx.space.md),
-            verticalArrangement = Arrangement.spacedBy(Onyx.space.xs),
-        ) {
-            BasicTextField(
-                value = filters.searchQuery,
-                onValueChange = { query -> state.updateWholeVaultFilters(filters.copy(searchQuery = query)) },
-                modifier = Modifier
-                    .width(240.dp)
-                    .border(1.dp, Onyx.colors.borderStrong, RoundedCornerShape(Onyx.radius.chip))
-                    .clip(RoundedCornerShape(Onyx.radius.chip))
-                    .padding(horizontal = Onyx.space.sm, vertical = Onyx.space.sm)
-                    .semantics(mergeDescendants = true) {
-                        contentDescription = "Search notes; supports path:, tag:, line:, /regex/ and line:/regex/"
-                        editableText = AnnotatedString(filters.searchQuery)
-                        setText { value ->
-                            state.updateWholeVaultFilters(filters.copy(searchQuery = value.text))
-                            true
-                        }
-                    },
-                textStyle = MaterialTheme.typography.bodyMedium.copy(color = Onyx.colors.textPrimary),
-                cursorBrush = SolidColor(Onyx.colors.accent),
-                singleLine = true,
-                decorationBox = { inner ->
-                    Box {
-                        if (filters.searchQuery.isEmpty()) {
-                            Text(
-                                text = "Search… (path:, tag:, line:, /regex/)",
-                                style = MaterialTheme.typography.bodyMedium,
-                                color = Onyx.colors.textTertiary,
-                            )
-                        }
-                        inner()
-                    }
-                },
-            )
-            WholeVaultFilterToggle("Attachments", filters.showAttachments) { checked ->
-                state.updateWholeVaultFilters(filters.copy(showAttachments = checked))
-            }
-            WholeVaultFilterToggle("Tags", filters.showTags) { checked ->
-                state.updateWholeVaultFilters(filters.copy(showTags = checked))
-            }
-            WholeVaultFilterToggle("Orphans", filters.showOrphans) { checked ->
-                state.updateWholeVaultFilters(filters.copy(showOrphans = checked))
-            }
-            WholeVaultFilterToggle("Unresolved", filters.showUnresolved) { checked ->
-                state.updateWholeVaultFilters(filters.copy(showUnresolved = checked))
-            }
-            OnyxSecondaryButton(
-                label = "Clear filters",
-                onClick = { state.updateWholeVaultFilters(WholeVaultFilters()) },
-                enabled = filters != WholeVaultFilters(),
-            )
-        }
-        state.wholeVaultQueryErrors[filters.searchQuery]?.let { error ->
-            Text(
-                text = error,
-                modifier = Modifier.fillMaxWidth(),
-                style = Onyx.type.caption,
-                color = colors.dangerText,
-            )
-        }
+        GraphFilterControls(
+            filters = filters,
+            queryErrors = state.wholeVaultQueryErrors,
+            queryBusy = state.wholeVaultQueryBusy,
+            searchDescription = "Search notes; supports path:, tag:, line:, /regex/ and line:/regex/",
+            onFiltersChanged = state::updateWholeVaultFilters,
+        )
         if (filters.colorGroups.isNotEmpty()) {
             Column(verticalArrangement = Arrangement.spacedBy(Onyx.space.xs)) {
                 filters.colorGroups.forEach { group ->
@@ -516,18 +460,6 @@ private fun WholeVaultToolbar(
                 enabled = !busy && !state.wholeVaultQueryBusy && timelapseStarted,
             )
         }
-    }
-}
-
-@Composable
-private fun WholeVaultFilterToggle(label: String, checked: Boolean, onCheckedChange: (Boolean) -> Unit) {
-    Row(verticalAlignment = Alignment.CenterVertically) {
-        Checkbox(
-            checked = checked,
-            onCheckedChange = onCheckedChange,
-            modifier = Modifier.semantics { contentDescription = "Show $label" },
-        )
-        Text(text = label, style = Onyx.type.caption, color = Onyx.colors.textSecondary)
     }
 }
 
