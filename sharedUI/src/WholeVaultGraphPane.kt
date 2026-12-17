@@ -1,8 +1,6 @@
 package com.dallay.onyx
 
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -15,11 +13,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.text.BasicTextField
-import androidx.compose.material3.Checkbox
 import androidx.compose.material3.LinearProgressIndicator
-import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
@@ -30,25 +24,18 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.semantics.contentDescription
-import androidx.compose.ui.semantics.editableText
-import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
-import androidx.compose.ui.semantics.setText
-import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.unit.dp
 import com.dallay.onyx.graphcanvas.GraphCanvas
 import com.dallay.onyx.graphcanvas.GraphCanvasState
 import com.dallay.onyx.graphcanvas.GraphStyle
 import com.dallay.onyx.graphmodel.GRAPH_ZOOM_STEP
-import com.dallay.onyx.graphmodel.WholeVaultColorGroup
 import com.dallay.onyx.graphmodel.WholeVaultFilters
 import com.dallay.onyx.graphmodel.WHOLE_VAULT_NODE_CAP
 import com.dallay.onyx.graphmodel.WholeVaultPicture
 import com.dallay.onyx.graphmodel.zoomCompensatedDotScale
-import java.util.UUID
 
 /**
  * How many layout iterations the whole-vault picture may ask the engine for.
@@ -238,8 +225,6 @@ private fun WholeVaultToolbar(
     val colors = Onyx.colors
     val palette = remember(colors) { graphKindColors(colors) }
     val filters = state.wholeVaultFilters
-    var groupQuery by remember(state.openedVault) { mutableStateOf("") }
-    var groupColorIndex by remember(state.openedVault) { mutableStateOf(0) }
     val timelapseTotal = state.notes.size
     val timelapseStarted = state.wholeVaultTimelapseVisibleNoteIndices != null ||
         state.wholeVaultTimelapseElapsedMillis > 0L || state.wholeVaultTimelapseRevealCount > 0
@@ -268,7 +253,7 @@ private fun WholeVaultToolbar(
                                 .clip(CircleShape)
                                 .background(
                                     if (kind.startsWith("group:")) {
-                                        wholeVaultGroupColor(kind.removePrefix("group:"), palette)
+                                        graphFilterGroupColor(kind.removePrefix("group:"), palette)
                                     } else {
                                         graphKindColor(kind, picture.kinds, palette)
                                     },
@@ -305,129 +290,11 @@ private fun WholeVaultToolbar(
             filters = filters,
             queryErrors = state.wholeVaultQueryErrors,
             queryBusy = state.wholeVaultQueryBusy,
+            scopeKey = state.openedVault,
             searchDescription = "Search notes; supports path:, tag:, line:, /regex/ and line:/regex/",
+            groupDescription = "Color group query",
             onFiltersChanged = state::updateWholeVaultFilters,
         )
-        if (filters.colorGroups.isNotEmpty()) {
-            Column(verticalArrangement = Arrangement.spacedBy(Onyx.space.xs)) {
-                filters.colorGroups.forEach { group ->
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(Onyx.space.sm),
-                    ) {
-                        Checkbox(
-                            checked = group.visible,
-                            onCheckedChange = { visible ->
-                                state.updateWholeVaultFilters(
-                                    filters.copy(
-                                        colorGroups = filters.colorGroups.map { current ->
-                                            if (current.id == group.id) current.copy(visible = visible) else current
-                                        },
-                                    ),
-                                )
-                            },
-                            modifier = Modifier.semantics { contentDescription = "Show group ${group.query}" },
-                        )
-                        Box(
-                            Modifier
-                                .size(10.dp)
-                                .clip(CircleShape)
-                                .background(wholeVaultGroupColor(group.color, palette)),
-                        )
-                        Text(
-                            text = group.query,
-                            modifier = Modifier.weight(1f),
-                            style = Onyx.type.caption,
-                            color = colors.textSecondary,
-                            maxLines = 1,
-                        )
-                        OnyxSecondaryButton(
-                            label = "Remove group",
-                            onClick = {
-                                state.updateWholeVaultFilters(
-                                    filters.copy(colorGroups = filters.colorGroups.filterNot { it.id == group.id }),
-                                )
-                            },
-                        )
-                    }
-                    state.wholeVaultQueryErrors[group.query]?.let { error ->
-                        Text(text = error, style = Onyx.type.caption, color = colors.dangerText)
-                    }
-                }
-            }
-        }
-        FlowRow(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(Onyx.space.md),
-            verticalArrangement = Arrangement.spacedBy(Onyx.space.xs),
-        ) {
-            BasicTextField(
-                value = groupQuery,
-                onValueChange = { groupQuery = it },
-                modifier = Modifier
-                    .width(220.dp)
-                    .border(1.dp, Onyx.colors.borderStrong, RoundedCornerShape(Onyx.radius.chip))
-                    .clip(RoundedCornerShape(Onyx.radius.chip))
-                    .padding(horizontal = Onyx.space.sm, vertical = Onyx.space.sm)
-                    .semantics(mergeDescendants = true) {
-                        contentDescription = "Color group query"
-                        editableText = AnnotatedString(groupQuery)
-                        setText { value ->
-                            groupQuery = value.text
-                            true
-                        }
-                    },
-                textStyle = MaterialTheme.typography.bodyMedium.copy(color = colors.textPrimary),
-                cursorBrush = SolidColor(colors.accent),
-                singleLine = true,
-                decorationBox = { inner ->
-                    Box {
-                        if (groupQuery.isEmpty()) {
-                            Text(
-                                text = "Group query (path:, tag:, line:, /regex/)",
-                                style = MaterialTheme.typography.bodyMedium,
-                                color = colors.textTertiary,
-                            )
-                        }
-                        inner()
-                    }
-                },
-            )
-            palette.forEachIndexed { index, color ->
-                val selected = index == groupColorIndex
-                Box(
-                    modifier = Modifier
-                        .size(22.dp)
-                        .clip(CircleShape)
-                        .background(color)
-                        .clickable { groupColorIndex = index }
-                        .semantics {
-                            contentDescription = "Use color ${index + 1} for new group"
-                            this.selected = selected
-                        },
-                )
-            }
-            OnyxSecondaryButton(
-                label = "Add color group",
-                onClick = {
-                    val query = groupQuery.trim()
-                    if (query.isNotEmpty()) {
-                        state.updateWholeVaultFilters(
-                            filters.copy(
-                                colorGroups = filters.colorGroups + WholeVaultColorGroup(
-                                    id = UUID.randomUUID().toString(),
-                                    query = query,
-                                    color = "palette-$groupColorIndex",
-                                ),
-                            ),
-                        )
-                        groupQuery = ""
-                    }
-                },
-                enabled = groupQuery.isNotBlank() && !busy,
-            )
-        }
         Row(
             modifier = Modifier.fillMaxWidth(),
             verticalAlignment = Alignment.CenterVertically,
@@ -508,7 +375,7 @@ private fun wholeVaultStyle(picture: WholeVaultPicture): GraphStyle {
             background = colors.window,
             colorOf = { kind ->
                 if (kind.startsWith("group:")) {
-                    wholeVaultGroupColor(kind.removePrefix("group:"), palette)
+                    graphFilterGroupColor(kind.removePrefix("group:"), palette)
                 } else {
                     graphKindColor(kind, kinds, palette)
                 }
@@ -539,11 +406,4 @@ private fun wholeVaultStyle(picture: WholeVaultPicture): GraphStyle {
             panelRadius = Onyx.radius.control,
         )
     }
-}
-
-private fun wholeVaultGroupColor(color: String, palette: List<Color>): Color {
-    if (palette.isEmpty()) return Color.Unspecified
-    val selectedIndex = color.removePrefix("palette-").toIntOrNull()
-    val fallbackIndex = color.hashCode().ushr(1) % palette.size
-    return palette.getOrNull(selectedIndex ?: fallbackIndex) ?: palette[fallbackIndex]
 }
