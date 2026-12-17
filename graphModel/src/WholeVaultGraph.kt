@@ -362,7 +362,16 @@ fun wholeVaultPicture(
     )
 }
 
-private fun VaultNote.matchesQueryMetadata(query: String): Boolean {
+private fun VaultNote.matchesQueryMetadata(query: String): Boolean =
+    graphNodeMatchesQueryMetadata(path, title, tags, query)
+
+/** Metadata-only query fallback shared by local and whole-vault graph projections. */
+internal fun graphNodeMatchesQueryMetadata(
+    path: String,
+    title: String,
+    tags: List<String>,
+    query: String,
+): Boolean {
     if (query.isEmpty()) return true
     val pattern = when {
         query.startsWith("line:") -> return false
