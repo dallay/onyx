@@ -333,14 +333,23 @@ private struct EmbeddedNoteView: View {
                         }
                     }
                 case "file":
-                    let url = URL(fileURLWithPath: model.vaultPath, isDirectory: true)
-                        .appendingPathComponent(resolved.path).standardizedFileURL
-                    if url.path.hasPrefix(URL(fileURLWithPath: model.vaultPath).standardizedFileURL.path + "/"),
-                       isInlineImagePath(resolved.path)
-                    {
-                        LocalAttachmentImage(url: url, alt: target)
+                    let vaultRoot = URL(fileURLWithPath: model.vaultPath, isDirectory: true)
+                    if let url = IOSVaultMediaURL.resolve(vaultRoot: vaultRoot, relativePath: resolved.path) {
+                        switch MarkdownKt.markdownEmbedFileClass(path: resolved.path) {
+                        case "image":
+                            LocalAttachmentImage(url: url, alt: target)
+                        case "audio":
+                            IOSMediaPlaybackView(url: url, isVideo: false).id(url)
+                        case "video":
+                            IOSMediaPlaybackView(url: url, isVideo: true).id(url)
+                        default:
+                            ShareLink(item: url) {
+                                Label("Open or share attachment: \(resolved.path)", systemImage: "paperclip")
+                            }
+                            .foregroundStyle(.secondary)
+                        }
                     } else {
-                        Label("Attachment: \(resolved.path)", systemImage: "paperclip")
+                        Label("Attachment unavailable: \(resolved.path)", systemImage: "exclamationmark.triangle")
                             .foregroundStyle(.secondary)
                     }
                 default:
@@ -487,10 +496,6 @@ private func isRemoteImageAddress(_ address: String) -> Bool {
     else { return false }
     let extensionName = (components.path as NSString).pathExtension.lowercased()
     return REMOTE_IMAGE_EXTENSIONS.contains(extensionName)
-}
-
-private func isInlineImagePath(_ path: String) -> Bool {
-    ["png", "jpg", "jpeg", "gif", "webp", "bmp"].contains((path as NSString).pathExtension.lowercased())
 }
 
 private struct LocalAttachmentImage: View {

@@ -72,4 +72,12 @@ class EmbedsTest {
         assertEquals(EmbedFileClass.Video, embedFileClass("Clips/intro.mp4"))
         assertEquals(EmbedFileClass.Video, embedFileClass("Clips/intro.MOV"))
     }
+
+    @Test
+    fun `native renderers receive stable file class names`() {
+        assertEquals("image", markdownEmbedFileClass("Images/cover.png"))
+        assertEquals("audio", markdownEmbedFileClass("Audio/voice.wav"))
+        assertEquals("video", markdownEmbedFileClass("Clips/intro.mp4"))
+        assertEquals("card", markdownEmbedFileClass("Documents/guide.pdf"))
+    }
 }
