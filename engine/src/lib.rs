@@ -4774,16 +4774,31 @@ pub struct GraphResponse<'a> {
 }
 
 #[derive(Serialize)]
-pub struct LocalGraphNodeJson<'a> {
-    note: NoteJson<'a>,
+pub struct LocalGraphNodeJson {
+    index: usize,
+    id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    note_id: Option<String>,
+    path: String,
+    title: String,
+    kind: String,
+    tags: Vec<String>,
+    node_type: &'static str,
     hop: usize,
     weight: f32,
 }
 
 #[derive(Serialize)]
+pub struct LocalGraphEdgeJson {
+    source: usize,
+    target: usize,
+    predicate: String,
+}
+
+#[derive(Serialize)]
 pub struct LocalGraphResponse<'a> {
-    nodes: Vec<LocalGraphNodeJson<'a>>,
-    edges: Vec<EdgeJson<'a>>,
+    nodes: Vec<LocalGraphNodeJson>,
+    edges: Vec<LocalGraphEdgeJson>,
     warnings: &'a [String],
 }
 
@@ -5185,6 +5200,245 @@ pub fn vault_graph_payload(graph: &Graph) -> Payload<'_> {
     })
 }
 
+struct LocalGraphSyntheticNode {
+    id: String,
+    path: String,
+    title: String,
+    kind: &'static str,
+    tags: Vec<String>,
+    node_type: &'static str,
+    hop: usize,
+    weight: f32,
+}
+
+fn insert_local_synthetic_node(
+    nodes: &mut BTreeMap<String, LocalGraphSyntheticNode>,
+    key: String,
+    node: LocalGraphSyntheticNode,
+) {
+    if nodes
+        .get(&key)
+        .is_none_or(|existing| node.hop < existing.hop)
+    {
+        nodes.insert(key, node);
+    }
+}
+
+fn append_local_synthetic_nodes(
+    nodes: &mut Vec<LocalGraphNodeJson>,
+    node_ids: &mut BTreeSet<String>,
+    synthetics: BTreeMap<String, LocalGraphSyntheticNode>,
+) -> BTreeMap<String, usize> {
+    synthetics
+        .into_iter()
+        .map(|(key, mut node)| {
+            let index = nodes.len();
+            node.id = unique_graph_node_id(node.id, node_ids);
+            nodes.push(LocalGraphNodeJson {
+                index,
+                id: node.id,
+                note_id: None,
+                path: node.path,
+                title: node.title,
+                kind: node.kind.to_owned(),
+                tags: node.tags,
+                node_type: node.node_type,
+                hop: node.hop,
+                weight: node.weight,
+            });
+            (key, index)
+        })
+        .collect()
+}
+
+fn local_graph_payload<'a>(
+    graph: &'a Graph,
+    note_nodes: Vec<(usize, usize, f32)>,
+    note_edges: Vec<&'a Edge>,
+) -> LocalGraphResponse<'a> {
+    let mut nodes = Vec::with_capacity(note_nodes.len());
+    let mut note_slots = BTreeMap::new();
+    let mut node_ids = BTreeSet::new();
+    for (graph_index, hop, weight) in &note_nodes {
+        let note = &graph.notes[*graph_index];
+        let index = nodes.len();
+        let id = format!("path:{}", note.relative_path);
+        node_ids.insert(id.clone());
+        note_slots.insert(*graph_index, index);
+        nodes.push(LocalGraphNodeJson {
+            index,
+            id,
+            note_id: note.metadata.id.clone(),
+            path: note.relative_path.clone(),
+            title: note.title.clone(),
+            kind: note.kind.clone(),
+            tags: note.metadata.tags.clone(),
+            node_type: "note",
+            hop: *hop,
+            weight: *weight,
+        });
+    }
+
+    let mut attachments = BTreeMap::new();
+    let mut tags = BTreeMap::new();
+    let mut unresolved = BTreeMap::new();
+    for (graph_index, hop, weight) in &note_nodes {
+        let note = &graph.notes[*graph_index];
+        for tag in &note.metadata.tags {
+            let title = tag.trim().trim_start_matches('#').trim();
+            if !title.is_empty() {
+                let path = format!("tag:{title}");
+                insert_local_synthetic_node(
+                    &mut tags,
+                    normalize(title),
+                    LocalGraphSyntheticNode {
+                        id: path.clone(),
+                        path,
+                        title: title.to_owned(),
+                        kind: "Tag",
+                        tags: vec![title.to_owned()],
+                        node_type: "tag",
+                        hop: *hop,
+                        weight: *weight,
+                    },
+                );
+            }
+        }
+        for name in &note.links {
+            if graph.resolve_body_link(name).is_ok() {
+                continue;
+            }
+            if let Some(attachment_index) = graph.attachment_index(name) {
+                let path = graph.attachments[attachment_index].clone();
+                let title = Path::new(&path)
+                    .file_stem()
+                    .and_then(|stem| stem.to_str())
+                    .unwrap_or(&path)
+                    .to_owned();
+                insert_local_synthetic_node(
+                    &mut attachments,
+                    normalize(&path),
+                    LocalGraphSyntheticNode {
+                        id: format!("attachment:{path}"),
+                        path,
+                        title,
+                        kind: "Attachment",
+                        tags: Vec::new(),
+                        node_type: "attachment",
+                        hop: *hop,
+                        weight: *weight,
+                    },
+                );
+            } else {
+                let title = link_name(name).trim();
+                if !title.is_empty() {
+                    let path = format!("unresolved:{title}");
+                    insert_local_synthetic_node(
+                        &mut unresolved,
+                        normalize(title),
+                        LocalGraphSyntheticNode {
+                            id: path.clone(),
+                            path,
+                            title: title.to_owned(),
+                            kind: "Unresolved",
+                            tags: Vec::new(),
+                            node_type: "unresolved",
+                            hop: *hop,
+                            weight: *weight,
+                        },
+                    );
+                }
+            }
+        }
+        for relation in &note.metadata.relations {
+            let title = relation.target.trim();
+            if relation.predicate.trim().is_empty()
+                || title.is_empty()
+                || graph.resolve(title).is_ok()
+            {
+                continue;
+            }
+            let path = format!("unresolved:{title}");
+            insert_local_synthetic_node(
+                &mut unresolved,
+                normalize(title),
+                LocalGraphSyntheticNode {
+                    id: path.clone(),
+                    path,
+                    title: title.to_owned(),
+                    kind: "Unresolved",
+                    tags: Vec::new(),
+                    node_type: "unresolved",
+                    hop: *hop,
+                    weight: *weight,
+                },
+            );
+        }
+    }
+
+    let attachment_slots = append_local_synthetic_nodes(&mut nodes, &mut node_ids, attachments);
+    let tag_slots = append_local_synthetic_nodes(&mut nodes, &mut node_ids, tags);
+    let unresolved_slots = append_local_synthetic_nodes(&mut nodes, &mut node_ids, unresolved);
+
+    let mut relationships = BTreeSet::new();
+    for edge in note_edges {
+        let source = note_slots[&edge.source];
+        let target = note_slots[&edge.target];
+        relationships.insert((source, edge.predicate.clone(), target));
+    }
+    for (graph_index, _, _) in &note_nodes {
+        let source = note_slots[graph_index];
+        let note = &graph.notes[*graph_index];
+        for tag in &note.metadata.tags {
+            let title = tag.trim().trim_start_matches('#').trim();
+            if let Some(&target) = tag_slots.get(&normalize(title)) {
+                relationships.insert((source, "TAG".to_owned(), target));
+            }
+        }
+        for name in &note.links {
+            if graph.resolve_body_link(name).is_ok() {
+                continue;
+            }
+            if let Some(attachment_index) = graph.attachment_index(name) {
+                let key = normalize(&graph.attachments[attachment_index]);
+                if let Some(&target) = attachment_slots.get(&key) {
+                    relationships.insert((source, "LINKS".to_owned(), target));
+                }
+            } else {
+                let key = normalize(link_name(name).trim());
+                if let Some(&target) = unresolved_slots.get(&key) {
+                    relationships.insert((source, "LINKS".to_owned(), target));
+                }
+            }
+        }
+        for relation in &note.metadata.relations {
+            let title = relation.target.trim();
+            if relation.predicate.trim().is_empty()
+                || title.is_empty()
+                || graph.resolve(title).is_ok()
+            {
+                continue;
+            }
+            if let Some(&target) = unresolved_slots.get(&normalize(title)) {
+                relationships.insert((source, relation.predicate.trim().to_uppercase(), target));
+            }
+        }
+    }
+
+    LocalGraphResponse {
+        nodes,
+        edges: relationships
+            .into_iter()
+            .map(|(source, predicate, target)| LocalGraphEdgeJson {
+                source,
+                target,
+                predicate,
+            })
+            .collect(),
+        warnings: &graph.warnings,
+    }
+}
+
 fn graph_query_payload(graph: &Graph, queries: &[String]) -> Payload<'static> {
     let results = queries
         .iter()
@@ -5349,21 +5603,9 @@ pub fn payload<'a>(graph: &'a Graph, selection: Selection<'a>) -> Payload<'a> {
                 .collect(),
             warnings: &graph.warnings,
         }),
-        Selection::LocalGraph { nodes, edges } => Payload::LocalGraph(LocalGraphResponse {
-            nodes: nodes
-                .into_iter()
-                .map(|(index, hop, weight)| LocalGraphNodeJson {
-                    note: NoteJson::of(&graph.notes[index]),
-                    hop,
-                    weight,
-                })
-                .collect(),
-            edges: edges
-                .into_iter()
-                .map(|edge| edge_json(graph, edge))
-                .collect(),
-            warnings: &graph.warnings,
-        }),
+        Selection::LocalGraph { nodes, edges } => {
+            Payload::LocalGraph(local_graph_payload(graph, nodes, edges))
+        }
         Selection::Backlinks(edges) => Payload::Backlinks(BacklinksResponse {
             backlinks: edges
                 .into_iter()
