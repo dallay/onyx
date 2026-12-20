@@ -238,8 +238,6 @@ private fun WholeVaultToolbar(
     val colors = Onyx.colors
     val palette = remember(colors) { graphKindColors(colors) }
     val filters = state.wholeVaultFilters
-    var groupQuery by remember(state.openedVault) { mutableStateOf("") }
-    var groupColorIndex by remember(state.openedVault) { mutableStateOf(0) }
     val timelapseTotal = state.notes.size
     val timelapseStarted = state.wholeVaultTimelapseVisibleNoteIndices != null ||
         state.wholeVaultTimelapseElapsedMillis > 0L || state.wholeVaultTimelapseRevealCount > 0
@@ -268,7 +266,7 @@ private fun WholeVaultToolbar(
                                 .clip(CircleShape)
                                 .background(
                                     if (kind.startsWith("group:")) {
-                                        wholeVaultGroupColor(kind.removePrefix("group:"), palette)
+                                        graphFilterGroupColor(kind.removePrefix("group:"), palette)
                                     } else {
                                         graphKindColor(kind, picture.kinds, palette)
                                     },
@@ -301,189 +299,15 @@ private fun WholeVaultToolbar(
                 enabled = view.isMoved && !busy,
             )
         }
-        FlowRow(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(Onyx.space.md),
-            verticalArrangement = Arrangement.spacedBy(Onyx.space.xs),
-        ) {
-            BasicTextField(
-                value = filters.searchQuery,
-                onValueChange = { query -> state.updateWholeVaultFilters(filters.copy(searchQuery = query)) },
-                modifier = Modifier
-                    .width(240.dp)
-                    .border(1.dp, Onyx.colors.borderStrong, RoundedCornerShape(Onyx.radius.chip))
-                    .clip(RoundedCornerShape(Onyx.radius.chip))
-                    .padding(horizontal = Onyx.space.sm, vertical = Onyx.space.sm)
-                    .semantics(mergeDescendants = true) {
-                        contentDescription = "Search notes; supports path:, tag:, line:, /regex/ and line:/regex/"
-                        editableText = AnnotatedString(filters.searchQuery)
-                        setText { value ->
-                            state.updateWholeVaultFilters(filters.copy(searchQuery = value.text))
-                            true
-                        }
-                    },
-                textStyle = MaterialTheme.typography.bodyMedium.copy(color = Onyx.colors.textPrimary),
-                cursorBrush = SolidColor(Onyx.colors.accent),
-                singleLine = true,
-                decorationBox = { inner ->
-                    Box {
-                        if (filters.searchQuery.isEmpty()) {
-                            Text(
-                                text = "Search… (path:, tag:, line:, /regex/)",
-                                style = MaterialTheme.typography.bodyMedium,
-                                color = Onyx.colors.textTertiary,
-                            )
-                        }
-                        inner()
-                    }
-                },
-            )
-            WholeVaultFilterToggle("Attachments", filters.showAttachments) { checked ->
-                state.updateWholeVaultFilters(filters.copy(showAttachments = checked))
-            }
-            WholeVaultFilterToggle("Tags", filters.showTags) { checked ->
-                state.updateWholeVaultFilters(filters.copy(showTags = checked))
-            }
-            WholeVaultFilterToggle("Orphans", filters.showOrphans) { checked ->
-                state.updateWholeVaultFilters(filters.copy(showOrphans = checked))
-            }
-            WholeVaultFilterToggle("Unresolved", filters.showUnresolved) { checked ->
-                state.updateWholeVaultFilters(filters.copy(showUnresolved = checked))
-            }
-            OnyxSecondaryButton(
-                label = "Clear filters",
-                onClick = { state.updateWholeVaultFilters(WholeVaultFilters()) },
-                enabled = filters != WholeVaultFilters(),
-            )
-        }
-        state.wholeVaultQueryErrors[filters.searchQuery]?.let { error ->
-            Text(
-                text = error,
-                modifier = Modifier.fillMaxWidth(),
-                style = Onyx.type.caption,
-                color = colors.dangerText,
-            )
-        }
-        if (filters.colorGroups.isNotEmpty()) {
-            Column(verticalArrangement = Arrangement.spacedBy(Onyx.space.xs)) {
-                filters.colorGroups.forEach { group ->
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(Onyx.space.sm),
-                    ) {
-                        Checkbox(
-                            checked = group.visible,
-                            onCheckedChange = { visible ->
-                                state.updateWholeVaultFilters(
-                                    filters.copy(
-                                        colorGroups = filters.colorGroups.map { current ->
-                                            if (current.id == group.id) current.copy(visible = visible) else current
-                                        },
-                                    ),
-                                )
-                            },
-                            modifier = Modifier.semantics { contentDescription = "Show group ${group.query}" },
-                        )
-                        Box(
-                            Modifier
-                                .size(10.dp)
-                                .clip(CircleShape)
-                                .background(wholeVaultGroupColor(group.color, palette)),
-                        )
-                        Text(
-                            text = group.query,
-                            modifier = Modifier.weight(1f),
-                            style = Onyx.type.caption,
-                            color = colors.textSecondary,
-                            maxLines = 1,
-                        )
-                        OnyxSecondaryButton(
-                            label = "Remove group",
-                            onClick = {
-                                state.updateWholeVaultFilters(
-                                    filters.copy(colorGroups = filters.colorGroups.filterNot { it.id == group.id }),
-                                )
-                            },
-                        )
-                    }
-                    state.wholeVaultQueryErrors[group.query]?.let { error ->
-                        Text(text = error, style = Onyx.type.caption, color = colors.dangerText)
-                    }
-                }
-            }
-        }
-        FlowRow(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(Onyx.space.md),
-            verticalArrangement = Arrangement.spacedBy(Onyx.space.xs),
-        ) {
-            BasicTextField(
-                value = groupQuery,
-                onValueChange = { groupQuery = it },
-                modifier = Modifier
-                    .width(220.dp)
-                    .border(1.dp, Onyx.colors.borderStrong, RoundedCornerShape(Onyx.radius.chip))
-                    .clip(RoundedCornerShape(Onyx.radius.chip))
-                    .padding(horizontal = Onyx.space.sm, vertical = Onyx.space.sm)
-                    .semantics(mergeDescendants = true) {
-                        contentDescription = "Color group query"
-                        editableText = AnnotatedString(groupQuery)
-                        setText { value ->
-                            groupQuery = value.text
-                            true
-                        }
-                    },
-                textStyle = MaterialTheme.typography.bodyMedium.copy(color = colors.textPrimary),
-                cursorBrush = SolidColor(colors.accent),
-                singleLine = true,
-                decorationBox = { inner ->
-                    Box {
-                        if (groupQuery.isEmpty()) {
-                            Text(
-                                text = "Group query (path:, tag:, line:, /regex/)",
-                                style = MaterialTheme.typography.bodyMedium,
-                                color = colors.textTertiary,
-                            )
-                        }
-                        inner()
-                    }
-                },
-            )
-            palette.forEachIndexed { index, color ->
-                val selected = index == groupColorIndex
-                Box(
-                    modifier = Modifier
-                        .size(22.dp)
-                        .clip(CircleShape)
-                        .background(color)
-                        .clickable { groupColorIndex = index }
-                        .semantics {
-                            contentDescription = "Use color ${index + 1} for new group"
-                            this.selected = selected
-                        },
-                )
-            }
-            OnyxSecondaryButton(
-                label = "Add color group",
-                onClick = {
-                    val query = groupQuery.trim()
-                    if (query.isNotEmpty()) {
-                        state.updateWholeVaultFilters(
-                            filters.copy(
-                                colorGroups = filters.colorGroups + WholeVaultColorGroup(
-                                    id = UUID.randomUUID().toString(),
-                                    query = query,
-                                    color = "palette-$groupColorIndex",
-                                ),
-                            ),
-                        )
-                        groupQuery = ""
-                    }
-                },
-                enabled = groupQuery.isNotBlank() && !busy,
-            )
-        }
+        GraphFilterControls(
+            filters = filters,
+            queryErrors = state.wholeVaultQueryErrors,
+            queryBusy = state.wholeVaultQueryBusy,
+            scopeKey = state.openedVault,
+            searchDescription = "Search notes; supports path:, tag:, line:, /regex/ and line:/regex/",
+            groupDescription = "Color group query",
+            onFiltersChanged = state::updateWholeVaultFilters,
+        )
         Row(
             modifier = Modifier.fillMaxWidth(),
             verticalAlignment = Alignment.CenterVertically,
@@ -516,18 +340,6 @@ private fun WholeVaultToolbar(
                 enabled = !busy && !state.wholeVaultQueryBusy && timelapseStarted,
             )
         }
-    }
-}
-
-@Composable
-private fun WholeVaultFilterToggle(label: String, checked: Boolean, onCheckedChange: (Boolean) -> Unit) {
-    Row(verticalAlignment = Alignment.CenterVertically) {
-        Checkbox(
-            checked = checked,
-            onCheckedChange = onCheckedChange,
-            modifier = Modifier.semantics { contentDescription = "Show $label" },
-        )
-        Text(text = label, style = Onyx.type.caption, color = Onyx.colors.textSecondary)
     }
 }
 
@@ -576,7 +388,7 @@ private fun wholeVaultStyle(picture: WholeVaultPicture): GraphStyle {
             background = colors.window,
             colorOf = { kind ->
                 if (kind.startsWith("group:")) {
-                    wholeVaultGroupColor(kind.removePrefix("group:"), palette)
+                    graphFilterGroupColor(kind.removePrefix("group:"), palette)
                 } else {
                     graphKindColor(kind, kinds, palette)
                 }
@@ -607,11 +419,4 @@ private fun wholeVaultStyle(picture: WholeVaultPicture): GraphStyle {
             panelRadius = Onyx.radius.control,
         )
     }
-}
-
-private fun wholeVaultGroupColor(color: String, palette: List<Color>): Color {
-    if (palette.isEmpty()) return Color.Unspecified
-    val selectedIndex = color.removePrefix("palette-").toIntOrNull()
-    val fallbackIndex = color.hashCode().ushr(1) % palette.size
-    return palette.getOrNull(selectedIndex ?: fallbackIndex) ?: palette[fallbackIndex]
 }

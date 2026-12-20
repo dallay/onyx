@@ -4801,6 +4801,29 @@ fn global_search_hits(graph: &Graph, query: &str) -> Result<Vec<GlobalSearchHit>
             });
         }
     }
+    for path in &graph.attachments {
+        let filename = Path::new(path)
+            .file_name()
+            .and_then(|filename| filename.to_str())
+            .unwrap_or(path);
+        let matches = filters.iter().all(|filter| match filter {
+            GlobalSearchFilter::Text(value) | GlobalSearchFilter::File(value) => {
+                normalize(filename).contains(value)
+            }
+            GlobalSearchFilter::Path(value) => normalize(path).contains(value),
+            GlobalSearchFilter::Content(_)
+            | GlobalSearchFilter::Tag(_)
+            | GlobalSearchFilter::Line(_) => false,
+        });
+        if matches {
+            results.push(GlobalSearchHit {
+                title: filename.to_owned(),
+                path: path.clone(),
+                target_type: "attachment",
+                snippets: Vec::new(),
+            });
+        }
+    }
     results.sort_by(|left, right| left.path.cmp(&right.path));
     Ok(results)
 }
