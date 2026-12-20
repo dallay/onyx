@@ -113,7 +113,7 @@ private fun GraphBody(graph: LocalNoteGraph, state: OnyxDesktopState) {
                 if (node.placeholder) "${node.label}, not in this vault" else "Open ${node.label}"
             },
             onNodeActivate = { node ->
-                nodesByKey[node.id]?.takeIf { it -> !it.unknown }?.let { it -> state.select(it.note) }
+                nodesByKey[node.id]?.takeIf { it.openable }?.note?.let(state::select)
             },
         )
     }
@@ -264,18 +264,14 @@ private fun GraphEmptyState(graph: LocalNoteGraph) {
  */
 private fun LocalGraphNode.toGraphNode(): GraphNode = GraphNode(
     id = key,
-    label = note.title,
-    styleKey = note.kind,
+    label = title,
+    styleKey = styleKey,
     position = GraphPoint(position.x, position.y),
     labelSide = labelSide,
     focused = focused,
     placeholder = unknown,
     dotScale = localGraphWeightScale(weight),
-    detail = if (unknown) {
-        "${note.kind} · not in this vault"
-    } else {
-        "${note.kind} · ${note.path}"
-    },
+    detail = detail,
 )
 
 /**
