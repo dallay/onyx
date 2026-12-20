@@ -423,7 +423,11 @@ private fun VaultScreen(state: OnyxDesktopState) {
 @Composable
 private fun PaneRow(state: OnyxDesktopState, preview: LinkPreview, focusSignal: Int) {
     Row(Modifier.fillMaxSize()) {
-        NotesPane(state, Modifier.width(NOTES_PANE_WIDTH).fillMaxHeight(), focusSignal)
+        if (state.globalSearchOpen) {
+            GlobalSearchPane(state, Modifier.width(NOTES_PANE_WIDTH).fillMaxHeight())
+        } else {
+            NotesPane(state, Modifier.width(NOTES_PANE_WIDTH).fillMaxHeight(), focusSignal)
+        }
         VerticalDivider()
         NotePane(state, preview, Modifier.weight(1f).fillMaxHeight())
         VerticalDivider()
@@ -432,7 +436,7 @@ private fun PaneRow(state: OnyxDesktopState, preview: LinkPreview, focusSignal: 
 }
 
 /** The three panes a phone can show: one at a time, chosen by the strip above them. */
-private enum class CompactPane { Notes, Note, Backlinks }
+private enum class CompactPane { Notes, Note, Backlinks, Search }
 
 /**
  * The phone's arrangement of the same screen: one pane at a time, and a strip that names all three.
@@ -449,17 +453,24 @@ private fun SinglePane(state: OnyxDesktopState, preview: LinkPreview, focusSigna
     LaunchedEffect(state.selected?.path) {
         if (state.selected != null) pane = CompactPane.Note
     }
+    LaunchedEffect(state.globalSearchOpen) {
+        if (state.globalSearchOpen) pane = CompactPane.Search
+    }
     val panes = CompactPane.entries
     Column(Modifier.fillMaxSize()) {
         OnyxSegmentedControl(
-            options = listOf("Notes", "Note", "Backlinks"),
+            options = listOf("Notes", "Note", "Backlinks", "Search"),
             selectedIndex = panes.indexOf(pane),
-            onSelect = { index -> pane = panes[index] },
+            onSelect = { index ->
+                pane = panes[index]
+                if (pane == CompactPane.Search) state.openGlobalSearch() else state.closeGlobalSearch()
+            },
             modifier = Modifier.padding(horizontal = Onyx.space.md, vertical = Onyx.space.xs),
             descriptions = listOf(
                 "Show the notes of this vault",
                 "Show the open note",
                 "Show links and unlinked mentions for this note",
+                "Search this vault",
             ),
         )
         HorizontalDivider()
@@ -467,6 +478,7 @@ private fun SinglePane(state: OnyxDesktopState, preview: LinkPreview, focusSigna
             CompactPane.Notes -> NotesPane(state, Modifier.fillMaxSize(), focusSignal)
             CompactPane.Note -> NotePane(state, preview, Modifier.fillMaxSize())
             CompactPane.Backlinks -> BacklinksPane(state, Modifier.fillMaxSize())
+            CompactPane.Search -> GlobalSearchPane(state, Modifier.fillMaxSize())
         }
     }
 }

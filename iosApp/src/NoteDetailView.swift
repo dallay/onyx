@@ -11,6 +11,7 @@ struct NoteDetailView: View {
     @State private var outlinePresented = false
     @State private var outlineEditMode: EditMode = .inactive
     @State private var presentingSlides = false
+    @State private var confirmingDiscard = false
 
     /// The note this screen was pushed with.
     let note: NoteSummary
@@ -40,12 +41,18 @@ struct NoteDetailView: View {
         .navigationTitle(note.title)
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
-            ToolbarItem(placement: .primaryAction) {
-                // The editor writes the note body, which the graph does not show, so it belongs to
-                // the document: the graph keeps the pane's header and nothing else of the document.
-                if model.notePaneMode == .document {
-                    Button("Edit body") { model.startEdit() }
-                        .disabled(shown == nil || model.busy)
+            ToolbarItem(placement: .cancellationAction) {
+                if model.notePaneMode == .document, model.editing {
+                    Button("Cancel", action: requestReadMode)
+                        .disabled(model.busy || model.audioRecordingBusy)
+                }
+            }
+            ToolbarItem(placement: .confirmationAction) {
+                if model.notePaneMode == .document, model.editing {
+                    Button("Save") {
+                        Task { await model.save() }
+                    }
+                    .disabled(model.busy || model.audioRecording || model.audioRecordingBusy)
                 }
             }
             ToolbarItem(placement: .primaryAction) {
@@ -102,6 +109,16 @@ struct NoteDetailView: View {
         }
         .task(id: note.path) { await model.select(note) }
         .sheet(isPresented: $outlinePresented) { outlineSheet }
+        .confirmationDialog(
+            "Discard unsaved changes?",
+            isPresented: $confirmingDiscard,
+            titleVisibility: .visible
+        ) {
+            Button("Discard and read", role: .destructive) { model.cancelEdit() }
+            Button("Keep editing", role: .cancel) {}
+        } message: {
+            Text("The note body or recorded audio has not been saved.")
+        }
         .fullScreenCover(isPresented: $presentingSlides) {
             SlidePresentationView(model: model, notePath: note.path, title: note.title, slides: model.slideDeck, open: open)
         }
@@ -240,9 +257,13 @@ struct NoteDetailView: View {
 
         Divider()
         NotePropertiesView(model: model, properties: document.properties)
+            .disabled(model.editing)
         Divider()
 
-        if document.hasBody {
+        bodyModePicker
+        if model.editing {
+            NoteEditorView(model: model)
+        } else if document.hasBody {
             // The blocks are the model's, parsed on the engine's queue and published when they
             // answer: this view never parses Markdown, so the main actor is never the parser's
             // thread (see `OnyxModel.parseBody`). Until they arrive the pane keeps the previous
@@ -275,6 +296,25 @@ struct NoteDetailView: View {
         backlinks
         Divider()
         unlinkedMentions
+    }
+
+    private var bodyModePicker: some View {
+        Picker("Body mode", selection: Binding(
+            get: { model.noteBodyMode },
+            set: { mode in
+                if !model.selectNoteBodyMode(mode) { confirmingDiscard = true }
+            })) {
+            Text("Read").tag(NoteBodyMode.read)
+            Text("Live Preview").tag(NoteBodyMode.livePreview)
+            Text("Source").tag(NoteBodyMode.source)
+        }
+        .pickerStyle(.segmented)
+        .accessibilityLabel("Markdown body mode")
+        .padding(.vertical, 8)
+    }
+
+    private func requestReadMode() {
+        if !model.selectNoteBodyMode(.read) { confirmingDiscard = true }
     }
 
     // MARK: - Links
