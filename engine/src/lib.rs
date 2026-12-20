@@ -4567,6 +4567,9 @@ pub enum Query {
         query: String,
         kind: Option<String>,
     },
+    GlobalSearch {
+        query: String,
+    },
     Show {
         note: String,
     },
@@ -4598,6 +4601,7 @@ pub enum Query {
 pub enum Selection<'a> {
     Check,
     Notes(Vec<&'a Note>),
+    GlobalSearch(Vec<GlobalSearchHit>),
     Show(&'a Note),
     Edges(Vec<&'a Edge>),
     LocalGraph {
@@ -4605,6 +4609,302 @@ pub enum Selection<'a> {
         edges: Vec<&'a Edge>,
     },
     Backlinks(Vec<&'a Edge>),
+}
+
+enum GlobalSearchFilter {
+    Text(String),
+    File(String),
+    Path(String),
+    Content(String),
+    Tag(String),
+    Line(String),
+}
+
+fn global_search_filters(query: &str) -> Result<Vec<GlobalSearchFilter>> {
+    let mut characters = query.chars().peekable();
+    let mut filters = Vec::new();
+    loop {
+        while characters
+            .peek()
+            .is_some_and(|character| character.is_whitespace())
+        {
+            characters.next();
+        }
+        if characters.peek().is_none() {
+            break;
+        }
+
+        if characters.peek() == Some(&'"') {
+            let value = normalize(&global_search_value(&mut characters)?);
+            if value.trim().is_empty() {
+                return Err("global search terms must not be empty".into());
+            }
+            filters.push(GlobalSearchFilter::Text(value));
+            continue;
+        }
+
+        let mut operator = String::new();
+        while let Some(&character) = characters.peek() {
+            if character == ':' || character.is_whitespace() {
+                break;
+            }
+            operator.push(character);
+            characters.next();
+        }
+        if characters.peek() != Some(&':') {
+            let value = normalize(&operator);
+            if value.is_empty() {
+                return Err("global search terms must not be empty".into());
+            }
+            filters.push(GlobalSearchFilter::Text(value));
+            continue;
+        }
+        characters.next();
+
+        let value = normalize(&global_search_value(&mut characters)?);
+        if value.is_empty() {
+            return Err("global search operators need a nonempty value".into());
+        }
+        filters.push(match operator.to_ascii_lowercase().as_str() {
+            "file" => GlobalSearchFilter::File(value),
+            "path" => GlobalSearchFilter::Path(value),
+            "content" => GlobalSearchFilter::Content(value),
+            "tag" => {
+                let tag = value.trim_start_matches('#').to_owned();
+                if tag.is_empty() {
+                    return Err("global search tag operators need a nonempty tag".into());
+                }
+                GlobalSearchFilter::Tag(tag)
+            }
+            "line" => GlobalSearchFilter::Line(value),
+            _ => GlobalSearchFilter::Text(normalize(&format!("{operator}:{value}"))),
+        });
+    }
+    if filters.is_empty() {
+        return Err("Enter a nonempty search query".into());
+    }
+    Ok(filters)
+}
+
+fn global_search_value(
+    characters: &mut std::iter::Peekable<std::str::Chars<'_>>,
+) -> Result<String> {
+    let quoted = characters.peek() == Some(&'"');
+    if quoted {
+        characters.next();
+    }
+    let mut value = String::new();
+    if quoted {
+        let mut closed = false;
+        for character in characters.by_ref() {
+            if character == '"' {
+                closed = true;
+                break;
+            }
+            value.push(character);
+        }
+        if !closed {
+            return Err("global search query has an unclosed quote".into());
+        }
+        if characters
+            .peek()
+            .is_some_and(|character| !character.is_whitespace())
+        {
+            return Err("quoted global search values must end before the next term".into());
+        }
+    } else {
+        while let Some(&character) = characters.peek() {
+            if character.is_whitespace() {
+                break;
+            }
+            value.push(character);
+            characters.next();
+        }
+    }
+    Ok(value)
+}
+
+fn global_search_hits(graph: &Graph, query: &str) -> Result<Vec<GlobalSearchHit>> {
+    let filters = global_search_filters(query)?;
+
+    let mut results = Vec::new();
+    for note in &graph.notes {
+        let mut snippets = Vec::new();
+        let mut matches = true;
+        for filter in &filters {
+            match filter {
+                GlobalSearchFilter::Text(value) => {
+                    let match_found = normalize(&note.title).contains(value)
+                        || normalize(&note.relative_path).contains(value)
+                        || normalize(note.body()).contains(value);
+                    if !match_found {
+                        matches = false;
+                        break;
+                    }
+                    snippets.extend(search_snippets(note, value));
+                }
+                GlobalSearchFilter::File(value) => {
+                    let filename = Path::new(&note.relative_path)
+                        .file_name()
+                        .and_then(|filename| filename.to_str());
+                    if !filename.is_some_and(|filename| normalize(filename).contains(value)) {
+                        matches = false;
+                        break;
+                    }
+                }
+                GlobalSearchFilter::Path(value) => {
+                    if !normalize(&note.relative_path).contains(value) {
+                        matches = false;
+                        break;
+                    }
+                }
+                GlobalSearchFilter::Content(value) => {
+                    let matching_lines = search_snippets(note, value);
+                    if matching_lines.is_empty() {
+                        matches = false;
+                        break;
+                    }
+                    snippets.extend(matching_lines);
+                }
+                GlobalSearchFilter::Tag(value) => {
+                    let frontmatter_match = note
+                        .metadata
+                        .tags
+                        .iter()
+                        .any(|tag| normalize(tag.trim().trim_start_matches('#')) == *value);
+                    let matching_lines = tag_snippets(note, value);
+                    if !frontmatter_match && matching_lines.is_empty() {
+                        matches = false;
+                        break;
+                    }
+                    snippets.extend(matching_lines);
+                }
+                GlobalSearchFilter::Line(value) => {
+                    let matching_lines = search_snippets(note, value);
+                    if matching_lines.is_empty() {
+                        matches = false;
+                        break;
+                    }
+                    snippets.extend(matching_lines);
+                }
+            }
+        }
+        if matches {
+            snippets.sort_by_key(|snippet| snippet.line);
+            snippets.dedup_by_key(|snippet| snippet.line);
+            snippets.truncate(3);
+            results.push(GlobalSearchHit {
+                title: note.title.clone(),
+                path: note.relative_path.clone(),
+                target_type: "note",
+                snippets,
+            });
+        }
+    }
+    for path in &graph.attachments {
+        let filename = Path::new(path)
+            .file_name()
+            .and_then(|filename| filename.to_str())
+            .unwrap_or(path);
+        let matches = filters.iter().all(|filter| match filter {
+            GlobalSearchFilter::Text(value) | GlobalSearchFilter::File(value) => {
+                normalize(filename).contains(value)
+            }
+            GlobalSearchFilter::Path(value) => normalize(path).contains(value),
+            GlobalSearchFilter::Content(_)
+            | GlobalSearchFilter::Tag(_)
+            | GlobalSearchFilter::Line(_) => false,
+        });
+        if matches {
+            results.push(GlobalSearchHit {
+                title: filename.to_owned(),
+                path: path.clone(),
+                target_type: "attachment",
+                snippets: Vec::new(),
+            });
+        }
+    }
+    results.sort_by(|left, right| left.path.cmp(&right.path));
+    Ok(results)
+}
+
+fn search_snippets(note: &Note, query: &str) -> Vec<SearchSnippet> {
+    let body_start_line = note.source[..note.body_range.start]
+        .bytes()
+        .filter(|byte| *byte == b'\n')
+        .count();
+    note.body()
+        .lines()
+        .enumerate()
+        .filter(|(_, line)| normalize(line).contains(query))
+        .take(3)
+        .map(|(index, line)| SearchSnippet {
+            line: body_start_line + index + 1,
+            text: line.to_owned(),
+        })
+        .collect()
+}
+
+fn tag_snippets(note: &Note, query: &str) -> Vec<SearchSnippet> {
+    let body_start_line = note.source[..note.body_range.start]
+        .bytes()
+        .filter(|byte| *byte == b'\n')
+        .count();
+    let mut fenced = false;
+    let mut snippets = Vec::new();
+    for (index, line) in note.body().lines().enumerate() {
+        let trimmed = line.trim_start();
+        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
+            fenced = !fenced;
+            continue;
+        }
+        if fenced {
+            continue;
+        }
+        let visible: String = line
+            .split('`')
+            .enumerate()
+            .map(|(part, text)| if part % 2 == 0 { text } else { " " })
+            .collect();
+        if markdown_tags(&visible)
+            .iter()
+            .any(|tag| normalize(tag) == query)
+        {
+            snippets.push(SearchSnippet {
+                line: body_start_line + index + 1,
+                text: line.to_owned(),
+            });
+        }
+    }
+    snippets
+}
+
+fn markdown_tags(line: &str) -> Vec<String> {
+    let characters: Vec<char> = line.chars().collect();
+    let mut tags = Vec::new();
+    let mut index = 0;
+    while index < characters.len() {
+        if characters[index] != '#'
+            || (index > 0 && is_markdown_tag_character(characters[index - 1]))
+        {
+            index += 1;
+            continue;
+        }
+        let start = index + 1;
+        let mut end = start;
+        while end < characters.len() && is_markdown_tag_character(characters[end]) {
+            end += 1;
+        }
+        if end > start {
+            tags.push(characters[start..end].iter().collect());
+        }
+        index = end.max(index + 1);
+    }
+    tags
+}
+
+fn is_markdown_tag_character(character: char) -> bool {
+    character.is_alphanumeric() || matches!(character, '_' | '-' | '/')
 }
 
 /// The single place that decides which part of the graph a query selects.
@@ -4631,6 +4931,7 @@ pub fn select<'a>(graph: &'a Graph, query: &Query) -> Result<Selection<'a>> {
                     .collect(),
             )
         }
+        Query::GlobalSearch { query } => Selection::GlobalSearch(global_search_hits(graph, query)?),
         Query::Show { note } => Selection::Show(&graph.notes[graph.resolve(note)?]),
         Query::Graph {
             note,
@@ -4739,6 +5040,27 @@ impl<'a> NoteJson<'a> {
 pub struct NotesResponse<'a> {
     notes: Vec<NoteJson<'a>>,
     warnings: &'a [String],
+}
+
+#[derive(Serialize)]
+pub struct GlobalSearchResult<'a> {
+    results: Vec<GlobalSearchHit>,
+    warnings: &'a [String],
+}
+
+#[derive(Serialize)]
+pub struct GlobalSearchHit {
+    pub title: String,
+    pub path: String,
+    #[serde(rename = "type")]
+    pub target_type: &'static str,
+    pub snippets: Vec<SearchSnippet>,
+}
+
+#[derive(Serialize)]
+pub struct SearchSnippet {
+    pub line: usize,
+    pub text: String,
 }
 
 #[derive(Serialize)]
@@ -4984,6 +5306,7 @@ impl LayoutResponse {
 pub enum Payload<'a> {
     Check(CheckResponse<'a>),
     Notes(NotesResponse<'a>),
+    GlobalSearch(GlobalSearchResult<'a>),
     Show(ShowResponse<'a>),
     Graph(GraphResponse<'a>),
     LocalGraph(LocalGraphResponse<'a>),
@@ -5587,6 +5910,10 @@ pub fn payload<'a>(graph: &'a Graph, selection: Selection<'a>) -> Payload<'a> {
         }),
         Selection::Notes(notes) => Payload::Notes(NotesResponse {
             notes: notes.into_iter().map(NoteJson::of).collect(),
+            warnings: &graph.warnings,
+        }),
+        Selection::GlobalSearch(results) => Payload::GlobalSearch(GlobalSearchResult {
+            results,
             warnings: &graph.warnings,
         }),
         Selection::Show(note) => Payload::Show(ShowResponse {
@@ -6405,6 +6732,9 @@ fn query_of(request: &Value) -> Result<Query> {
         "search" => Query::Search {
             query: required(request, "search", "query")?,
             kind: text(request, "type")?,
+        },
+        "global-search" => Query::GlobalSearch {
+            query: required(request, "global-search", "query")?,
         },
         "show" => Query::Show {
             note: required(request, "show", "note")?,
