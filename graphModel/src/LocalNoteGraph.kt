@@ -4,7 +4,6 @@ import com.dallay.onyx.engine.GraphEdge as EngineGraphEdge
 import com.dallay.onyx.engine.LocalGraphNodeResult
 import com.dallay.onyx.engine.LocalGraphResult
 import com.dallay.onyx.engine.NoteRef
-import com.dallay.onyx.engine.notesInPaneOrder
 import kotlin.math.PI
 import kotlin.math.cos
 import kotlin.math.sin
@@ -37,14 +36,15 @@ fun localGraphWeightScale(weight: Float): Float {
 }
 
 /**
- * One note the local graph draws, with where and how the pane draws it.
+ * One note or synthetic node the local graph draws, with where and how the pane draws it.
  *
  * The position is a [GraphPoint] of the graph's own space — `0..1` on both axes — so the layout is
  * computed once and the pane only multiplies by the size it has, and the side is a [GraphLabelSide]
  * because that is what the renderer draws a label by.
  */
 data class LocalGraphNode(
-    val note: NoteRef,
+    /** A note reference only for nodes the vault can open; synthetic graph nodes have no note. */
+    val note: NoteRef?,
     /** Where the note sits in the graph's own space; see [GraphPoint]. */
     val position: GraphPoint,
     /** The side of the node its title is drawn on. */
@@ -63,22 +63,51 @@ data class LocalGraphNode(
      * rather than dropped, because a relationship that points nowhere is worth seeing.
      */
     val unknown: Boolean = false,
+    /** Stable wire identity; note nodes use the same path key as [noteGraphKey]. */
+    val id: String = note?.let(::noteGraphKey).orEmpty(),
+    val title: String = note?.title.orEmpty(),
+    val kind: String = note?.kind ?: VaultNodeType.Note.name,
+    val path: String = note?.path.orEmpty(),
+    val tags: List<String> = note?.tags.orEmpty(),
+    val type: VaultNodeType = VaultNodeType.Note,
+    val colorGroup: WholeVaultColorGroup? = null,
 ) {
-    /** Identity across two graphs of the same vault: the note's path, else its title. */
-    val key: String get() = noteGraphKey(note)
+    /** Identity across views: the note path or the synthetic node's stable identifier. */
+    val key: String get() = id
+
+    /** Only a real vault note can be opened from the graph. */
+    val openable: Boolean get() = type == VaultNodeType.Note && note != null && !unknown
+
+    /** Palette key used by both native canvases. */
+    val styleKey: String get() = colorGroup?.let { "group:${it.color}" }
+        ?: if (type == VaultNodeType.Note) kind else type.name
+
+    /** Compact detail shown beside the title in accessibility and node inspectors. */
+    val detail: String get() = if (unknown) "$kind · not in this vault" else "$kind · $path"
 }
 
 /**
- * One relationship of the local graph, kept directed: [source] points at [target] with
- * [predicate].
+ * One relationship of the local graph, kept directed: [sourceKey] points at [targetKey] with
+ * [predicate]. [sourceNote] and [targetNote] are present only when the endpoint is a note.
  *
  * Direction is not flattened into a label because it is the thing the pane draws — an arrowhead on
  * the target end — and an incoming and an outgoing edge between the same two notes are two
  * different facts, drawn as two lines.
  */
-data class LocalGraphEdge(val source: NoteRef, val predicate: String, val target: NoteRef) {
-    val sourceKey: String get() = noteGraphKey(source)
-    val targetKey: String get() = noteGraphKey(target)
+data class LocalGraphEdge(
+    val sourceKey: String,
+    val predicate: String,
+    val targetKey: String,
+    val sourceNote: NoteRef? = null,
+    val targetNote: NoteRef? = null,
+) {
+    constructor(source: NoteRef, predicate: String, target: NoteRef) : this(
+        sourceKey = noteGraphKey(source),
+        predicate = predicate,
+        targetKey = noteGraphKey(target),
+        sourceNote = source,
+        targetNote = target,
+    )
 }
 
 /**
@@ -116,8 +145,8 @@ data class LocalNoteGraph(
     /** Whether the note has a relationship with itself, which the pane draws as a loop. */
     val hasSelfLink: Boolean get() = edges.any { it.sourceKey == focusKey && it.targetKey == focusKey }
 
-    /** The kinds on screen, ordered, so the legend and the palette agree on one sequence. */
-    val kinds: List<String> get() = nodes.map { it.note.kind }.distinct().sorted()
+    /** The styles on screen, ordered, so the legend and the palette agree on one sequence. */
+    val kinds: List<String> get() = nodes.map { it.styleKey }.distinct().sorted()
 
     /** The node of [key], or `null` when the graph does not draw that note. */
     fun node(key: String): LocalGraphNode? = nodes.firstOrNull { it.key == key }
@@ -183,97 +212,251 @@ fun localNoteGraph(
         neighbours.getOrPut(noteGraphKey(neighbour)) { neighbour }
     }
 
+    val knownKeys = knownNotes.takeIf { it.isNotEmpty() }?.mapTo(HashSet(), ::noteGraphKey)
+    val neighboursToDraw = neighbours.values.map { neighbour ->
+        neighbour.toLocalGraphMember(
+            hop = 1,
+            weight = 0f,
+            unknown = neighbour.path.isBlank() ||
+                (knownKeys != null && noteGraphKey(neighbour) !in knownKeys),
+        )
+    }
     return assembleLocalNoteGraph(
         focus = focus,
-        edges = edges,
-        neighbours = neighbours.values.toList(),
-        knownNotes = knownNotes,
+        focusMember = focus.toLocalGraphMember(hop = 0, weight = 30f),
+        edges = edges.map { edge -> LocalGraphEdge(edge.source, edge.predicate, edge.target) },
+        neighbours = neighboursToDraw,
         cap = cap,
-        members = emptyMap(),
+        filters = WholeVaultFilters(),
+        queryMatches = emptyList(),
     )
 }
 
-/** Projects the engine's BFS result, preserving hop metadata while applying the shared cap. */
+/** Projects the engine's BFS result, preserving hop metadata while applying local graph filters. */
 fun localNoteGraph(
     focus: NoteRef,
     result: LocalGraphResult,
     knownNotes: List<NoteRef> = emptyList(),
     cap: Int = LOCAL_GRAPH_NEIGHBOUR_CAP,
+): LocalNoteGraph = localNoteGraphPicture(
+    focus = focus,
+    result = result,
+    knownNotes = knownNotes,
+    filters = WholeVaultFilters(),
+    queryMatches = emptyList(),
+    cap = cap,
+)
+
+/** Applies local filters to one BFS result before layout and the neighbour cap. */
+fun localNoteGraphPicture(
+    focus: NoteRef,
+    result: LocalGraphResult,
+    knownNotes: List<NoteRef> = emptyList(),
+    filters: WholeVaultFilters = WholeVaultFilters(),
+    queryMatches: List<WholeVaultQueryMatches> = emptyList(),
+    cap: Int = LOCAL_GRAPH_NEIGHBOUR_CAP,
 ): LocalNoteGraph {
     val focusKey = noteGraphKey(focus)
-    val members = LinkedHashMap<String, LocalGraphNodeResult>()
+    val knownNotesByKey = knownNotes.takeIf { it.isNotEmpty() }?.associateBy(::noteGraphKey)
+    val knownNoteKeys = knownNotesByKey?.keys
+    val members = LinkedHashMap<String, LocalGraphMember>()
+    val membersByIndex = LinkedHashMap<Int, LocalGraphMember>()
     result.nodes.forEach { member ->
-        val key = noteGraphKey(member.note)
-        members.getOrPut(key) { member }
+        val localMember = member.toLocalGraphMember(knownNotesByKey, knownNoteKeys)
+        val stored = members.getOrPut(localMember.id) { localMember }
+        membersByIndex.getOrPut(member.index) { stored }
     }
-    val neighbours = members.filterKeys { it != focusKey }.values.map { it.note }
+    val focusMember = members[focusKey] ?: focus.toLocalGraphMember(hop = 0, weight = 30f)
+    val neighbours = members.filterKeys { it != focusKey }.values.toList()
+    val edges = result.edges.mapNotNull { edge ->
+        val source = membersByIndex[edge.source] ?: return@mapNotNull null
+        val target = membersByIndex[edge.target] ?: return@mapNotNull null
+        LocalGraphEdge(
+            sourceKey = source.id,
+            predicate = edge.predicate,
+            targetKey = target.id,
+            sourceNote = source.note,
+            targetNote = target.note,
+        )
+    }
 
     return assembleLocalNoteGraph(
         focus = focus,
-        edges = result.edges,
+        focusMember = focusMember,
+        edges = edges,
         neighbours = neighbours,
-        knownNotes = knownNotes,
         cap = cap,
-        members = members,
+        filters = filters,
+        queryMatches = queryMatches,
+    )
+}
+
+private data class LocalGraphMember(
+    val id: String,
+    val title: String,
+    val kind: String,
+    val path: String,
+    val tags: List<String>,
+    val type: VaultNodeType,
+    val note: NoteRef?,
+    val hop: Int,
+    val weight: Float,
+    val unknown: Boolean,
+    val colorGroup: WholeVaultColorGroup? = null,
+)
+
+private fun NoteRef.toLocalGraphMember(hop: Int, weight: Float, unknown: Boolean = false) =
+    LocalGraphMember(
+        id = noteGraphKey(this),
+        title = title,
+        kind = kind,
+        path = path,
+        tags = tags,
+        type = VaultNodeType.Note,
+        note = this,
+        hop = hop,
+        weight = weight,
+        unknown = unknown,
+    )
+
+private fun LocalGraphNodeResult.toLocalGraphMember(
+    knownNotesByKey: Map<String, NoteRef>?,
+    knownNoteKeys: Set<String>?,
+): LocalGraphMember {
+    val type = when (nodeType) {
+        "note" -> VaultNodeType.Note
+        "attachment" -> VaultNodeType.Attachment
+        "tag" -> VaultNodeType.Tag
+        else -> VaultNodeType.Unresolved
+    }
+    val note = if (type == VaultNodeType.Note) {
+        knownNotesByKey?.get(id) ?: NoteRef(noteId, title, kind, path, tags)
+    } else {
+        null
+    }
+    val noteKey = note?.let(::noteGraphKey)
+    val unknown = type == VaultNodeType.Note &&
+        (path.isBlank() || (knownNoteKeys != null && (noteKey == null || noteKey !in knownNoteKeys)))
+    return LocalGraphMember(
+        id = id,
+        title = title,
+        kind = kind,
+        path = path,
+        tags = tags,
+        type = type,
+        note = note,
+        hop = hop,
+        weight = weight,
+        unknown = unknown,
     )
 }
 
 private fun assembleLocalNoteGraph(
     focus: NoteRef,
-    edges: List<EngineGraphEdge>,
-    neighbours: List<NoteRef>,
-    knownNotes: List<NoteRef>,
+    focusMember: LocalGraphMember,
+    edges: List<LocalGraphEdge>,
+    neighbours: List<LocalGraphMember>,
     cap: Int,
-    members: Map<String, LocalGraphNodeResult>,
+    filters: WholeVaultFilters,
+    queryMatches: List<WholeVaultQueryMatches>,
 ): LocalNoteGraph {
-    val focusKey = noteGraphKey(focus)
+    val focusKey = focusMember.id
+    val matchesByQuery = buildMap {
+        for (matches in queryMatches) {
+            val query = matches.query.trim()
+            if (query !in this) put(query, matches.paths)
+        }
+    }
+    val mainQuery = filters.searchQuery.trim()
+    val mainQueryPaths = matchesByQuery[mainQuery]
 
-    val drawn = notesInPaneOrder(neighbours).take(cap.coerceAtLeast(0))
-    val drawnKeys = linkedSetOf(focusKey)
-    drawn.forEach { drawnKeys += noteGraphKey(it) }
-
-    // Only relationships between two drawn notes are part of the picture, and only once each.
-    val relations = ArrayList<LocalGraphEdge>()
-    val seen = HashSet<String>()
-    for (edge in edges) {
-        val sourceKey = noteGraphKey(edge.source)
-        val targetKey = noteGraphKey(edge.target)
-        if (sourceKey !in drawnKeys || targetKey !in drawnKeys) continue
-        // The separator cannot appear in a path or a predicate, so two different triples can never
-        // build the same key.
-        val identity = "$sourceKey\u0000${edge.predicate.lowercase()}\u0000$targetKey"
-        if (!seen.add(identity)) continue
-        relations += LocalGraphEdge(edge.source, edge.predicate, edge.target)
+    fun matchingColorGroup(member: LocalGraphMember): WholeVaultColorGroup? {
+        if (member.type != VaultNodeType.Note) return null
+        return filters.colorGroups.firstNotNullOfOrNull { group ->
+            val query = group.query.trim()
+            val paths = matchesByQuery[query] ?: return@firstNotNullOfOrNull null
+            group.takeIf { member.path in paths }
+        }
     }
 
-    val known = if (knownNotes.isEmpty()) null else knownNotes.mapTo(HashSet()) { noteGraphKey(it) }
+    fun matchesMainQuery(member: LocalGraphMember): Boolean {
+        if (mainQuery.isEmpty()) return true
+        if (member.type == VaultNodeType.Note && mainQueryPaths != null) {
+            return member.path in mainQueryPaths
+        }
+        return graphNodeMatchesQueryMetadata(member.path, member.title, member.tags, mainQuery)
+    }
+
+    fun typeIsVisible(member: LocalGraphMember): Boolean = when (member.type) {
+        VaultNodeType.Note -> true
+        VaultNodeType.Attachment -> filters.showAttachments
+        VaultNodeType.Tag -> filters.showTags
+        VaultNodeType.Unresolved -> filters.showUnresolved
+    }
+
+    val candidates = (listOf(focusMember) + neighbours)
+        .distinctBy { it.id }
+        .map { member -> member.copy(colorGroup = matchingColorGroup(member)) }
+        .filter { member ->
+            member.id == focusKey || (
+                typeIsVisible(member) &&
+                    matchesMainQuery(member) &&
+                    member.colorGroup?.visible != false
+                )
+        }
+    val candidateKeys = candidates.mapTo(HashSet()) { it.id }
+    val candidateEdges = edges.filter { edge ->
+        edge.sourceKey in candidateKeys && edge.targetKey in candidateKeys
+    }.distinctBy { edge ->
+        "${edge.sourceKey}\u0000${edge.predicate.lowercase()}\u0000${edge.targetKey}"
+    }
+    val degree = HashMap<String, Int>()
+    for (edge in candidateEdges) {
+        degree[edge.sourceKey] = (degree[edge.sourceKey] ?: 0) + 1
+        degree[edge.targetKey] = (degree[edge.targetKey] ?: 0) + 1
+    }
+    val filteredMembers = if (filters.showOrphans) {
+        candidates
+    } else {
+        candidates.filter { member -> member.id == focusKey || degree[member.id] != null }
+    }
+    val filteredKeys = filteredMembers.mapTo(HashSet()) { it.id }
+    val filteredEdges = candidateEdges.filter { edge ->
+        edge.sourceKey in filteredKeys && edge.targetKey in filteredKeys
+    }
+
+    val drawn = filteredMembers.asSequence()
+        .filter { it.id != focusKey }
+        .distinctBy { it.id }
+        .sortedWith(compareBy<LocalGraphMember> { it.title.lowercase() }.thenBy { it.path }.thenBy { it.id })
+        .take(cap.coerceAtLeast(0))
+        .toList()
+    val drawnKeys = linkedSetOf(focusKey)
+    drawn.forEach { drawnKeys += it.id }
+
+    // Only relationships between two drawn nodes are part of the picture, and only once each.
+    val relations = filteredEdges.filter { edge -> edge.sourceKey in drawnKeys && edge.targetKey in drawnKeys }
+    val drawnFocus = filteredMembers.first { it.id == focusKey }
 
     val nodes = ArrayList<LocalGraphNode>(drawn.size + 1)
-    nodes += LocalGraphNode(
-        note = focus,
+    nodes += drawnFocus.toLocalGraphNode(
         position = GraphPoint.Centre,
         labelSide = GraphLabelSide.Below,
         focused = true,
-        hop = members[focusKey]?.hop ?: 0,
-        weight = members[focusKey]?.weight ?: 30f,
     )
-    drawn.forEachIndexed { index, note ->
+    drawn.forEachIndexed { index, member ->
         // Starting at the top and going clockwise: with one neighbour it sits above the focus,
         // with two they sit above and below, and so on.
         val angle = -PI / 2 + 2 * PI * index / drawn.size
         val cosine = cos(angle)
         val sine = sin(angle)
-        nodes += LocalGraphNode(
-            note = note,
+        nodes += member.toLocalGraphNode(
             position = GraphPoint(
                 x = (0.5 + LOCAL_GRAPH_RING_X * cosine).toFloat(),
                 y = (0.5 + LOCAL_GRAPH_RING_Y * sine).toFloat(),
             ),
             labelSide = labelSideOf(cosine, sine),
             focused = false,
-            hop = members[noteGraphKey(note)]?.hop ?: 1,
-            weight = members[noteGraphKey(note)]?.weight ?: 0f,
-            unknown = note.path.isBlank() || (known != null && noteGraphKey(note) !in known),
         )
     }
 
@@ -281,10 +464,31 @@ private fun assembleLocalNoteGraph(
         focus = focus,
         nodes = nodes,
         edges = relations,
-        neighbourCount = neighbours.size,
+        neighbourCount = filteredMembers.count { it.id != focusKey },
         cap = cap,
     )
 }
+
+private fun LocalGraphMember.toLocalGraphNode(
+    position: GraphPoint,
+    labelSide: GraphLabelSide,
+    focused: Boolean,
+) = LocalGraphNode(
+    note = note,
+    position = position,
+    labelSide = labelSide,
+    focused = focused,
+    hop = hop,
+    weight = weight,
+    unknown = unknown,
+    id = id,
+    title = title,
+    kind = kind,
+    path = path,
+    tags = tags,
+    type = type,
+    colorGroup = colorGroup,
+)
 
 /** Above or below a neighbour that is mostly over or under the focus; else to its right or left. */
 private fun labelSideOf(cosine: Double, sine: Double): GraphLabelSide = when {

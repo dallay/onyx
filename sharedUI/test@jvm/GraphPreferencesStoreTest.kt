@@ -17,8 +17,10 @@ import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
 import kotlinx.serialization.json.putJsonArray
 import java.io.File
+import java.nio.charset.StandardCharsets
 import java.nio.file.Files
 import java.nio.file.Path
+import java.util.Properties
 import kotlin.test.AfterTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -49,6 +51,14 @@ class GraphPreferencesStoreTest {
                 searchQuery = "line:needle",
                 colorGroups = listOf(WholeVaultColorGroup("focus", "tag:focus", "coral", visible = false)),
             ),
+            localGraphFilters = WholeVaultFilters(
+                showAttachments = false,
+                showTags = true,
+                showOrphans = true,
+                showUnresolved = false,
+                searchQuery = "path:local",
+                colorGroups = listOf(WholeVaultColorGroup("local", "tag:local", "palette-3")),
+            ),
         )
 
         val first = state(recent, vault)
@@ -56,6 +66,7 @@ class GraphPreferencesStoreTest {
         awaitTrue("the first vault to open") { first.openedVault == vault }
         first.updateLocalGraphOptions(expected.localGraphOptions)
         first.updateWholeVaultFilters(expected.wholeVaultFilters)
+        first.updateLocalGraphFilters(expected.localGraphFilters)
         runBlocking { first.awaitGraphPreferencesPersisted() }
         assertEquals(expected, recent.graphPreferencesStore.load(vault), first.graphPreferencesError)
 
@@ -64,11 +75,13 @@ class GraphPreferencesStoreTest {
         awaitTrue("the reopened vault to load its graph preferences") {
             reopened.openedVault == vault &&
                 reopened.localGraphOptions == expected.localGraphOptions &&
-                reopened.wholeVaultFilters == expected.wholeVaultFilters
+                reopened.wholeVaultFilters == expected.wholeVaultFilters &&
+                reopened.localGraphFilters == expected.localGraphFilters
         }
 
         assertEquals(expected.localGraphOptions, reopened.localGraphOptions)
         assertEquals(expected.wholeVaultFilters, reopened.wholeVaultFilters)
+        assertEquals(expected.localGraphFilters, reopened.localGraphFilters)
     }
 
     @Test
@@ -87,6 +100,102 @@ class GraphPreferencesStoreTest {
 
         assertEquals(preferences, store.load(vault.parent.resolve(".").resolve(vault.fileName)))
         assertEquals(GraphPreferences(), store.load(otherVault))
+    }
+
+    @Test
+    fun `properties store writes an independent local filter namespace`() {
+        val root = Files.createTempDirectory("onyx-graph-local-filters").also(scratch::add)
+        val file = root.resolve("graph-preferences.properties")
+        val vault = Files.createDirectory(root.resolve("vault"))
+
+        PropertiesGraphPreferencesStore(file).save(vault, GraphPreferences())
+
+        val properties = Properties().also { stored ->
+            Files.newBufferedReader(file, StandardCharsets.UTF_8).use(stored::load)
+        }
+        val localPrefix = properties.stringPropertyNames()
+            .single { it.endsWith(".local.showAttachments") }
+            .removeSuffix("local.showAttachments")
+        assertEquals("false", properties.getProperty("${localPrefix}local.showTags"))
+        assertEquals("true", properties.getProperty("${localPrefix}local.showOrphans"))
+        assertEquals("false", properties.getProperty("${localPrefix}local.showUnresolved"))
+        assertEquals("", properties.getProperty("${localPrefix}local.searchQuery"))
+        assertEquals("0", properties.getProperty("${localPrefix}local.colorGroups.count"))
+        assertEquals("false", properties.getProperty("${localPrefix}whole.showAttachments"))
+    }
+
+    @Test
+    fun `properties preferences round trip local filters independently from whole vault filters`() {
+        val root = Files.createTempDirectory("onyx-local-graph-preferences").also(scratch::add)
+        val file = root.resolve("graph-preferences.properties")
+        val vault = Files.createDirectory(root.resolve("vault"))
+        val expected = GraphPreferences(
+            localGraphOptions = LocalGraphOptions(depth = 3, outgoing = false, backlinks = true, internalLinks = true),
+            wholeVaultFilters = WholeVaultFilters(searchQuery = "path:global", showTags = true),
+            localGraphFilters = WholeVaultFilters(
+                showAttachments = true,
+                showTags = false,
+                showOrphans = false,
+                showUnresolved = true,
+                searchQuery = "tag:local",
+                colorGroups = listOf(WholeVaultColorGroup("local", "line:local", "palette-2", visible = false)),
+            ),
+        )
+        val store = PropertiesGraphPreferencesStore(file)
+
+        store.save(vault, expected)
+
+        assertEquals(expected, store.load(vault))
+    }
+
+    @Test
+    fun `version one preferences without local filters keep existing settings and default local filters`() {
+        val root = Files.createTempDirectory("onyx-old-graph-preferences").also(scratch::add)
+        val file = root.resolve("graph-preferences.properties")
+        val vault = Files.createDirectory(root.resolve("vault"))
+        val expectedOptions = LocalGraphOptions(depth = 4, outgoing = false, backlinks = true, internalLinks = true)
+        val expectedWholeFilters = WholeVaultFilters(
+            showAttachments = true,
+            showTags = true,
+            showOrphans = false,
+            showUnresolved = true,
+            searchQuery = "path:global",
+            colorGroups = listOf(WholeVaultColorGroup("global", "tag:global", "palette-1", visible = true)),
+        )
+        val store = PropertiesGraphPreferencesStore(file)
+        store.save(
+            vault,
+            GraphPreferences(
+                localGraphOptions = expectedOptions,
+                wholeVaultFilters = expectedWholeFilters,
+                localGraphFilters = WholeVaultFilters(searchQuery = "tag:old-local"),
+            ),
+        )
+
+        val properties = Properties().also { stored ->
+            Files.newBufferedReader(file, StandardCharsets.UTF_8).use(stored::load)
+        }
+        val localPrefix = properties.stringPropertyNames()
+            .single { it.endsWith(".local.depth") }
+            .removeSuffix("local.depth")
+        val preservedOptionKeys = setOf(
+            "${localPrefix}local.depth",
+            "${localPrefix}local.outgoing",
+            "${localPrefix}local.backlinks",
+            "${localPrefix}local.internalLinks",
+        )
+        properties.stringPropertyNames()
+            .filter { it.startsWith("${localPrefix}local.") && it !in preservedOptionKeys }
+            .forEach(properties::remove)
+        Files.newBufferedWriter(file, StandardCharsets.UTF_8).use { writer ->
+            properties.store(writer, "legacy v1 graph preferences")
+        }
+
+        val restored = store.load(vault)
+
+        assertEquals(expectedOptions, restored.localGraphOptions)
+        assertEquals(expectedWholeFilters, restored.wholeVaultFilters)
+        assertEquals(WholeVaultFilters(), restored.localGraphFilters)
     }
 
     @Test
