@@ -326,6 +326,29 @@ final class VaultEngine: @unchecked Sendable {
         await perform { $0.graph(target) }
     }
 
+    /// The note-centred BFS graph, with independent depth and direction settings.
+    func localGraph(
+        _ target: String,
+        depth: Int,
+        outgoing: Bool,
+        backlinks: Bool,
+        internalLinks: Bool
+    ) async -> EngineAnswer<LocalGraphResult> {
+        await perform {
+            $0.localGraph(
+                target,
+                depth: depth,
+                outgoing: outgoing,
+                backlinks: backlinks,
+                internalLinks: internalLinks)
+        }
+    }
+
+    /// Advanced graph query matches, which contain note paths but never Markdown bodies.
+    func graphQuery(_ queries: [String]) async -> EngineAnswer<GraphQueryResult> {
+        await perform { $0.graphQuery(queries) }
+    }
+
     /// Replaces the body of `target` and answers the note as it now reads, or the engine's message.
     func saveBody(_ target: String, body: String) async -> EngineAnswer<NoteDocument> {
         await perform { $0.saveBody(target, body: body) }
@@ -364,6 +387,11 @@ final class VaultEngine: @unchecked Sendable {
     /// The notes whose title, path or text matches `query`, or the engine's message.
     func search(_ query: String) async -> EngineAnswer<[NoteSummary]> {
         await perform { $0.search(query) }
+    }
+
+    /// The vault-wide typed search results, or the engine's message.
+    func globalSearch(_ query: String) async -> EngineAnswer<GlobalSearchResult> {
+        await perform { $0.globalSearch(query) }
     }
 
     /// The open vault's template folder and date/time formats, or the engine's message.
@@ -644,6 +672,11 @@ private final class EngineCore: @unchecked Sendable {
         }
     }
 
+    /// Searches note titles, paths, Markdown lines, tags, and supported file names.
+    func globalSearch(_ query: String) -> EngineAnswer<GlobalSearchResult> {
+        answer { client in try client.globalSearch(query: query) }
+    }
+
     /// The relationships of one note, focused on it and in both directions.
     ///
     /// The query is always narrowed to one note: an unfiltered `graph` is the whole vault, which is
@@ -653,6 +686,27 @@ private final class EngineCore: @unchecked Sendable {
             try client.graph(note: target, direction: EdgeDirection.both, predicate: nil, type: nil)
                 .edges
         }
+    }
+
+    func localGraph(
+        _ target: String,
+        depth: Int,
+        outgoing: Bool,
+        backlinks: Bool,
+        internalLinks: Bool
+    ) -> EngineAnswer<LocalGraphResult> {
+        answer { client in
+            let options = LocalGraphOptions(
+                depth: Int32(depth),
+                outgoing: outgoing,
+                backlinks: backlinks,
+                internalLinks: internalLinks)
+            return try client.localGraph(note: target, options: options)
+        }
+    }
+
+    func graphQuery(_ queries: [String]) -> EngineAnswer<GraphQueryResult> {
+        answer { client in try client.graphQuery(queries: queries) }
     }
 
     func close() {

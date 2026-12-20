@@ -24,6 +24,7 @@ struct RootView: View {
     /// Whether the Daily Notes settings form is presented.
     @State private var dailyNotesSettingsPresented = false
     @State private var zkPrefixerSettingsPresented = false
+    @State private var globalSearchPresented = false
 
     var body: some View {
         NavigationStack(path: $path) {
@@ -83,6 +84,7 @@ struct RootView: View {
         case rename(NoteSummary)
         case dailyNotes
         case zkPrefixer
+        case globalSearch
 
         var id: String {
             switch self {
@@ -90,6 +92,7 @@ struct RootView: View {
             case .rename(let note): return "rename:\(note.path)"
             case .dailyNotes: return "daily-notes"
             case .zkPrefixer: return "zk-prefixer"
+            case .globalSearch: return "global-search"
             }
         }
     }
@@ -99,6 +102,7 @@ struct RootView: View {
             get: {
                 if dailyNotesSettingsPresented { return .dailyNotes }
                 if zkPrefixerSettingsPresented { return .zkPrefixer }
+                if globalSearchPresented { return .globalSearch }
                 if model.creating { return .create }
                 if let target = model.renameTarget { return .rename(target) }
                 return nil
@@ -107,6 +111,7 @@ struct RootView: View {
                 guard presented == nil else { return }
                 dailyNotesSettingsPresented = false
                 zkPrefixerSettingsPresented = false
+                globalSearchPresented = false
                 if model.creating { model.cancelCreate() }
                 if model.renameTarget != nil { model.cancelRename() }
             })
@@ -226,6 +231,14 @@ struct RootView: View {
                 }
                 .disabled(model.notes.isEmpty || model.editing)
             }
+            ToolbarItem(placement: .primaryAction) {
+                Button {
+                    globalSearchPresented = true
+                } label: {
+                    Label("Search vault", systemImage: "magnifyingglass")
+                }
+                .disabled(model.editing)
+            }
         }
         .sheet(item: form) { presented in
             switch presented {
@@ -237,6 +250,8 @@ struct RootView: View {
                 DailyNotesSettingsView(model: model)
             case .zkPrefixer:
                 ZkPrefixerSettingsView(model: model)
+            case .globalSearch:
+                GlobalSearchView(model: model)
             }
         }
     }

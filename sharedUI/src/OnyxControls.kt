@@ -439,6 +439,24 @@ internal fun MoreGlyph(size: Dp, color: Color, modifier: Modifier = Modifier) {
     }
 }
 
+/** A magnifying glass for the vault's global-search action. */
+@Composable
+internal fun SearchGlyph(size: Dp, color: Color, modifier: Modifier = Modifier) {
+    Canvas(modifier.size(size)) {
+        val stroke = this.size.width * 0.1f
+        val center = Offset(this.size.width * 0.42f, this.size.height * 0.42f)
+        val radius = this.size.width * 0.25f
+        drawCircle(color, radius, center, style = Stroke(width = stroke))
+        drawLine(
+            color,
+            Offset(center.x + radius * 0.68f, center.y + radius * 0.68f),
+            Offset(this.size.width * 0.9f, this.size.height * 0.9f),
+            strokeWidth = stroke,
+            cap = StrokeCap.Round,
+        )
+    }
+}
+
 /**
  * A command prompt: the chevron and underscore of a line waiting for a command.
  *
