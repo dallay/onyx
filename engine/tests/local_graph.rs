@@ -48,18 +48,33 @@ fn local_graph_defaults_to_depth_one_and_expands_both_directions() {
     assert_eq!(response["ok"], true, "{response}");
     let nodes = response["result"]["nodes"].as_array().unwrap();
     assert_eq!(nodes.len(), 4);
-    assert_eq!(nodes[0]["note"]["title"], "A");
+    assert_eq!(nodes[0]["node_type"], "note");
+    assert_eq!(nodes[0]["title"], "A");
     assert_eq!(nodes[0]["hop"], 0);
     assert_eq!(nodes[0]["weight"], 30.0);
-    assert_eq!(nodes[1]["note"]["title"], "B");
+    assert_eq!(nodes[1]["title"], "B");
     assert_eq!(nodes[1]["hop"], 1);
     assert_eq!(nodes[1]["weight"], 0.0);
-    assert_eq!(nodes[2]["note"]["title"], "C");
+    assert_eq!(nodes[2]["title"], "C");
     assert_eq!(nodes[2]["hop"], 1);
     assert_eq!(nodes[2]["weight"], 0.0);
-    assert_eq!(nodes[3]["note"]["title"], "X");
+    assert_eq!(nodes[3]["title"], "X");
     assert_eq!(nodes[3]["hop"], 1);
     assert_eq!(response["result"]["edges"].as_array().unwrap().len(), 3);
+    assert!(
+        response["result"]["edges"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|edge| {
+                edge["source"]
+                    .as_u64()
+                    .is_some_and(|source| source < nodes.len() as u64)
+                    && edge["target"]
+                        .as_u64()
+                        .is_some_and(|target| target < nodes.len() as u64)
+            })
+    );
 }
 
 #[test]
@@ -101,11 +116,11 @@ fn local_graph_walks_only_enabled_direction_and_visits_cycles_once() {
     assert_eq!(outgoing["ok"], true, "{outgoing}");
     let outgoing_nodes = outgoing["result"]["nodes"].as_array().unwrap();
     assert_eq!(outgoing_nodes.len(), 3);
-    assert_eq!(outgoing_nodes[0]["note"]["title"], "A");
-    assert_eq!(outgoing_nodes[1]["note"]["title"], "B");
+    assert_eq!(outgoing_nodes[0]["title"], "A");
+    assert_eq!(outgoing_nodes[1]["title"], "B");
     assert_eq!(outgoing_nodes[1]["hop"], 1);
     assert_eq!(outgoing_nodes[1]["weight"], 15.0);
-    assert_eq!(outgoing_nodes[2]["note"]["title"], "C");
+    assert_eq!(outgoing_nodes[2]["title"], "C");
     assert_eq!(outgoing_nodes[2]["hop"], 2);
     assert_eq!(outgoing_nodes[2]["weight"], 0.0);
     assert_eq!(outgoing["result"]["edges"].as_array().unwrap().len(), 2);
@@ -124,11 +139,11 @@ fn local_graph_walks_only_enabled_direction_and_visits_cycles_once() {
     assert_eq!(incoming["ok"], true, "{incoming}");
     let incoming_nodes = incoming["result"]["nodes"].as_array().unwrap();
     assert_eq!(incoming_nodes.len(), 4);
-    assert_eq!(incoming_nodes[1]["note"]["title"], "C");
+    assert_eq!(incoming_nodes[1]["title"], "C");
     assert_eq!(incoming_nodes[1]["hop"], 1);
-    assert_eq!(incoming_nodes[2]["note"]["title"], "X");
+    assert_eq!(incoming_nodes[2]["title"], "X");
     assert_eq!(incoming_nodes[2]["hop"], 1);
-    assert_eq!(incoming_nodes[3]["note"]["title"], "B");
+    assert_eq!(incoming_nodes[3]["title"], "B");
     assert_eq!(incoming_nodes[3]["hop"], 2);
 }
 
@@ -203,7 +218,10 @@ fn local_graph_does_not_expand_shared_tags_and_rejects_invalid_depth() {
         }),
     );
     assert_eq!(response["ok"], true, "{response}");
-    assert_eq!(response["result"]["nodes"].as_array().unwrap().len(), 1);
+    let nodes = response["result"]["nodes"].as_array().unwrap();
+    assert_eq!(nodes.len(), 2);
+    assert!(nodes.iter().any(|node| node["node_type"] == "tag"));
+    assert!(!nodes.iter().any(|node| node["path"] == "b.md"));
 
     for depth in [0, 6] {
         let invalid = exchange(
