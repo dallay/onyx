@@ -4066,3 +4066,48 @@ fn global_search_combines_operator_filters_and_keeps_unknown_prefixes_literal() 
     assert_eq!(stderr, "");
     assert_eq!(stray, "");
 }
+
+#[test]
+fn global_search_returns_attachment_names_for_file_and_path_operators() {
+    let workspace = tempdir().unwrap();
+    let attachment = workspace.path().join("Assets/sample-image.png");
+    fs::create_dir_all(attachment.parent().unwrap()).unwrap();
+    fs::write(&attachment, [0, 0xff, 1, 0xfe]).unwrap();
+    let mut server = Server::open(workspace.path());
+
+    let by_file = server.request(json!({
+        "id": 1,
+        "cmd": "global-search",
+        "query": "file:sample-image",
+    }));
+    let by_path = server.request(json!({
+        "id": 2,
+        "cmd": "global-search",
+        "query": "path:Assets",
+    }));
+    let by_content = server.request(json!({
+        "id": 3,
+        "cmd": "global-search",
+        "query": "content:sample-image",
+    }));
+    let (status, stderr, stray) = server.close();
+
+    for response in [&by_file, &by_path, &by_content] {
+        assert_eq!(response["ok"], json!(true), "{response}");
+    }
+    for response in [&by_file, &by_path] {
+        assert_eq!(
+            response["result"]["results"],
+            json!([{
+                "title": "sample-image.png",
+                "path": "Assets/sample-image.png",
+                "type": "attachment",
+                "snippets": [],
+            }])
+        );
+    }
+    assert_eq!(by_content["result"]["results"], json!([]));
+    assert!(status.success());
+    assert_eq!(stderr, "");
+    assert_eq!(stray, "");
+}

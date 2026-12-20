@@ -10,123 +10,81 @@ import KotlinModules
 struct NoteEditorView: View {
     @ObservedObject var model: OnyxModel
 
-    @State private var confirmingDiscard = false
     @State private var showingTemplates = false
     @State private var editorFocused = false
-    @State private var livePreview = true
 
     var body: some View {
-        NavigationStack {
-            VStack(alignment: .leading, spacing: 10) {
-                Text(
-                    "Editing the body of \(model.editedTitle). The frontmatter stays as it is and "
-                        + "is not editable here."
-                )
+        VStack(alignment: .leading, spacing: 10) {
+            Text("The frontmatter stays unchanged; only the note body is edited.")
                 .font(.caption)
                 .foregroundStyle(.secondary)
 
-                Picker("Editor mode", selection: $livePreview) {
-                    Text("Live Preview").tag(true)
-                    Text("Source").tag(false)
+            HStack(spacing: 16) {
+                Button {
+                    showingTemplates = true
+                } label: {
+                    Label("Templates", systemImage: "doc.text.badge.plus")
                 }
-                .pickerStyle(.segmented)
+                .disabled(
+                    model.busy || model.templateLoading || model.templateSaving
+                        || model.templateReading)
 
-                if let message = model.saveError {
-                    ErrorBanner(text: message)
-                }
-                if let message = model.audioRecordingError {
-                    ErrorBanner(text: message)
-                }
-
-                if model.slashCommandContext != nil {
-                    slashCommandMenu
-                }
-
-                SelectableTextEditor(
-                    text: $model.draft,
-                    selectedRange: $model.draftSelection,
-                    isFocused: $editorFocused,
-                    isLivePreview: livePreview,
-                    isSlashMenuOpen: model.slashCommandContext != nil,
-                    onCommand: handleSlashKey)
-                    .frame(maxWidth: .infinity, minHeight: 200, maxHeight: .infinity)
-                    .background(
-                        RoundedRectangle(cornerRadius: 8)
-                            .stroke(Color(.systemGray4)))
-
-                HStack {
-                    Text(EditorPosition.label(in: model.draft, selection: model.draftSelection))
-                    Spacer(minLength: 8)
-                    Text(wordCountLabel)
-                        .accessibilityLabel(wordCountLabel)
-                }
-                .font(.caption)
-                .foregroundStyle(.secondary)
-                .frame(maxWidth: .infinity)
-            }
-            .padding(16)
-            .navigationTitle("Body")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button("Cancel") {
-                        if model.hasUnsavedDraft {
-                            confirmingDiscard = true
+                Button {
+                    Task {
+                        if model.audioRecording {
+                            await model.stopAudioRecording()
                         } else {
-                            model.cancelEdit()
+                            await model.startAudioRecording()
                         }
                     }
+                } label: {
+                    Label(
+                        model.audioRecording ? "Stop recording" : "Record audio",
+                        systemImage: model.audioRecording ? "stop.circle.fill" : "waveform")
                 }
-                ToolbarItem(placement: .primaryAction) {
-                    Button {
-                        showingTemplates = true
-                    } label: {
-                        Label("Templates", systemImage: "doc.text.badge.plus")
-                    }
-                    .disabled(
-                        model.busy || model.templateLoading || model.templateSaving
-                            || model.templateReading)
-                }
-                ToolbarItem(placement: .automatic) {
-                    Button {
-                        Task {
-                            if model.audioRecording {
-                                await model.stopAudioRecording()
-                            } else {
-                                await model.startAudioRecording()
-                            }
-                        }
-                    } label: {
-                        Label(
-                            model.audioRecording ? "Stop recording" : "Record audio",
-                            systemImage: model.audioRecording ? "stop.circle.fill" : "waveform")
-                    }
-                    .disabled(model.busy || model.audioRecordingBusy)
-                }
-                ToolbarItem(placement: .confirmationAction) {
-                    Button("Save") {
-                        Task { await model.save() }
-                    }
-                    .disabled(model.busy || model.audioRecording || model.audioRecordingBusy)
-                }
+                .disabled(model.busy || model.audioRecordingBusy)
             }
-            .confirmationDialog(
-                "Discard the unsaved body?",
-                isPresented: $confirmingDiscard,
-                titleVisibility: .visible
-            ) {
-                Button("Discard and close", role: .destructive) { model.cancelEdit() }
-                Button("Keep editing", role: .cancel) {}
-            } message: {
-                Text("The body has not been saved yet. Closing loses what you typed.")
+
+            if let message = model.saveError {
+                ErrorBanner(text: message)
             }
-            .sheet(isPresented: $showingTemplates, onDismiss: { editorFocused = true }) {
-                TemplatePickerView(model: model)
+            if let message = model.audioRecordingError {
+                ErrorBanner(text: message)
             }
-            .onChange(of: model.draft) { _, _ in model.updateSlashCommandContext() }
-            .onChange(of: model.draftSelection) { _, _ in model.updateSlashCommandContext() }
+
+            if model.slashCommandContext != nil {
+                slashCommandMenu
+            }
+
+            SelectableTextEditor(
+                text: $model.draft,
+                selectedRange: $model.draftSelection,
+                isFocused: $editorFocused,
+                isLivePreview: model.noteBodyMode == .livePreview,
+                isSlashMenuOpen: model.slashCommandContext != nil,
+                onCommand: handleSlashKey)
+                .frame(maxWidth: .infinity, minHeight: 260, idealHeight: 380, maxHeight: 520)
+                .background(
+                    RoundedRectangle(cornerRadius: 8)
+                        .stroke(Color(.systemGray4)))
+
+            HStack {
+                Text(EditorPosition.label(in: model.draft, selection: model.draftSelection))
+                Spacer(minLength: 8)
+                Text(wordCountLabel)
+                    .accessibilityLabel(wordCountLabel)
+            }
+            .font(.caption)
+            .foregroundStyle(.secondary)
+            .frame(maxWidth: .infinity)
         }
-        .interactiveDismissDisabled(model.hasUnsavedDraft || model.audioRecording || model.audioRecordingBusy)
+        .padding(.vertical, 12)
+        .sheet(isPresented: $showingTemplates, onDismiss: { editorFocused = true }) {
+            TemplatePickerView(model: model)
+        }
+        .onAppear { editorFocused = true }
+        .onChange(of: model.draft) { _, _ in model.updateSlashCommandContext() }
+        .onChange(of: model.draftSelection) { _, _ in model.updateSlashCommandContext() }
     }
 
     private var slashCommandMenu: some View {
