@@ -43,13 +43,16 @@ an action a host cannot perform is never drawn (`revealActionLabel`), and the la
 
 ### The two arrangements
 
-`vaultLayoutFor(width)` decides once, from the window's own width:
+`vaultLayoutFor(width)` chooses the screen arrangement; `backlinksPlacementFor(width)` keeps the
+right panel from crowding the note:
 
-* **≥ 720 dp** — the three panes side by side: notes tree (340 dp), note, backlinks (300 dp). This is
-  the desktop window at and above its 960 dp minimum, unchanged.
-* **< 720 dp** — one pane at a time, chosen by a `Notes · Note · Backlinks` strip under the vault bar,
-  and opening a note moves to the note pane by itself. The same panes, the same state, the same
-  actions; only the arrangement differs.
+* **≥ 720 dp** — a 44 dp activity rail, explorer or global-search sidebar (300 dp), and note workspace.
+  Search replaces the explorer without closing the open note; `Cmd/Ctrl+O` remains the quick switcher.
+  The backlinks pane starts closed; it overlays the workspace below 1008 dp and docks as a 300 dp side
+  column at 1008 dp or wider. The note body is centered and capped at 680 dp; tabs span the workspace.
+* **< 720 dp** — one pane at a time, chosen by a `Notes · Search · Note · Backlinks` strip under the
+  vault bar. Search results show Markdown line excerpts; opening a note moves to the note pane. The
+  same panes, state and actions remain available; only the arrangement differs.
 
 Touch is not a second input path. Rows answer a tap, the tree row's menu opens on a long press as
 well as on a right click, the palette is capped at 94 % of a narrow screen, and the note pane's
