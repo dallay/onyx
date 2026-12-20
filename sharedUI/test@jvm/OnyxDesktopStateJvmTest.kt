@@ -4,11 +4,14 @@ import com.dallay.onyx.engine.Backlink
 import com.dallay.onyx.engine.EngineException
 import com.dallay.onyx.engine.EngineTransport
 import com.dallay.onyx.engine.EngineTransportException
+import com.dallay.onyx.engine.GlobalSearchHit
 import com.dallay.onyx.engine.LocalGraphOptions
 import com.dallay.onyx.engine.NoteProperty
 import com.dallay.onyx.engine.NotePropertyValue
 import com.dallay.onyx.engine.NoteRef
 import com.dallay.onyx.engine.OnyxClient
+import com.dallay.onyx.engine.SearchSnippet
+import com.dallay.onyx.graphmodel.WholeVaultFilters
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -1910,6 +1913,89 @@ class OnyxDesktopStateJvmTest {
     }
 
     @Test
+    fun `local graph advanced filters are isolated and errors keep the last valid graph`() {
+        val transport = ScriptedTransport()
+        transport.results["list"] = notesPayload(ALPINE, BOREAL)
+        transport.results["show"] = shownPayload(source = FRONTMATTER + "\nSee [[Boreal]].\n")
+        transport.results["backlinks"] = backlinksPayload()
+        transport.results["local-graph"] = localGraphPayload(
+            localGraphNodePayload(ALPINE, hop = 0, weight = 30f),
+            localGraphNodePayload(BOREAL, hop = 1, weight = 0f),
+            edges = listOf(edgePayload(ALPINE, "LINKS", BOREAL)),
+        )
+        transport.results["graph-query"] = graphQueryPayload(matches = listOf("boreal.md"))
+        val state = state(transport, newVaultDir())
+        val globalFilters = WholeVaultFilters(searchQuery = "path:global")
+
+        state.openVault()
+        awaitIdle(state)
+        state.select(ALPINE)
+        awaitIdle(state)
+        state.showGraph()
+        awaitGraph(state)
+        state.updateWholeVaultFilters(globalFilters)
+        state.updateLocalGraphFilters(WholeVaultFilters(searchQuery = "line:needle"))
+        awaitTrue("the local advanced query to apply") {
+            !state.localGraphQueryBusy && state.localGraphQueryMatches.any { it.query == "line:needle" }
+        }
+
+        assertEquals(globalFilters, state.wholeVaultFilters)
+        assertEquals(listOf("Alpine", "Boreal"), state.graph?.nodes?.map { it.title })
+        val validGraph = assertNotNull(state.graph)
+        transport.results["graph-query"] = graphQueryPayload(error = "unsupported query syntax")
+        state.updateLocalGraphFilters(state.localGraphFilters.copy(searchQuery = "line:/[/"))
+        awaitTrue("the local query error to be reported") {
+            !state.localGraphQueryBusy && state.localGraphQueryErrors.containsKey("line:/[/")
+        }
+
+        assertEquals(validGraph, state.graph)
+        assertEquals(globalFilters, state.wholeVaultFilters)
+        assertEquals(1, transport.commands.count { it == "local-graph" })
+    }
+
+    @Test
+    fun `only the newest local advanced query response changes the local picture`() {
+        val transport = ScriptedTransport()
+        val releaseFirstQuery = CountDownLatch(1)
+        transport.results["list"] = notesPayload(ALPINE, BOREAL, CYAN)
+        transport.results["show"] = shownPayload(source = FRONTMATTER + "\nSee [[Boreal]].\n")
+        transport.results["backlinks"] = backlinksPayload()
+        transport.results["local-graph"] = localGraphPayload(
+            localGraphNodePayload(ALPINE, hop = 0, weight = 30f),
+            localGraphNodePayload(BOREAL, hop = 1, weight = 0f),
+            localGraphNodePayload(CYAN, hop = 1, weight = 0f),
+            edges = listOf(
+                edgePayload(ALPINE, "LINKS", BOREAL),
+                edgePayload(ALPINE, "LINKS", CYAN),
+            ),
+        )
+        transport.results["graph-query"] = graphQueryPayload(matches = listOf("boreal.md"))
+        val state = state(transport, newVaultDir())
+
+        state.openVault()
+        awaitIdle(state)
+        state.select(ALPINE)
+        awaitIdle(state)
+        state.showGraph()
+        awaitGraph(state)
+        transport.gates["graph-query"] = releaseFirstQuery
+        state.updateLocalGraphFilters(WholeVaultFilters(searchQuery = "line:first"))
+        awaitTrue("the first local query to be in flight") {
+            transport.commands.count { it == "graph-query" } == 1
+        }
+        transport.results["graph-query"] = graphQueryPayload(matches = listOf("cyan.md"))
+        state.updateLocalGraphFilters(WholeVaultFilters(searchQuery = "line:second"))
+        releaseFirstQuery.countDown()
+        awaitTrue("the second local query to apply") {
+            !state.localGraphQueryBusy && state.localGraphQueryMatches.any { it.query == "line:second" }
+        }
+
+        assertEquals(listOf("Alpine", "Cyan"), state.graph?.nodes?.map { it.title })
+        assertEquals(listOf("line:second"), state.localGraphQueryMatches.map { it.query })
+        assertEquals(2, transport.commands.count { it == "graph-query" })
+    }
+
+    @Test
     fun `opening a node in the graph re-centres it on that note`() {
         val transport = ScriptedTransport()
         transport.results["list"] = notesPayload(ALPINE, BOREAL)
@@ -2581,6 +2667,75 @@ class OnyxDesktopStateJvmTest {
         runBlocking { state.awaitRecentVaultsPersisted() }
     }
 
+    @Test
+    fun `global search debounces a burst of terms and keeps engine result order`() {
+        val transport = ScriptedTransport()
+        val expected = listOf(
+            GlobalSearchHit(
+                title = "Boreal",
+                path = "boreal.md",
+                type = "note",
+                snippets = listOf(SearchSnippet(line = 4, text = "A tagged result.")),
+            ),
+            GlobalSearchHit(
+                title = "Alpine",
+                path = "alpine.md",
+                type = "note",
+                snippets = listOf(SearchSnippet(line = 2, text = "Another tagged result.")),
+            ),
+        )
+        transport.results["list"] = notesPayload(ALPINE, BOREAL)
+        transport.results["global-search"] = globalSearchPayload(*expected.toTypedArray())
+        val state = state(transport, newVaultDir())
+        state.openVault()
+        awaitIdle(state)
+
+        state.openGlobalSearch()
+        state.updateGlobalSearchQuery("tag:")
+        state.updateGlobalSearchQuery("tag:s")
+        state.updateGlobalSearchQuery("tag:saas")
+        awaitTrue("the global search request") { "global-search" in transport.commands }
+        awaitGlobalSearch(state)
+
+        assertEquals(listOf("tag:saas"), globalSearchQueries(transport))
+        assertEquals(expected, state.globalSearchResults)
+        assertTrue(state.globalSearchOpen)
+        assertNull(state.globalSearchError)
+    }
+
+    @Test
+    fun `a stale global search response cannot replace the newest query`() {
+        val transport = ScriptedTransport()
+        transport.results["list"] = notesPayload(ALPINE, BOREAL)
+        transport.results["global-search"] = globalSearchPayload(
+            GlobalSearchHit("Alpine", "alpine.md", "note"),
+        )
+        val state = state(transport, newVaultDir())
+        state.openVault()
+        awaitIdle(state)
+        val slow = CountDownLatch(1)
+        transport.gates["global-search"] = slow
+
+        state.openGlobalSearch()
+        state.updateGlobalSearchQuery("tag:old")
+        awaitTrue("the slow global search") { "global-search" in transport.commands }
+
+        transport.gates.clear()
+        transport.results["global-search"] = globalSearchPayload(
+            GlobalSearchHit("Boreal", "boreal.md", "note"),
+        )
+        state.updateGlobalSearchQuery("tag:new")
+        slow.countDown()
+        awaitTrue("the newest global search result") {
+            state.globalSearchResults.singleOrNull()?.path == "boreal.md"
+        }
+        awaitGlobalSearch(state)
+
+        assertEquals(listOf("tag:old", "tag:new"), globalSearchQueries(transport))
+        assertEquals("boreal.md", state.globalSearchResults.single().path)
+        assertNull(state.globalSearchError)
+    }
+
     private fun awaitIdle(state: OnyxDesktopState) {
         val deadline = System.nanoTime() + AWAIT_TIMEOUT_MS * 1_000_000
         while (state.busy) {
@@ -2598,6 +2753,19 @@ class OnyxDesktopStateJvmTest {
         transport.sent
             .filter { it.getValue("cmd").jsonPrimitive.content == "search" }
             .map { it.getValue("query").jsonPrimitive.content }
+
+    private fun globalSearchQueries(transport: ScriptedTransport): List<String> =
+        transport.sent
+            .filter { it.getValue("cmd").jsonPrimitive.content == "global-search" }
+            .map { it.getValue("query").jsonPrimitive.content }
+
+    private fun awaitGlobalSearch(state: OnyxDesktopState) {
+        val deadline = System.nanoTime() + AWAIT_TIMEOUT_MS * 1_000_000
+        while (state.globalSearchBusy) {
+            if (System.nanoTime() > deadline) fail("global search stayed busy for $AWAIT_TIMEOUT_MS ms")
+            Thread.sleep(2L)
+        }
+    }
 
     /** Waits for the palette's own query, which has its own progress flag. */
     private fun awaitPalette(state: OnyxDesktopState) {
@@ -2769,6 +2937,39 @@ internal fun noteJson(note: NoteRef): JsonObject = buildJsonObject {
 internal fun notesPayload(vararg notes: NoteRef): JsonObject = buildJsonObject {
     putJsonArray("notes") { notes.forEach { add(noteJson(it)) } }
     putJsonArray("warnings") {}
+}
+
+internal fun globalSearchPayload(vararg hits: GlobalSearchHit): JsonObject = buildJsonObject {
+    putJsonArray("results") {
+        hits.forEach { hit ->
+            addJsonObject {
+                put("title", hit.title)
+                put("path", hit.path)
+                put("type", hit.type)
+                putJsonArray("snippets") {
+                    hit.snippets.forEach { snippet ->
+                        addJsonObject {
+                            put("line", snippet.line)
+                            put("text", snippet.text)
+                        }
+                    }
+                }
+            }
+        }
+    }
+    putJsonArray("warnings") {}
+}
+
+internal fun graphQueryPayload(
+    matches: List<String> = emptyList(),
+    error: String? = null,
+): JsonObject = buildJsonObject {
+    putJsonArray("results") {
+        addJsonObject {
+            putJsonArray("matches") { matches.forEach { add(it) } }
+            error?.let { put("error", it) }
+        }
+    }
 }
 
 /** One `{source, predicate, target}` edge of a `graph` answer. */
