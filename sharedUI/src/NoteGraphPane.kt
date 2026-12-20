@@ -15,7 +15,10 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -34,6 +37,7 @@ import com.dallay.onyx.graphmodel.GraphNode
 import com.dallay.onyx.graphmodel.GraphPoint
 import com.dallay.onyx.graphmodel.LocalGraphNode
 import com.dallay.onyx.graphmodel.LocalNoteGraph
+import com.dallay.onyx.graphmodel.WholeVaultFilters
 import com.dallay.onyx.graphmodel.localGraphWeightScale
 
 /**
@@ -86,19 +90,36 @@ private fun GraphBody(graph: LocalNoteGraph, state: OnyxDesktopState) {
     // A re-centre is a new note in the middle, so the view the old picture was panned to is not the
     // view of the new one: keying on the focus puts both back to the framing the layout chose.
     val view = remember(graph.focusKey) { GraphCanvasState() }
+    var filtersExpanded by remember(graph.focusKey) { mutableStateOf(false) }
     val style = graphStyle(graph)
     val nodes = remember(graph) { graph.nodes.map { node -> node.toGraphNode() } }
+    val nodesByKey = remember(graph) { graph.nodes.associateBy { node -> node.key } }
     val edges = remember(graph) {
         graph.edges.map { edge -> GraphEdge(edge.sourceKey, edge.targetKey, edge.predicate) }
     }
-    val nodesByKey = remember(graph) { graph.nodes.associateBy { node -> node.key } }
     Column(Modifier.fillMaxSize()) {
-        GraphToolbar(graph = graph, state = state, view = view)
+        GraphToolbar(
+            graph = graph,
+            state = state,
+            view = view,
+            filtersExpanded = filtersExpanded,
+            onFiltersExpandedChange = { filtersExpanded = it },
+        )
+        if (filtersExpanded) {
+            GraphFilterControls(
+                filters = state.localGraphFilters,
+                queryErrors = state.localGraphQueryErrors,
+                queryBusy = state.localGraphQueryBusy || state.graphBusy,
+                scopeKey = state.openedVault,
+                searchDescription = "Search local graph",
+                groupDescription = "Local graph color group query",
+                onFiltersChanged = state::updateLocalGraphFilters,
+            )
+        }
         if (!graph.hasNeighbours) {
             // Keep the query controls available so the reader can change direction or depth even
             // when the current options produce no neighbours.
-            GraphEmptyState(graph)
-            return@Column
+            GraphEmptyState(graph, state.localGraphFilters)
         }
         if (graph.truncated) CapNotice(graph)
         GraphCanvas(
@@ -130,7 +151,13 @@ private fun GraphBody(graph: LocalNoteGraph, state: OnyxDesktopState) {
  */
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun GraphToolbar(graph: LocalNoteGraph, state: OnyxDesktopState, view: GraphCanvasState) {
+private fun GraphToolbar(
+    graph: LocalNoteGraph,
+    state: OnyxDesktopState,
+    view: GraphCanvasState,
+    filtersExpanded: Boolean,
+    onFiltersExpandedChange: (Boolean) -> Unit,
+) {
     val colors = Onyx.colors
     val palette = remember(colors) { graphKindColors(colors) }
     val options = state.localGraphOptions
@@ -174,6 +201,10 @@ private fun GraphToolbar(graph: LocalNoteGraph, state: OnyxDesktopState, view: G
                 Text(text = "+", style = Onyx.type.button, color = tint)
             }
             OnyxSecondaryButton(label = "Reset view", onClick = view::reset, enabled = view.isMoved)
+            OnyxSecondaryButton(
+                label = if (filtersExpanded) "Hide filters" else "Show filters",
+                onClick = { onFiltersExpandedChange(!filtersExpanded) },
+            )
         }
         FlowRow(
             horizontalArrangement = Arrangement.spacedBy(Onyx.space.md),
@@ -245,11 +276,11 @@ private fun CapNotice(graph: LocalNoteGraph) {
 
 /** What a note with nothing around it says: no ring, no empty frame, one clear sentence. */
 @Composable
-private fun GraphEmptyState(graph: LocalNoteGraph) {
-    val message = if (graph.hasSelfLink) {
-        "${graph.focus.title} only links to itself, so there is no neighbourhood to draw."
-    } else {
-        "${graph.focus.title} links nowhere, and no note links to it."
+private fun GraphEmptyState(graph: LocalNoteGraph, filters: WholeVaultFilters) {
+    val message = when {
+        filters != WholeVaultFilters() -> "No neighbours match these filters. The selected note remains in the centre."
+        graph.hasSelfLink -> "${graph.focus.title} only links to itself, so there is no neighbourhood to draw."
+        else -> "${graph.focus.title} links nowhere, and no note links to it."
     }
     PaneMessage(message)
 }
