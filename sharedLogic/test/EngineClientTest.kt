@@ -153,6 +153,34 @@ class EngineClientTest {
     }
 
     @Test
+    fun `global search decodes typed results and sends the query`() {
+        val (client, transport) = client(
+            """{"id":1,"ok":true,"result":{"results":[{"title":"Release plan","path":"Projects/Release plan.md","type":"note","snippets":[{"line":5,"text":"Review the release plan."}]}],"warnings":[]}}""",
+        )
+
+        val result = client.globalSearch("tag:saas")
+
+        assertEquals(
+            GlobalSearchResult(
+                results = listOf(
+                    GlobalSearchHit(
+                        title = "Release plan",
+                        path = "Projects/Release plan.md",
+                        type = "note",
+                        snippets = listOf(SearchSnippet(line = 5, text = "Review the release plan.")),
+                    ),
+                ),
+                warnings = emptyList(),
+            ),
+            result,
+        )
+        assertEquals(
+            """{"id":1,"cmd":"global-search","query":"tag:saas"}""",
+            transport.requests.single(),
+        )
+    }
+
+    @Test
     fun `show maps the flattened note with its source and links`() {
         val (client, _) = client(
             """
