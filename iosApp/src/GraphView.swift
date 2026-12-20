@@ -49,6 +49,7 @@ struct GraphPane: View {
     /// The node under the pointer, on a host that has one: its dot's ring, its name and its lines
     /// are drawn raised, exactly as the Compose canvas raises the node the pointer is on.
     @State private var hovered: String?
+    @State private var filtersPresented = false
 
     /// The pan in progress, so a drag of no distance is a tap rather than a pan.
     @State private var pan = CGSize.zero
@@ -82,6 +83,9 @@ struct GraphPane: View {
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+        .sheet(isPresented: $filtersPresented) {
+            LocalGraphFiltersView(model: model)
+        }
     }
 
     // MARK: - The picture
@@ -93,13 +97,14 @@ struct GraphPane: View {
         // The parts are siblings inside this stack rather than inside the screen's own stack, so the
         // canvas is the only thing that grows and the toolbar keeps its height.
         VStack(spacing: 0) {
+            GraphToolbar(
+                picture: picture,
+                palette: drawing.palette,
+                moved: viewport.isMoved,
+                zoom: { factor in zoom(by: factor, drawing: drawing) },
+                reset: { reset(drawing: drawing) },
+                showFilters: { filtersPresented = true })
             if picture.hasNeighbours {
-                GraphToolbar(
-                    picture: picture,
-                    palette: drawing.palette,
-                    moved: viewport.isMoved,
-                    zoom: { factor in zoom(by: factor, drawing: drawing) },
-                    reset: { reset(drawing: drawing) })
                 if picture.truncated {
                     Text(capNotice(picture))
                         .font(.caption)
@@ -177,8 +182,8 @@ struct GraphPane: View {
         .accessibilityLabel("Graph of \(picture.focus.title) and the notes around it")
         .accessibilityHint("Drag to pan, pinch to zoom, and choose a note to open it.")
         .accessibilityActions {
-            ForEach(openable(picture), id: \.key) { node in
-                Button(node.note.title) { open(NoteSummary(node.note)) }
+            ForEach(openable(picture)) { note in
+                Button(note.title) { open(note) }
             }
         }
         // The chips are placed when the pane has a size, when it is resized, and when the picture is
@@ -201,8 +206,11 @@ struct GraphPane: View {
 
     /// The nodes of `picture` a reader can open, in picture order: what the canvas offers as its
     /// accessibility actions. A neighbour the vault does not hold is drawn but has nothing to open.
-    private func openable(_ picture: LocalNoteGraph) -> [LocalGraphNode] {
-        picture.nodes.filter { !$0.unknown }
+    private func openable(_ picture: LocalNoteGraph) -> [NoteSummary] {
+        picture.nodes.compactMap { node in
+            guard node.openable, let note = node.note else { return nil }
+            return NoteSummary(note)
+        }
     }
 
     // MARK: - Gestures
@@ -741,6 +749,7 @@ private struct GraphToolbar: View {
     let moved: Bool
     let zoom: (Float) -> Void
     let reset: () -> Void
+    let showFilters: () -> Void
 
     var body: some View {
         HStack(spacing: 8) {
@@ -781,6 +790,13 @@ private struct GraphToolbar: View {
                 .buttonStyle(.bordered)
                 .controlSize(.small)
                 .disabled(!moved)
+
+            Button(action: showFilters) {
+                Image(systemName: "line.3.horizontal.decrease.circle")
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.small)
+            .accessibilityLabel("Filter local graph")
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 8)

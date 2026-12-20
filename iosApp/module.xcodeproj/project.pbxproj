@@ -6,6 +6,10 @@
 	objectVersion = 77;
 	objects = {
 
+/* Begin PBXBuildFile section */
+		C1F4A9D82E7B40A6B05F391C /* VLCKit in Frameworks */ = {isa = PBXBuildFile; productRef = D2A5E8B13C6F4790A5B2D7E1 /* VLCKit */; };
+/* End PBXBuildFile section */
+
 /* Begin PBXFileReference section */
 		A49CFD63DEA202D2D91DB9D3 /* onyx.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = onyx.app; sourceTree = BUILT_PRODUCTS_DIR; };
 		F72C11A881D54BA7A2391AF0 /* appTests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = appTests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
@@ -43,6 +47,7 @@
 			isa = PBXFrameworksBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
+				C1F4A9D82E7B40A6B05F391C /* VLCKit in Frameworks */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -109,6 +114,9 @@
 			);
 			dependencies = (
 			);
+			packageProductDependencies = (
+				D2A5E8B13C6F4790A5B2D7E1 /* VLCKit */,
+			);
 			fileSystemSynchronizedGroups = (
 				21A598F0A89A5FBE9878140A /* src */,
 			);
@@ -164,6 +172,9 @@
 			minimizedProjectReferenceProxies = 1;
 			preferredProjectObjectVersion = 77;
 			productRefGroup = 94B4317B4C9F889501505013 /* Products */;
+			packageReferences = (
+				E3B6F9C24D7A48B1C6D3E5F0 /* XCRemoteSwiftPackageReference "VLCKit" */,
+			);
 			projectDirPath = "";
 			projectRoot = "";
 			targets = (
@@ -224,6 +235,25 @@
 			runOnlyForDeploymentPostprocessing = 0;
 		};
 /* End PBXSourcesBuildPhase section */
+
+/* Begin XCRemoteSwiftPackageReference section */
+		E3B6F9C24D7A48B1C6D3E5F0 /* XCRemoteSwiftPackageReference "VLCKit" */ = {
+			isa = XCRemoteSwiftPackageReference;
+			repositoryURL = "https://code.videolan.org/videolan/VLCKit";
+			requirement = {
+				kind = exactVersion;
+				version = "4.0.0-a27";
+			};
+		};
+/* End XCRemoteSwiftPackageReference section */
+
+/* Begin XCSwiftPackageProductDependency section */
+		D2A5E8B13C6F4790A5B2D7E1 /* VLCKit */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = E3B6F9C24D7A48B1C6D3E5F0 /* XCRemoteSwiftPackageReference "VLCKit" */;
+			productName = VLCKit;
+		};
+/* End XCSwiftPackageProductDependency section */
 
 /* Begin XCBuildConfiguration section */
 		0FD5E7EEE286A5FAF63D1539 /* Debug */ = {

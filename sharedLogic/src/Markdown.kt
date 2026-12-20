@@ -333,6 +333,14 @@ fun markdownResolveEmbedTarget(
     null -> null
 }
 
+/** Embed file class encoded as a stable string for native renderers. */
+fun markdownEmbedFileClass(path: String): String = when (embedFileClass(path)) {
+    EmbedFileClass.InlineImage -> "image"
+    EmbedFileClass.Audio -> "audio"
+    EmbedFileClass.Video -> "video"
+    EmbedFileClass.Card -> "card"
+}
+
 /** Whether an embed target is a remote URL that must remain a link instead of being fetched. */
 fun markdownIsRemoteEmbedTarget(target: String): Boolean = isRemoteEmbedTarget(target)
 
