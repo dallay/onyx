@@ -101,6 +101,14 @@ class OnyxClient(private val transport: EngineTransport) : AutoCloseable {
         json.decodeFromJsonElement(NotesResult.serializer(), result)
     }
 
+    /** Searches notes and their Markdown bodies with the vault's global-search operators. */
+    @Throws(EngineException::class)
+    fun globalSearch(query: String): GlobalSearchResult = call("global-search", buildJsonObject {
+        put("query", query)
+    }) { result ->
+        json.decodeFromJsonElement(GlobalSearchResult.serializer(), result)
+    }
+
     /** Searches the whole vault with advanced filters and returns relative paths, never note text. */
     @Throws(EngineException::class)
     fun graphQuery(queries: List<String>): GraphQueryResult = call("graph-query", buildJsonObject {
