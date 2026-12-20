@@ -6,6 +6,7 @@ dependencies:
   # directly instead of inheriting it through sharedUI.
   - //sharedLogic
   - $libs.androidx.activity.compose
+  - $libs.androidx.core
   # LibVLC's LGPL-2.1 Android AAR supplies the native decoder for the shipped arm64-v8a ABI.
   - $libs.libvlc.android
   - $compose.preview
