@@ -18,6 +18,7 @@ import java.util.concurrent.ConcurrentHashMap
 data class GraphPreferences(
     val localGraphOptions: LocalGraphOptions = LocalGraphOptions(),
     val wholeVaultFilters: WholeVaultFilters = WholeVaultFilters(),
+    val localGraphFilters: WholeVaultFilters = WholeVaultFilters(),
 )
 
 /** Loads and saves graph preferences independently for each vault. */
@@ -84,20 +85,8 @@ class PropertiesGraphPreferencesStore(file: Path) : GraphPreferencesStore {
         properties.setProperty("${prefix}local.backlinks", preferences.localGraphOptions.backlinks.toString())
         properties.setProperty("${prefix}local.internalLinks", preferences.localGraphOptions.internalLinks.toString())
 
-        val filters = preferences.wholeVaultFilters
-        properties.setProperty("${prefix}whole.showAttachments", filters.showAttachments.toString())
-        properties.setProperty("${prefix}whole.showTags", filters.showTags.toString())
-        properties.setProperty("${prefix}whole.showOrphans", filters.showOrphans.toString())
-        properties.setProperty("${prefix}whole.showUnresolved", filters.showUnresolved.toString())
-        properties.setProperty("${prefix}whole.searchQuery", filters.searchQuery)
-        properties.setProperty("${prefix}whole.colorGroups.count", filters.colorGroups.size.toString())
-        filters.colorGroups.forEachIndexed { index, group ->
-            val groupPrefix = "${prefix}whole.colorGroups.$index."
-            properties.setProperty("${groupPrefix}id", group.id)
-            properties.setProperty("${groupPrefix}query", group.query)
-            properties.setProperty("${groupPrefix}color", group.color)
-            properties.setProperty("${groupPrefix}visible", group.visible.toString())
-        }
+        properties.writeFilters("${prefix}whole.", preferences.wholeVaultFilters)
+        properties.writeFilters("${prefix}local.", preferences.localGraphFilters)
         writeProperties(properties)
     }
 
@@ -140,22 +129,20 @@ class PropertiesGraphPreferencesStore(file: Path) : GraphPreferencesStore {
         val outgoing = strictBoolean("${prefix}local.outgoing") ?: return defaults
         val backlinks = strictBoolean("${prefix}local.backlinks") ?: return defaults
         val internalLinks = strictBoolean("${prefix}local.internalLinks") ?: return defaults
-        val showAttachments = strictBoolean("${prefix}whole.showAttachments") ?: return defaults
-        val showTags = strictBoolean("${prefix}whole.showTags") ?: return defaults
-        val showOrphans = strictBoolean("${prefix}whole.showOrphans") ?: return defaults
-        val showUnresolved = strictBoolean("${prefix}whole.showUnresolved") ?: return defaults
-        val searchQuery = getProperty("${prefix}whole.searchQuery") ?: return defaults
-        val groupCount = getProperty("${prefix}whole.colorGroups.count")
-            ?.toIntOrNull()
-            ?.takeIf { it in 0..MAX_COLOR_GROUPS }
-            ?: return defaults
-        val groups = (0 until groupCount).map { index ->
-            val groupPrefix = "${prefix}whole.colorGroups.$index."
-            val id = getProperty("${groupPrefix}id") ?: return defaults
-            val query = getProperty("${groupPrefix}query") ?: return defaults
-            val color = getProperty("${groupPrefix}color") ?: return defaults
-            val visible = strictBoolean("${groupPrefix}visible") ?: return defaults
-            WholeVaultColorGroup(id = id, query = query, color = color, visible = visible)
+        val wholeVaultFilters = readFilters("${prefix}whole.") ?: return defaults
+        val localFilterPrefix = "${prefix}local."
+        val localFilterKeys = stringPropertyNames().filter {
+            it.startsWith(localFilterPrefix) && it !in setOf(
+                "${prefix}local.depth",
+                "${prefix}local.outgoing",
+                "${prefix}local.backlinks",
+                "${prefix}local.internalLinks",
+            )
+        }
+        val localGraphFilters = if (localFilterKeys.isEmpty()) {
+            defaults.localGraphFilters
+        } else {
+            readFilters(localFilterPrefix) ?: return defaults
         }
 
         return GraphPreferences(
@@ -165,14 +152,53 @@ class PropertiesGraphPreferencesStore(file: Path) : GraphPreferencesStore {
                 backlinks = backlinks,
                 internalLinks = internalLinks,
             ),
-            wholeVaultFilters = WholeVaultFilters(
-                showAttachments = showAttachments,
-                showTags = showTags,
-                showOrphans = showOrphans,
-                showUnresolved = showUnresolved,
-                searchQuery = searchQuery,
-                colorGroups = groups,
-            ),
+            wholeVaultFilters = wholeVaultFilters,
+            localGraphFilters = localGraphFilters,
+        )
+    }
+
+    private fun Properties.writeFilters(prefix: String, filters: WholeVaultFilters) {
+        setProperty("${prefix}showAttachments", filters.showAttachments.toString())
+        setProperty("${prefix}showTags", filters.showTags.toString())
+        setProperty("${prefix}showOrphans", filters.showOrphans.toString())
+        setProperty("${prefix}showUnresolved", filters.showUnresolved.toString())
+        setProperty("${prefix}searchQuery", filters.searchQuery)
+        setProperty("${prefix}colorGroups.count", filters.colorGroups.size.toString())
+        filters.colorGroups.forEachIndexed { index, group ->
+            val groupPrefix = "${prefix}colorGroups.$index."
+            setProperty("${groupPrefix}id", group.id)
+            setProperty("${groupPrefix}query", group.query)
+            setProperty("${groupPrefix}color", group.color)
+            setProperty("${groupPrefix}visible", group.visible.toString())
+        }
+    }
+
+    private fun Properties.readFilters(prefix: String): WholeVaultFilters? {
+        val showAttachments = strictBoolean("${prefix}showAttachments") ?: return null
+        val showTags = strictBoolean("${prefix}showTags") ?: return null
+        val showOrphans = strictBoolean("${prefix}showOrphans") ?: return null
+        val showUnresolved = strictBoolean("${prefix}showUnresolved") ?: return null
+        val searchQuery = getProperty("${prefix}searchQuery") ?: return null
+        val groupCount = getProperty("${prefix}colorGroups.count")
+            ?.toIntOrNull()
+            ?.takeIf { it in 0..MAX_COLOR_GROUPS }
+            ?: return null
+        val groups = ArrayList<WholeVaultColorGroup>(groupCount)
+        for (index in 0 until groupCount) {
+            val groupPrefix = "${prefix}colorGroups.$index."
+            val id = getProperty("${groupPrefix}id") ?: return null
+            val query = getProperty("${groupPrefix}query") ?: return null
+            val color = getProperty("${groupPrefix}color") ?: return null
+            val visible = strictBoolean("${groupPrefix}visible") ?: return null
+            groups += WholeVaultColorGroup(id = id, query = query, color = color, visible = visible)
+        }
+        return WholeVaultFilters(
+            showAttachments = showAttachments,
+            showTags = showTags,
+            showOrphans = showOrphans,
+            showUnresolved = showUnresolved,
+            searchQuery = searchQuery,
+            colorGroups = groups,
         )
     }
 

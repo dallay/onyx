@@ -1841,7 +1841,7 @@ class OnyxDesktopStateJvmTest {
         assertEquals("Alpine", request.getValue("note").jsonPrimitive.content)
         assertEquals("1", request.getValue("depth").jsonPrimitive.content)
         val graph = assertNotNull(state.graph)
-        assertEquals(listOf("Alpine", "Boreal"), graph.nodes.map { it.note.title })
+        assertEquals(listOf("Alpine", "Boreal"), graph.nodes.map { it.note?.title })
         assertEquals(listOf(30f, 0f), graph.nodes.map { it.weight })
         assertEquals(1, graph.neighbourCount)
         assertEquals(1, graph.edges.size)
@@ -1941,7 +1941,7 @@ class OnyxDesktopStateJvmTest {
         assertEquals(BOREAL, state.selected)
         assertEquals("Boreal", lastLocalGraphRequest(transport).getValue("note").jsonPrimitive.content)
         assertEquals(BOREAL, assertNotNull(state.graph).focus)
-        assertEquals(listOf("Alpine"), state.graph?.nodes?.drop(1)?.map { it.note.title })
+        assertEquals(listOf("Alpine"), state.graph?.nodes?.drop(1)?.map { it.note?.title })
     }
 
     @Test
@@ -2780,7 +2780,13 @@ internal fun edgePayload(source: NoteRef, predicate: String, target: NoteRef): J
     }
 
 internal fun localGraphNodePayload(note: NoteRef, hop: Int, weight: Float): JsonObject = buildJsonObject {
-    put("note", noteJson(note))
+    put("id", "path:${note.path}")
+    note.id?.let { put("note_id", it) }
+    put("path", note.path)
+    put("title", note.title)
+    put("kind", note.kind)
+    putJsonArray("tags") { note.tags.forEach { add(it) } }
+    put("node_type", "note")
     put("hop", hop)
     put("weight", weight.toDouble())
 }
@@ -2789,8 +2795,28 @@ internal fun localGraphPayload(
     vararg nodes: JsonObject,
     edges: List<JsonObject> = emptyList(),
 ): JsonObject = buildJsonObject {
-    putJsonArray("nodes") { nodes.forEach { add(it) } }
-    putJsonArray("edges") { edges.forEach { add(it) } }
+    val indicesByPath = nodes.mapIndexedNotNull { index, node ->
+        node["path"]?.jsonPrimitive?.content?.let { path -> path to index }
+    }.toMap()
+    putJsonArray("nodes") {
+        nodes.forEachIndexed { index, node ->
+            addJsonObject {
+                put("index", index)
+                node.forEach { (key, value) -> put(key, value) }
+            }
+        }
+    }
+    putJsonArray("edges") {
+        edges.forEach { edge ->
+            val sourcePath = requireNotNull(edge["source"]).jsonObject.getValue("path").jsonPrimitive.content
+            val targetPath = requireNotNull(edge["target"]).jsonObject.getValue("path").jsonPrimitive.content
+            addJsonObject {
+                put("source", indicesByPath.getValue(sourcePath))
+                put("target", indicesByPath.getValue(targetPath))
+                put("predicate", requireNotNull(edge["predicate"]).jsonPrimitive.content)
+            }
+        }
+    }
     putJsonArray("warnings") {}
 }
 
