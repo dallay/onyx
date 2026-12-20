@@ -49,6 +49,14 @@ struct GraphPalette {
     /// that happens to show seven kinds still gets seven colours out of a six-colour palette instead
     /// of repeating one: what matters is telling the kinds *on screen* apart.
     func color(of kind: String) -> Color {
+        if kind.hasPrefix("group:") {
+            let token = kind.replacingOccurrences(of: "group:", with: "")
+            if token.hasPrefix("palette-"),
+               let index = Int(token.replacingOccurrences(of: "palette-", with: "")),
+               !kindColors.isEmpty {
+                return kindColors[index % kindColors.count]
+            }
+        }
         guard let index = kinds.firstIndex(of: kind), !kinds.isEmpty else {
             return kindColors.first ?? Color.accentColor
         }
