@@ -245,7 +245,7 @@ class EngineClientTest {
     @Test
     fun `local graph sends independent options and maps hop weights`() {
         val (client, transport) = client(
-            """{"id":1,"ok":true,"result":{"nodes":[{"note":{"id":"a","title":"Alpine","kind":"Note","path":"a.md","tags":[]},"hop":0,"weight":30.0}],"edges":[],"warnings":[]}}""",
+            """{"id":1,"ok":true,"result":{"nodes":[{"index":0,"id":"path:a.md","note_id":"alpha","path":"a.md","title":"Alpine","kind":"Note","tags":[],"node_type":"note","hop":0,"weight":30.0},{"index":1,"id":"tag:draft","path":"tag:draft","title":"draft","kind":"Tag","tags":["draft"],"node_type":"tag","hop":0,"weight":30.0}],"edges":[{"source":0,"target":1,"predicate":"TAG"}],"warnings":[]}}""",
         )
 
         val result = client.localGraph(
@@ -263,10 +263,33 @@ class EngineClientTest {
             transport.requests.single(),
         )
         assertEquals(
-            listOf(LocalGraphNodeResult(NoteRef("a", "Alpine", "Note", "a.md"), hop = 0, weight = 30f)),
+            listOf(
+                LocalGraphNodeResult(
+                    index = 0,
+                    id = "path:a.md",
+                    noteId = "alpha",
+                    path = "a.md",
+                    title = "Alpine",
+                    kind = "Note",
+                    nodeType = "note",
+                    hop = 0,
+                    weight = 30f,
+                ),
+                LocalGraphNodeResult(
+                    index = 1,
+                    id = "tag:draft",
+                    path = "tag:draft",
+                    title = "draft",
+                    kind = "Tag",
+                    tags = listOf("draft"),
+                    nodeType = "tag",
+                    hop = 0,
+                    weight = 30f,
+                ),
+            ),
             result.nodes,
         )
-        assertEquals(emptyList(), result.edges)
+        assertEquals(listOf(LocalGraphEdgeResult(0, 1, "TAG")), result.edges)
     }
 
     @Test
