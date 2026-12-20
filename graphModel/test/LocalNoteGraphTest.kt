@@ -1,6 +1,7 @@
 package com.dallay.onyx.graphmodel
 
 import com.dallay.onyx.engine.GraphEdge as EngineGraphEdge
+import com.dallay.onyx.engine.LocalGraphEdgeResult
 import com.dallay.onyx.engine.LocalGraphNodeResult
 import com.dallay.onyx.engine.LocalGraphResult
 import com.dallay.onyx.engine.NoteRef
@@ -184,7 +185,7 @@ class LocalNoteGraphTest {
         assertEquals(3, graph.hiddenNeighbours)
         assertEquals(
             many.take(10).map { it.title },
-            graph.nodes.filter { !it.focused }.map { it.note.title },
+            graph.nodes.filter { !it.focused }.map { requireNotNull(it.note).title },
         )
         // A relationship to a neighbour the cap left out is not drawn: the pane has no node for it.
         assertEquals(10, graph.edges.size)
@@ -282,7 +283,9 @@ class LocalNoteGraphTest {
         assertEquals(localNoteGraph(ALPINE, edges).nodes, reordered.nodes)
         assertEquals(
             edges.map { it.source.title to it.target.title }.toSet(),
-            reordered.edges.map { it.source.title to it.target.title }.toSet(),
+            reordered.edges.map {
+                requireNotNull(it.sourceNote).title to requireNotNull(it.targetNote).title
+            }.toSet(),
         )
     }
 
@@ -355,17 +358,17 @@ class LocalNoteGraphTest {
         val dune = note("Dune", "dune.md")
         val result = LocalGraphResult(
             nodes = listOf(
-                LocalGraphNodeResult(ALPINE, hop = 0, weight = 30f),
-                LocalGraphNodeResult(BOREAL, hop = 1, weight = 20f),
-                LocalGraphNodeResult(CYAN, hop = 2, weight = 10f),
-                LocalGraphNodeResult(dune, hop = 2, weight = 10f),
+                localNodeResult(0, ALPINE, hop = 0, weight = 30f),
+                localNodeResult(1, BOREAL, hop = 1, weight = 20f),
+                localNodeResult(2, CYAN, hop = 2, weight = 10f),
+                localNodeResult(3, dune, hop = 2, weight = 10f),
             ),
             edges = listOf(
-                edge(ALPINE, "LINKS", BOREAL),
-                edge(ALPINE, "links", BOREAL),
-                edge(BOREAL, "LINKS", CYAN),
-                edge(ALPINE, "LINKS", dune),
-                edge(CYAN, "LINKS", dune),
+                LocalGraphEdgeResult(0, 1, "LINKS"),
+                LocalGraphEdgeResult(0, 1, "links"),
+                LocalGraphEdgeResult(1, 2, "LINKS"),
+                LocalGraphEdgeResult(0, 3, "LINKS"),
+                LocalGraphEdgeResult(2, 3, "LINKS"),
             ),
         )
 
@@ -386,6 +389,115 @@ class LocalNoteGraphTest {
     }
 
     @Test
+    fun `typed local graph keeps synthetic nodes and indexed edges without making them openable`() {
+        val result = LocalGraphResult(
+            nodes = listOf(
+                localNodeResult(0, ALPINE, hop = 0, weight = 30f),
+                LocalGraphNodeResult(
+                    index = 1,
+                    id = "tag:shared",
+                    path = "tag:shared",
+                    title = "shared",
+                    kind = "Tag",
+                    tags = listOf("shared"),
+                    nodeType = "tag",
+                    hop = 0,
+                    weight = 30f,
+                ),
+                LocalGraphNodeResult(
+                    index = 2,
+                    id = "attachment:assets/map.png",
+                    path = "assets/map.png",
+                    title = "map",
+                    kind = "Attachment",
+                    nodeType = "attachment",
+                    hop = 0,
+                    weight = 30f,
+                ),
+                LocalGraphNodeResult(
+                    index = 3,
+                    id = "unresolved:Missing",
+                    path = "unresolved:Missing",
+                    title = "Missing",
+                    kind = "Unresolved",
+                    nodeType = "unresolved",
+                    hop = 0,
+                    weight = 30f,
+                ),
+            ),
+            edges = listOf(
+                LocalGraphEdgeResult(0, 1, "TAG"),
+                LocalGraphEdgeResult(0, 2, "LINKS"),
+                LocalGraphEdgeResult(0, 3, "LINKS"),
+            ),
+        )
+
+        val graph = localNoteGraphPicture(
+            focus = ALPINE,
+            result = result,
+            knownNotes = listOf(ALPINE),
+            filters = WholeVaultFilters(showAttachments = true, showTags = true, showUnresolved = true),
+        )
+
+        assertEquals(
+            setOf(VaultNodeType.Note, VaultNodeType.Tag, VaultNodeType.Attachment, VaultNodeType.Unresolved),
+            graph.nodes.mapTo(linkedSetOf()) { it.type },
+        )
+        assertEquals(setOf("tag:shared", "attachment:assets/map.png", "unresolved:Missing"), graph.nodes.map { it.key }.toSet() - graph.focusKey)
+        assertEquals(ALPINE, graph.nodes.single { it.type == VaultNodeType.Note }.note)
+        assertTrue(graph.nodes.filter { it.type != VaultNodeType.Note }.all { it.note == null && !it.openable })
+        assertEquals(setOf("TAG", "LINKS"), graph.edges.map { it.predicate }.toSet())
+        assertEquals(setOf("path:alpine.md"), graph.edges.map { it.sourceKey }.toSet())
+        assertTrue(graph.edges.filter { it.targetKey != graph.focusKey }.all { it.targetNote == null })
+    }
+
+    @Test
+    fun `local filters hide node types and groups while keeping focus and valid edges`() {
+        val result = filterableLocalGraph()
+        val filters = WholeVaultFilters(
+            showAttachments = true,
+            showTags = false,
+            showOrphans = false,
+            showUnresolved = false,
+            colorGroups = listOf(WholeVaultColorGroup("focus", "tag:focus", "coral")),
+        )
+
+        val graph = localNoteGraphPicture(
+            focus = ALPINE,
+            result = result,
+            knownNotes = listOf(ALPINE, BOREAL),
+            filters = filters,
+            queryMatches = listOf(WholeVaultQueryMatches("tag:focus", setOf("boreal.md"))),
+        )
+
+        assertEquals(setOf(ALPINE, BOREAL), graph.nodes.mapNotNull { it.note }.toSet())
+        assertNull(graph.nodes.singleOrNull { it.type == VaultNodeType.Tag })
+        assertNull(graph.nodes.singleOrNull { it.type == VaultNodeType.Unresolved })
+        assertEquals("group:coral", graph.nodes.single { it.note == BOREAL }.styleKey)
+        assertEquals(2, graph.neighbourCount)
+        assertTrue(graph.edges.all { edge ->
+            graph.nodes.any { it.key == edge.sourceKey } && graph.nodes.any { it.key == edge.targetKey }
+        })
+    }
+
+    @Test
+    fun `local advanced search uses engine matches and keeps the focused note`() {
+        val filters = WholeVaultFilters(searchQuery = "line:needle")
+
+        val graph = localNoteGraphPicture(
+            focus = ALPINE,
+            result = filterableLocalGraph(),
+            knownNotes = listOf(ALPINE, BOREAL),
+            filters = filters,
+            queryMatches = listOf(WholeVaultQueryMatches("line:needle", setOf("boreal.md"))),
+        )
+
+        assertEquals(setOf(ALPINE, BOREAL), graph.nodes.mapNotNull { it.note }.toSet())
+        assertEquals(1, graph.neighbourCount)
+        assertEquals(1, graph.edges.size)
+    }
+
+    @Test
     fun `depth weight maps to a visible node-size range`() {
         assertEquals(1f, localGraphWeightScale(30f), 0.0001f)
         assertEquals(0.825f, localGraphWeightScale(15f), 0.0001f)
@@ -400,6 +512,64 @@ class LocalNoteGraphTest {
 
     private fun note(title: String, path: String) =
         NoteRef(id = title.lowercase(), title = title, kind = "Note", path = path)
+
+    private fun localNodeResult(index: Int, note: NoteRef, hop: Int, weight: Float) =
+        LocalGraphNodeResult(
+            index = index,
+            id = noteGraphKey(note),
+            noteId = note.id,
+            path = note.path,
+            title = note.title,
+            kind = note.kind,
+            tags = note.tags,
+            nodeType = "note",
+            hop = hop,
+            weight = weight,
+        )
+
+    private fun filterableLocalGraph() = LocalGraphResult(
+        nodes = listOf(
+            localNodeResult(0, ALPINE, hop = 0, weight = 30f),
+            localNodeResult(1, BOREAL, hop = 1, weight = 0f),
+            LocalGraphNodeResult(
+                index = 2,
+                id = "tag:shared",
+                path = "tag:shared",
+                title = "shared",
+                kind = "Tag",
+                tags = listOf("shared"),
+                nodeType = "tag",
+                hop = 0,
+                weight = 30f,
+            ),
+            LocalGraphNodeResult(
+                index = 3,
+                id = "attachment:assets/map.png",
+                path = "assets/map.png",
+                title = "map",
+                kind = "Attachment",
+                nodeType = "attachment",
+                hop = 1,
+                weight = 0f,
+            ),
+            LocalGraphNodeResult(
+                index = 4,
+                id = "unresolved:Missing",
+                path = "unresolved:Missing",
+                title = "Missing",
+                kind = "Unresolved",
+                nodeType = "unresolved",
+                hop = 0,
+                weight = 30f,
+            ),
+        ),
+        edges = listOf(
+            LocalGraphEdgeResult(0, 1, "LINKS"),
+            LocalGraphEdgeResult(0, 2, "TAG"),
+            LocalGraphEdgeResult(1, 3, "LINKS"),
+            LocalGraphEdgeResult(0, 4, "LINKS"),
+        ),
+    )
 
     /** A position, compared at the precision a drawing area a few hundred pixels wide has. */
     private fun assertPoint(expectedX: Float, expectedY: Float, actual: GraphPoint) {

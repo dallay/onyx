@@ -1,5 +1,6 @@
 package com.dallay.onyx
 
+import android.content.ActivityNotFoundException
 import android.content.Context
 import android.content.Intent
 import android.graphics.Bitmap
@@ -9,11 +10,13 @@ import android.media.AudioRecord
 import android.media.MediaRecorder
 import android.net.Uri
 import android.provider.DocumentsContract
+import android.webkit.MimeTypeMap
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.unit.Dp
+import androidx.core.content.FileProvider
 import com.dallay.onyx.engine.NativeEngineTransport
 import com.dallay.onyx.engine.OnyxClient
 import com.dallay.onyx.recents.decodeRecentVaults
@@ -25,6 +28,7 @@ import java.nio.file.Paths
 import java.nio.file.StandardCopyOption.ATOMIC_MOVE
 import java.nio.file.StandardOpenOption.CREATE_NEW
 import java.nio.file.StandardOpenOption.WRITE
+import java.util.Locale
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
 import kotlinx.coroutines.Dispatchers
@@ -174,6 +178,32 @@ class AndroidHostServices(
 
     /** Unreachable: the screen draws no reveal control when [revealMenuLabel] is null. */
     override fun revealInFileManager(path: Path) = Unit
+
+    override fun openExternally(path: Path): String? {
+        val file = resolveAndroidAttachmentForProvider(path, context.filesDir.toPath())
+            ?: return "Only regular files inside Onyx's private vault folders can be opened."
+
+        val uri = try {
+            FileProvider.getUriForFile(context, "${context.packageName}.files", file.toFile())
+        } catch (_: IllegalArgumentException) {
+            return "This file is outside the folders shared with the system viewer."
+        }
+        val extension = file.fileName.toString().substringAfterLast('.', "")
+        val mimeType = MimeTypeMap.getSingleton()
+            .getMimeTypeFromExtension(extension.lowercase(Locale.ROOT))
+            ?: "application/octet-stream"
+        return try {
+            context.startActivity(
+                attachmentOpenIntent(attachmentOpenRequest(uri.toString(), mimeType))
+                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
+            )
+            null
+        } catch (_: ActivityNotFoundException) {
+            "No app on this device can open this file."
+        } catch (_: SecurityException) {
+            "Android could not grant read access to this file."
+        }
+    }
 
     /**
      * Hands the address to the system browser through an intent.
