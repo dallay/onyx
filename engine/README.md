@@ -483,11 +483,23 @@ La raíz de notas se valida al arrancar, antes de leer la primera petición. Si 
 ./target/debug/onyx -w examples/profile-tailors --notes-root notes serve
 ```
 
-Una petición es un objeto con `id`, `cmd` y los parámetros del comando: `query`, para `search`; `note`, para `show`, `graph`, `backlinks`, `rename`, `delete`, `snapshots` y `restore-snapshot`; `index`, además, para `restore-snapshot`; `path`, para `new-note`, `new-folder`, `move` y `trash`; `path` y `new_path`, para `move`; `left` y `right`, para `shared`; `title`, `type`, `tags` y `body`, para `create`; `title`, además, para `rename`; y `type`, `predicate` y `direction`, como filtros opcionales. Los nombres repiten los de la CLI. El campo `id` admite cualquier valor JSON y se devuelve sin cambios, para que el cliente pueda emparejar cada respuesta con su petición:
+Una petición es un objeto con `id`, `cmd` y los parámetros del comando: `query`, para `search` y `global-search`; `note`, para `show`, `graph`, `backlinks`, `rename`, `delete`, `snapshots` y `restore-snapshot`; `index`, además, para `restore-snapshot`; `path`, para `new-note`, `new-folder`, `move` y `trash`; `path` y `new_path`, para `move`; `left` y `right`, para `shared`; `title`, `type`, `tags` y `body`, para `create`; `title`, además, para `rename`; y `type`, `predicate` y `direction`, como filtros opcionales. El campo `id` admite cualquier valor JSON y se devuelve sin cambios, para que el cliente pueda emparejar cada respuesta con su petición:
 
 ```json
 {"id": 7, "cmd": "graph", "note": "Kotlin", "direction": "incoming"}
 {"id": "siguiente", "cmd": "search", "query": "prototipo", "type": "Project"}
+```
+
+`global-search` es una búsqueda distinta del selector rápido `search`: su consulta admite términos literales y los operadores `file:`, `path:`, `content:`, `tag:` y `line:`. Varias condiciones se combinan con AND y no distinguen mayúsculas; se pueden entrecomillar valores con espacios. Los términos sin operador buscan en título, ruta y cuerpo Markdown. `file:` limita la coincidencia al nombre del archivo, `path:` a su ruta relativa, `content:` al cuerpo, `line:` a una línea individual y `tag:` a tags de frontmatter o tags inline fuera de código. Un prefijo que no sea uno de esos operadores se interpreta como texto literal. Las consultas mal formadas responden `ok: false` con un error legible; `search` conserva su contrato anterior.
+
+Los resultados incluyen notas Markdown y adjuntos. Cada entrada lleva `title`, `path`, `type` (`note` o `attachment`) y `snippets`; un resultado de nota puede llevar hasta tres fragmentos con `line` (número 1-based del archivo completo) y el texto de la línea, y un adjunto lleva una lista vacía. `file:` y `path:` buscan en notas y adjuntos; el texto literal también puede coincidir con una ruta de adjunto. `content:`, `tag:` y `line:` se aplican solo a Markdown y el motor nunca lee bytes de adjuntos. La respuesta lleva además `warnings`:
+
+```json
+{"id": 26, "cmd": "global-search", "query": "path:\"projects\" tag:#saas line:\"release plan\""}
+{"id": 26, "ok": true, "result": {"results": [{"title": "Release plan", "path": "projects/release-plan.md", "type": "note",
+  "snippets": [{"line": 5, "text": "Review the release plan."}]}], "warnings": []}}
+{"id": 27, "cmd": "global-search", "query": "file:cover.pdf"}
+{"id": 27, "ok": true, "result": {"results": [{"title": "cover.pdf", "path": "Attachments/cover.pdf", "type": "attachment", "snippets": []}], "warnings": []}}
 ```
 
 Una respuesta correcta lleva `ok` en `true` y el mismo `id`: `{"id": 7, "ok": true, "result": {"edges": [...], "warnings": []}}`. El contenido de `result` es el mismo objeto que publica `--json` para ese comando, y `backlinks` devuelve `{backlinks, warnings}`. Un fallo devuelve `ok` en `false` con el mensaje en `error`, por ejemplo `{"id": 7, "ok": false, "error": "Note not found: \"Missing\""}`, y el proceso sigue atendiendo peticiones. Una línea que no es JSON válido se informa con `id` en `null`. A diferencia de la CLI, `check` no falla por avisos: los publica en `result.warnings` dentro de una respuesta correcta.
