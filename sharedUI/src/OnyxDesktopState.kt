@@ -9,6 +9,7 @@ import com.dallay.onyx.engine.EngineTransport
 import com.dallay.onyx.engine.EngineTransportException
 import com.dallay.onyx.engine.GlobalSearchHit
 import com.dallay.onyx.engine.LocalGraphOptions
+import com.dallay.onyx.engine.LocalGraphResult
 import com.dallay.onyx.engine.NoteProperty
 import com.dallay.onyx.engine.NotePropertySave
 import com.dallay.onyx.engine.NotePropertyValue
@@ -33,6 +34,7 @@ import com.dallay.onyx.graphmodel.WholeVaultPicture
 import com.dallay.onyx.graphmodel.VaultGraph
 import com.dallay.onyx.graphmodel.fittedPositions
 import com.dallay.onyx.graphmodel.localNoteGraph
+import com.dallay.onyx.graphmodel.localNoteGraphPicture
 import com.dallay.onyx.graphmodel.wholeVaultTimelapseNoteIndices
 import com.dallay.onyx.graphmodel.wholeVaultTimelapseNotesPerSecond
 import com.dallay.onyx.graphmodel.wholeVaultTimelapseRevealCount
@@ -659,6 +661,25 @@ class OnyxDesktopState(
     private var localGraphOptionsChangedBeforeOpen = false
     private var localGraphFiltersChangedBeforeOpen = false
     private var wholeVaultFiltersChangedBeforeOpen = false
+
+    private val localGraphStateLock = Any()
+
+    /** Advanced queries successfully applied to the current local graph. */
+    var localGraphQueryMatches by mutableStateOf<List<WholeVaultQueryMatches>>(emptyList())
+        private set
+
+    /** Failures for individual advanced local-graph queries, keyed by their submitted text. */
+    var localGraphQueryErrors by mutableStateOf<Map<String, String>>(emptyMap())
+        private set
+
+    /** Whether the active client's batch of advanced local-graph queries is still running. */
+    var localGraphQueryBusy by mutableStateOf(false)
+        private set
+
+    private var localGraphAppliedSearchQuery = ""
+    private var localGraphSource: LocalGraphResult? = null
+    private var localGraphQueryGeneration = 0
+    private var localGraphQueryJob: Job? = null
 
     /** Why the last graph-preferences write failed, if it failed at all. */
     var graphPreferencesError by mutableStateOf<String?>(null)
@@ -1748,13 +1769,41 @@ class OnyxDesktopState(
 
     /** Updates local graph filters and saves them with the current vault's preferences. */
     fun updateLocalGraphFilters(filters: WholeVaultFilters) {
-        if (localGraphFilters == filters) return
-        localGraphFilters = filters
+        val queryChanged: Boolean
+        val generation: Int
+        synchronized(localGraphStateLock) {
+            if (localGraphFilters == filters) return
+            val previousQueries = wholeVaultQueries(localGraphFilters)
+            val queries = wholeVaultQueries(filters)
+            val mainQuery = wholeVaultMainQuery(filters)
+            val mainQueryRequiresEngine = requiresAdvancedWholeVaultQuery(mainQuery)
+            val mainQueryAvailable = !mainQueryRequiresEngine ||
+                localGraphQueryMatches.any { it.query == mainQuery }
+
+            localGraphFilters = filters
+            queryChanged = previousQueries != queries
+            generation = graphGeneration
+            if (mainQueryAvailable) localGraphAppliedSearchQuery = mainQuery
+            if (queryChanged) {
+                localGraphQueryGeneration += 1
+                localGraphQueryJob?.cancel()
+                localGraphQueryJob = null
+                val retainedQueries = queries.toSet() +
+                    listOfNotNull(localGraphAppliedSearchQuery.takeIf(String::isNotEmpty))
+                localGraphQueryMatches = localGraphQueryMatches.filter { it.query in retainedQueries }
+                localGraphQueryErrors = emptyMap()
+                localGraphQueryBusy = queries.isNotEmpty() && localGraphSource != null
+            }
+            if (!queryChanged || !mainQueryRequiresEngine || mainQueryAvailable) {
+                localGraphSource?.let { graph = buildCurrentLocalGraphPicture(it) }
+            }
+        }
         if (openedVault == null) {
             localGraphFiltersChangedBeforeOpen = true
         } else {
             persistGraphPreferences()
         }
+        if (queryChanged) client?.let { active -> requestLocalGraphQueries(active, filters, generation) }
     }
 
     /**
@@ -2368,6 +2417,18 @@ class OnyxDesktopState(
         graphGeneration += 1
         val mine = graphGeneration
         val options = localGraphOptions
+        synchronized(localGraphStateLock) {
+            localGraphQueryGeneration += 1
+            localGraphQueryJob?.cancel()
+            localGraphQueryJob = null
+            localGraphSource = null
+            localGraphQueryMatches = emptyList()
+            localGraphQueryErrors = emptyMap()
+            localGraphQueryBusy = false
+            localGraphAppliedSearchQuery = wholeVaultMainQuery(localGraphFilters)
+                .takeUnless(::requiresAdvancedWholeVaultQuery)
+                .orEmpty()
+        }
         graphBusy = true
         graphError = null
         scope.launch {
@@ -2376,14 +2437,127 @@ class OnyxDesktopState(
                     active.localGraph(note = target.title, options = options)
                 }
                 if (mine != graphGeneration) return@launch
-                // The vault's own listing is what makes a neighbour outside it visibly unknown.
-                graph = localNoteGraph(target, answer, knownNotes = notes)
+                synchronized(localGraphStateLock) {
+                    localGraphSource = answer
+                    graph = buildCurrentLocalGraphPicture(answer)
+                }
+                requestLocalGraphQueries(active, localGraphFilters, mine)
             } catch (failure: CancellationException) {
                 throw failure
             } catch (failure: Exception) {
                 if (mine == graphGeneration) graphError = describe(failure)
             } finally {
                 if (mine == graphGeneration) graphBusy = false
+            }
+        }
+    }
+
+    private fun buildCurrentLocalGraphPicture(source: LocalGraphResult): LocalNoteGraph? {
+        val focus = selected ?: return null
+        return localNoteGraphPicture(
+            focus = focus,
+            result = source,
+            knownNotes = notes,
+            filters = localGraphFilters.copy(searchQuery = localGraphAppliedSearchQuery),
+            queryMatches = localGraphQueryMatches,
+        )
+    }
+
+    private fun requestLocalGraphQueries(
+        active: OnyxClient,
+        filters: WholeVaultFilters,
+        graphGenerationAtRequest: Int,
+    ) {
+        val queries = wholeVaultQueries(filters)
+        val (mine, source) = synchronized(localGraphStateLock) {
+            if (
+                graphGenerationAtRequest != graphGeneration ||
+                queries != wholeVaultQueries(localGraphFilters)
+            ) return
+            localGraphQueryJob?.cancel()
+            localGraphQueryJob = null
+            localGraphQueryGeneration += 1
+            val mine = localGraphQueryGeneration
+            val source = localGraphSource
+            val retainedQueries = queries.toSet() +
+                listOfNotNull(localGraphAppliedSearchQuery.takeIf(String::isNotEmpty))
+            localGraphQueryMatches = localGraphQueryMatches.filter { it.query in retainedQueries }
+            localGraphQueryErrors = emptyMap()
+            source?.let { graph = buildCurrentLocalGraphPicture(it) }
+            localGraphQueryBusy = queries.isNotEmpty() && source != null
+            mine to source
+        }
+
+        if (queries.isEmpty() || source == null) return
+
+        val job = scope.launch {
+            try {
+                val answer = withContext(Dispatchers.IO) { active.graphQuery(queries) }
+                val applied = synchronized(localGraphStateLock) {
+                    if (
+                        mine != localGraphQueryGeneration ||
+                        graphGenerationAtRequest != graphGeneration ||
+                        source !== localGraphSource
+                    ) {
+                        false
+                    } else {
+                        val previousMatches = localGraphQueryMatches.associateBy { it.query }
+                        val errors = mutableMapOf<String, String>()
+                        val queryResults = queries.mapIndexed { index, query ->
+                            query to answer.results.getOrNull(index)
+                        }
+                        queryResults.forEach { (query, result) ->
+                            if (result == null) {
+                                errors[query] = "No result was returned for this query."
+                            } else {
+                                result.error?.let { queryError -> errors[query] = queryError }
+                            }
+                        }
+                        val mainQuery = wholeVaultMainQuery(localGraphFilters)
+                        val mainResult = queryResults.firstOrNull { (query, _) -> query == mainQuery }?.second
+                        val mainQueryValid = !requiresAdvancedWholeVaultQuery(mainQuery) ||
+                            (mainResult != null && mainResult.error == null)
+                        if (mainQueryValid) {
+                            localGraphAppliedSearchQuery = mainQuery
+                            localGraphQueryMatches = queryResults.mapNotNull { (query, result) ->
+                                when {
+                                    result != null && result.error == null -> {
+                                        WholeVaultQueryMatches(query, result.matches.toSet())
+                                    }
+
+                                    else -> previousMatches[query]
+                                }
+                            }
+                        }
+                        localGraphQueryErrors = errors
+                        localGraphSource?.let { graph = buildCurrentLocalGraphPicture(it) }
+                        true
+                    }
+                }
+                if (!applied) return@launch
+            } catch (failure: CancellationException) {
+                throw failure
+            } catch (failure: Exception) {
+                synchronized(localGraphStateLock) {
+                    if (mine == localGraphQueryGeneration && graphGenerationAtRequest == graphGeneration) {
+                        localGraphQueryErrors = queries.associateWith { describe(failure) }
+                        localGraphSource?.let { graph = buildCurrentLocalGraphPicture(it) }
+                    }
+                }
+            } finally {
+                synchronized(localGraphStateLock) {
+                    if (mine == localGraphQueryGeneration) {
+                        localGraphQueryBusy = false
+                        localGraphQueryJob = null
+                    }
+                }
+            }
+        }
+        synchronized(localGraphStateLock) {
+            if (mine == localGraphQueryGeneration && source === localGraphSource && job.isActive) {
+                localGraphQueryJob = job
+            } else {
+                job.cancel()
             }
         }
     }
@@ -2396,6 +2570,18 @@ class OnyxDesktopState(
      */
     private fun clearGraph() {
         graphGeneration += 1
+        synchronized(localGraphStateLock) {
+            localGraphQueryGeneration += 1
+            localGraphQueryJob?.cancel()
+            localGraphQueryJob = null
+            localGraphQueryBusy = false
+            localGraphSource = null
+            localGraphQueryMatches = emptyList()
+            localGraphQueryErrors = emptyMap()
+            localGraphAppliedSearchQuery = wholeVaultMainQuery(localGraphFilters)
+                .takeUnless(::requiresAdvancedWholeVaultQuery)
+                .orEmpty()
+        }
         graphBusy = false
         graph = null
         graphError = null

@@ -4,6 +4,13 @@ import Foundation
 import KotlinModules
 import SwiftUI
 
+/// How the selected note's Markdown body is presented.
+enum NoteBodyMode: Hashable {
+    case read
+    case livePreview
+    case source
+}
+
 /// Which of the note screen's two views is on screen.
 ///
 /// The screen reads one note either way; the mode only decides whether it draws the note's document or
@@ -147,6 +154,21 @@ final class OnyxModel: ObservableObject {
     /// Why the graph is missing although the pane is showing it, if the query failed.
     @Published private(set) var graphError: String?
 
+    /// Local graph options and filters restored independently for the open vault.
+    @Published private(set) var localGraphPreferences = IOSGraphPreferences.defaults
+
+    /// Advanced query results projected into the currently loaded local graph.
+    @Published private(set) var localGraphQueryMatches: [WholeVaultQueryMatches] = []
+
+    /// Errors keyed by the query that failed; the graph keeps its last valid projection.
+    @Published private(set) var localGraphQueryErrors: [String: String] = [:]
+
+    /// Whether the current batch of local graph queries is waiting for its engine answer.
+    @Published private(set) var localGraphQueryBusy = false
+
+    /// Why graph preferences could not be read or written.
+    @Published private(set) var localGraphPreferencesError: String?
+
     /// The last failure, already worded for a human and rendered as an inline banner.
     @Published private(set) var error: String?
 
@@ -158,6 +180,9 @@ final class OnyxModel: ObservableObject {
 
     /// Whether the editor is open on the body of `editedNote`.
     @Published private(set) var editing = false
+
+    /// The selected read or edit presentation for the body of the open note.
+    @Published private(set) var noteBodyMode = NoteBodyMode.read
 
     /// The body being edited, without the frontmatter of the note it belongs to.
     @Published var draft = ""
@@ -255,6 +280,10 @@ final class OnyxModel: ObservableObject {
 
     /// Increases with every graph load, so an answer for a view that has moved on is dropped.
     private var graphGeneration = 0
+    private var localGraphQueryGeneration = 0
+    private var localGraphQueryTask: Task<Void, Never>?
+    private var localGraphResult: LocalGraphResult?
+    private var localGraphAppliedSearchQuery = ""
     private var outlineJumpSequence = 0
 
     /// Increases with every unlinked-mentions query, independently of other pane requests.
@@ -264,6 +293,7 @@ final class OnyxModel: ObservableObject {
     private var bodyGeneration = 0
 
     private let engine = VaultEngine()
+    private let graphPreferencesStore: IOSGraphPreferencesStore
 
     /// Where the app keeps its own files: the vault the bundle seeds, and the launcher's list.
     private var documentsDirectoryURL: URL?
@@ -272,7 +302,7 @@ final class OnyxModel: ObservableObject {
     /// Documents directory could not be resolved.
     private var recentsFileURL: URL?
 
-    init(documentsDirectory: URL? = nil) {
+    init(documentsDirectory: URL? = nil, applicationSupportDirectory: URL? = nil) {
         if let documents = documentsDirectory {
             documentsDirectoryURL = documents
             recentsFileURL = documents.appendingPathComponent(Self.recentsFileName)
@@ -281,6 +311,10 @@ final class OnyxModel: ObservableObject {
             documentsDirectoryURL = documents
             recentsFileURL = documents.appendingPathComponent(Self.recentsFileName)
         }
+        let support = applicationSupportDirectory ?? (try? FileManager.default.url(
+            for: .applicationSupportDirectory, in: .userDomainMask, appropriateFor: nil, create: true))
+        graphPreferencesStore = IOSGraphPreferencesStore(
+            directory: support?.appendingPathComponent("Onyx", isDirectory: true))
     }
 
     /// The name of the file the recent vaults are stored in.
@@ -302,6 +336,9 @@ final class OnyxModel: ObservableObject {
     var hasUnsavedDraft: Bool {
         editing && (draft != seededDraft || audioRecording || audioRecordingBusy || !pendingAudioPaths.isEmpty)
     }
+
+    /// The local graph's filters, distinct from whole-vault graph settings.
+    var localGraphFilters: IOSGraphFilters { localGraphPreferences.filters }
 
     /// The editor commands matching the slash token under the current caret.
     var slashCommandResults: [String] {
@@ -464,7 +501,8 @@ final class OnyxModel: ObservableObject {
         clearEdit()
         clearTemplateState()
         clearDailyNotesState()
-        starredOnly = false
+        localGraphPreferences = .defaults
+        localGraphPreferencesError = nil
         await engine.close()
         refreshRecentsAvailability()
     }
@@ -506,6 +544,8 @@ final class OnyxModel: ObservableObject {
         clearTemplateState()
         clearDailyNotesState()
         clearGlobalSearch()
+        localGraphPreferences = .defaults
+        localGraphPreferencesError = nil
         // A new session is a new vault: the pane starts on the document with nothing drawn around a
         // note that belonged to the vault that has gone.
         notePaneMode = .document
@@ -531,6 +571,8 @@ final class OnyxModel: ObservableObject {
             vaultPath = ""
             notes = []
             resetPane()
+            localGraphPreferences = .defaults
+            localGraphPreferencesError = nil
             error = message
             refreshRecentsAvailability()
         case let .value(listed):
@@ -538,6 +580,7 @@ final class OnyxModel: ObservableObject {
             notes = listed
             resetPane()
             if case let .value(tree) = await engine.tree() { treeEntries = tree }
+            restoreLocalGraphPreferences(for: path)
             error = nil
             // Only a vault that really opened is remembered, exactly as the desktop records it.
             recordRecent(path)
@@ -855,6 +898,70 @@ final class OnyxModel: ObservableObject {
         await loadGraph()
     }
 
+    /// Persists local graph options and filters separately for each open vault.
+    func updateLocalGraphPreferences(_ preferences: IOSGraphPreferences) {
+        guard isOpen else { return }
+        localGraphPreferences = preferences
+        persistLocalGraphPreferences()
+    }
+
+    private func restoreLocalGraphPreferences(for vaultPath: String) {
+        do {
+            localGraphPreferences = try graphPreferencesStore.load(vaultPath: vaultPath)
+            localGraphPreferencesError = nil
+            let query = localGraphPreferences.filters.searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+            localGraphAppliedSearchQuery = requiresAdvancedGraphQuery(query) ? "" : query
+        } catch {
+            localGraphPreferences = .defaults
+            localGraphPreferencesError = "Local graph preferences could not be loaded: \(error.localizedDescription)"
+            localGraphAppliedSearchQuery = ""
+        }
+        localGraphQueryMatches = []
+        localGraphQueryErrors = [:]
+    }
+
+    private func persistLocalGraphPreferences() {
+        guard !vaultPath.isEmpty else { return }
+        do {
+            try graphPreferencesStore.save(localGraphPreferences, vaultPath: vaultPath)
+            localGraphPreferencesError = nil
+        } catch {
+            localGraphPreferencesError = "Local graph preferences could not be saved: \(error.localizedDescription)"
+        }
+    }
+
+    /// Updates note-neighbourhood settings and reloads the BFS when the graph pane is visible.
+    func updateLocalGraphOptions(
+        depth: Int,
+        outgoing: Bool,
+        backlinks: Bool,
+        internalLinks: Bool
+    ) async {
+        var updated = localGraphPreferences
+        updated.depth = min(max(depth, 1), 5)
+        updated.outgoing = outgoing
+        updated.backlinks = backlinks
+        updated.internalLinks = internalLinks
+        guard updated != localGraphPreferences else { return }
+        updateLocalGraphPreferences(updated)
+        if notePaneMode == .graph { await loadGraph() }
+    }
+
+    /// Updates filters independently of the whole-vault graph and reprojects its cached BFS result.
+    func updateLocalGraphFilters(_ filters: IOSGraphFilters) async {
+        guard localGraphPreferences.filters != filters else { return }
+        var updated = localGraphPreferences
+        updated.filters = filters
+        updateLocalGraphPreferences(updated)
+        let query = filters.searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !requiresAdvancedGraphQuery(query) || localGraphQueryMatches.contains(where: { $0.query == query }) {
+            localGraphAppliedSearchQuery = query
+        }
+        rebuildLocalGraphPicture()
+        guard notePaneMode == .graph else { return }
+        await refreshLocalGraphQueries(for: filters, graphGenerationAtRequest: graphGeneration)
+    }
+
     /// Reads the neighbourhood of `selected` and lays it out, replacing the current graph.
     ///
     /// A failed `graph` fills `graphError` and leaves the note, its links and the rest of the screen
@@ -866,22 +973,39 @@ final class OnyxModel: ObservableObject {
         }
         graphGeneration += 1
         let mine = graphGeneration
+        localGraphQueryGeneration += 1
+        localGraphQueryTask?.cancel()
+        localGraphQueryTask = nil
+        localGraphQueryBusy = false
         graphBusy = true
         graphError = nil
-        let answer = await engine.graph(target.title)
+        let preferences = localGraphPreferences
+        let answer = await engine.localGraph(
+            target.title,
+            depth: preferences.depth,
+            outgoing: preferences.outgoing,
+            backlinks: preferences.backlinks,
+            internalLinks: preferences.internalLinks)
         guard mine == graphGeneration else { return }
         switch answer {
         case let .failure(message):
             graphError = message
-        case let .value(edges):
-            // The vault's own listing is what makes a neighbour outside it visibly unknown.
-            graph = LocalNoteGraphKt.localNoteGraph(
-                focus: target.reference,
-                edges: edges,
-                knownNotes: notes.map(\.reference),
-                cap: LocalNoteGraphKt.LOCAL_GRAPH_NEIGHBOUR_CAP)
+            localGraphResult = nil
+            graph = nil
+        case let .value(result):
+            localGraphResult = result
+            let query = preferences.filters.searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !requiresAdvancedGraphQuery(query) || localGraphQueryMatches.contains(where: { $0.query == query }) {
+                localGraphAppliedSearchQuery = query
+            } else {
+                localGraphAppliedSearchQuery = ""
+            }
+            rebuildLocalGraphPicture()
         }
         graphBusy = false
+        if localGraphResult != nil {
+            await refreshLocalGraphQueries(for: preferences.filters, graphGenerationAtRequest: mine)
+        }
     }
 
     /// Forgets the graph and stops waiting for one.
@@ -890,9 +1014,153 @@ final class OnyxModel: ObservableObject {
     /// that has already moved on.
     private func clearGraph() {
         graphGeneration += 1
+        localGraphQueryGeneration += 1
+        localGraphQueryTask?.cancel()
+        localGraphQueryTask = nil
+        localGraphQueryBusy = false
+        localGraphQueryMatches = []
+        localGraphQueryErrors = [:]
+        localGraphResult = nil
         graphBusy = false
         graph = nil
         graphError = nil
+    }
+
+    private func rebuildLocalGraphPicture() {
+        guard notePaneMode == .graph,
+              let selected,
+              let result = localGraphResult else {
+            graph = nil
+            return
+        }
+        let filters = localGraphFilters
+        let groups = filters.colorGroups.map { group in
+            WholeVaultColorGroup(
+                id: group.id,
+                query: group.query,
+                color: group.color,
+                visible: group.visible)
+        }
+        let projectionFilters = WholeVaultFilters(
+            showAttachments: filters.showAttachments,
+            showTags: filters.showTags,
+            showOrphans: filters.showOrphans,
+            showUnresolved: filters.showUnresolved,
+            searchQuery: localGraphAppliedSearchQuery,
+            colorGroups: groups)
+        graph = LocalNoteGraphKt.localNoteGraphPicture(
+            focus: selected.reference,
+            result: result,
+            knownNotes: notes.map(\.reference),
+            filters: projectionFilters,
+            queryMatches: localGraphQueryMatches,
+            cap: LocalNoteGraphKt.LOCAL_GRAPH_NEIGHBOUR_CAP)
+    }
+
+    private func localGraphQueries(for filters: IOSGraphFilters) -> [String] {
+        let mainQuery = filters.searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        var candidates = [String]()
+        if requiresAdvancedGraphQuery(mainQuery) { candidates.append(mainQuery) }
+        candidates.append(contentsOf: filters.colorGroups.map {
+            $0.query.trimmingCharacters(in: .whitespacesAndNewlines)
+        })
+        var seen = Set<String>()
+        return candidates.filter { !$0.isEmpty && seen.insert($0).inserted }
+    }
+
+    private func requiresAdvancedGraphQuery(_ query: String) -> Bool {
+        query.contains(":") || (query.count >= 2 && query.hasPrefix("/") && query.hasSuffix("/"))
+    }
+
+    private func refreshLocalGraphQueries(
+        for filters: IOSGraphFilters,
+        graphGenerationAtRequest: Int
+    ) async {
+        localGraphQueryGeneration += 1
+        let requestGeneration = localGraphQueryGeneration
+        localGraphQueryTask?.cancel()
+        localGraphQueryTask = nil
+        let queries = localGraphQueries(for: filters)
+        let mainQuery = filters.searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !requiresAdvancedGraphQuery(mainQuery) {
+            localGraphAppliedSearchQuery = mainQuery
+        } else if localGraphQueryMatches.contains(where: { $0.query == mainQuery }) {
+            localGraphAppliedSearchQuery = mainQuery
+        }
+        localGraphQueryErrors = [:]
+        rebuildLocalGraphPicture()
+
+        guard !queries.isEmpty, localGraphResult != nil else {
+            localGraphQueryBusy = false
+            localGraphQueryMatches = []
+            rebuildLocalGraphPicture()
+            return
+        }
+
+        localGraphQueryBusy = true
+        let previousMatches = localGraphQueryMatches
+        let task = Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer {
+                if requestGeneration == self.localGraphQueryGeneration {
+                    self.localGraphQueryBusy = false
+                    self.localGraphQueryTask = nil
+                }
+            }
+            do {
+                try await Task.sleep(nanoseconds: 180_000_000)
+                guard !Task.isCancelled,
+                      requestGeneration == self.localGraphQueryGeneration,
+                      graphGenerationAtRequest == self.graphGeneration else { return }
+                switch await self.engine.graphQuery(queries) {
+                case let .failure(message):
+                    guard requestGeneration == self.localGraphQueryGeneration,
+                          graphGenerationAtRequest == self.graphGeneration else { return }
+                    self.localGraphQueryErrors = Dictionary(uniqueKeysWithValues: queries.map { ($0, message) })
+                case let .value(answer):
+                    guard requestGeneration == self.localGraphQueryGeneration,
+                          graphGenerationAtRequest == self.graphGeneration else { return }
+                    let results = queries.enumerated().map { index, query in
+                        (query, answer.results.indices.contains(index) ? answer.results[index] : nil)
+                    }
+                    var errors = [String: String]()
+                    for (query, result) in results {
+                        if let result {
+                            if let error = result.error { errors[query] = error }
+                        } else {
+                            errors[query] = "No result was returned for this query."
+                        }
+                    }
+                    let mainResult = results.first(where: { $0.0 == mainQuery })?.1
+                    let mainQueryValid = !self.requiresAdvancedGraphQuery(mainQuery) ||
+                        (mainResult != nil && mainResult?.error == nil)
+                    if mainQueryValid {
+                        self.localGraphAppliedSearchQuery = mainQuery
+                        self.localGraphQueryMatches = results.compactMap { query, result in
+                            if let result, result.error == nil {
+                                return WholeVaultQueryMatches(query: query, paths: Set(result.matches))
+                            }
+                            return previousMatches.first { $0.query == query }
+                        }
+                    } else {
+                        self.localGraphQueryMatches = previousMatches
+                    }
+                    self.localGraphQueryErrors = errors
+                }
+                self.rebuildLocalGraphPicture()
+            } catch is CancellationError {
+                return
+            } catch {
+                guard requestGeneration == self.localGraphQueryGeneration,
+                      graphGenerationAtRequest == self.graphGeneration else { return }
+                self.localGraphQueryErrors = Dictionary(uniqueKeysWithValues: queries.map {
+                    ($0, error.localizedDescription)
+                })
+                self.rebuildLocalGraphPicture()
+            }
+        }
+        localGraphQueryTask = task
+        await task.value
     }
 
     /// The note `link` points at, when the `[[...]]` destination names a note of this vault.
@@ -916,6 +1184,27 @@ final class OnyxModel: ObservableObject {
         clearSlashCommandState()
         audioRecordingError = nil
         editing = true
+        noteBodyMode = .livePreview
+    }
+
+    /// Selects a body presentation without replacing the draft or its caret.
+    @discardableResult
+    func selectNoteBodyMode(_ mode: NoteBodyMode) -> Bool {
+        if mode == .read {
+            guard !hasUnsavedDraft else { return false }
+            if editing {
+                cancelEdit()
+            } else {
+                noteBodyMode = .read
+            }
+            return true
+        }
+        if !editing {
+            startEdit()
+            guard editing else { return false }
+        }
+        noteBodyMode = mode
+        return true
     }
 
     /// Recomputes the slash token after the body or selection changes in the native editor.
@@ -2222,6 +2511,7 @@ final class OnyxModel: ObservableObject {
             pendingAudioPaths = []
         }
         editing = false
+        noteBodyMode = .read
         editedNote = nil
         draft = ""
         draftSelection = NSRange(location: 0, length: 0)
